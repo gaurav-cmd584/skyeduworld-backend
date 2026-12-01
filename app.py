@@ -5,6 +5,7 @@ Backend: Flask + PostgreSQL
 
 import os, csv, io, hashlib, uuid, json, re, secrets, time
 from datetime import datetime, timedelta, date
+from decimal import Decimal
 from functools import wraps
 
 from flask import Flask, request, jsonify, send_from_directory, session, Response, g
@@ -14,6 +15,14 @@ import psycopg2, psycopg2.extras
 
 load_dotenv()
 app = Flask(__name__, static_folder='static')
+
+# Render/most PaaS hosts put the app behind ONE reverse proxy, so without this
+# request.remote_addr is the proxy's IP for every visitor and the per-IP login
+# throttle below would lock out ALL users together. Set TRUST_PROXY=0 if the
+# app is ever exposed directly (no proxy) so X-Forwarded-For can't be spoofed.
+if os.environ.get('TRUST_PROXY', '1') != '0':
+    from werkzeug.middleware.proxy_fix import ProxyFix
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
 IS_PRODUCTION = os.environ.get('FLASK_ENV') != 'development'
 _secret_key_env = os.environ.get('SECRET_KEY')
@@ -196,6 +205,64 @@ def find_student_for_import(row, allow_name_match=True):
 
 def allowed_file(fn): return '.' in fn and fn.rsplit('.',1)[1].lower() in ALLOWED
 
+# ---- Upload storage -------------------------------------------------------
+# Render (and most PaaS) disks are wiped on every deploy/restart, so every
+# uploaded file is ALSO kept in Postgres (table file_store). The disk copy is
+# just a cache: if it is missing, the file is restored from the database.
+FILE_STORE_DB = os.environ.get('FILE_STORE', 'db').lower() != 'disk'
+
+def _guess_mime(name):
+    import mimetypes
+    return mimetypes.guess_type(name)[0] or 'application/octet-stream'
+
+def store_upload(file, filename, tenant_id=None):
+    """Save an uploaded werkzeug FileStorage to disk + database."""
+    data = file.read()
+    path = os.path.join(UPLOAD_FOLDER, filename)
+    with open(path, 'wb') as fh: fh.write(data)
+    store_bytes(filename, data, tenant_id)
+    return filename
+
+def store_bytes(filename, data, tenant_id=None):
+    if not FILE_STORE_DB: return
+    try:
+        q("""INSERT INTO file_store (path, tenant_id, data, mime, size) VALUES (%s,%s,%s,%s,%s)
+             ON CONFLICT (path) DO UPDATE SET data=EXCLUDED.data, mime=EXCLUDED.mime, size=EXCLUDED.size""",
+          (filename, tenant_id, psycopg2.Binary(data), _guess_mime(filename), len(data)), commit=True)
+    except Exception as ex:
+        try: get_db().rollback()
+        except Exception: pass
+        print('file_store save failed:', ex)
+
+def ensure_local_file(filename):
+    """Make sure uploads/<filename> exists on disk (restore from DB if needed)."""
+    if not filename or '/' in filename or '\\' in filename or filename.startswith('.'): return False
+    path = os.path.join(UPLOAD_FOLDER, filename)
+    if os.path.exists(path): return True
+    try:
+        row = q("SELECT data FROM file_store WHERE path=%s", (filename,), one=True)
+    except Exception:
+        try: get_db().rollback()
+        except Exception: pass
+        row = None
+    if not row or row.get('data') is None: return False
+    with open(path, 'wb') as fh: fh.write(bytes(row['data']))
+    return True
+
+def send_upload(filename, **kw):
+    if not ensure_local_file(filename):
+        return jsonify({'error': 'File not found. It may have been removed from the server.'}), 404
+    return send_from_directory(UPLOAD_FOLDER, filename, **kw)
+
+def delete_upload(filename):
+    if not filename: return
+    try: os.remove(os.path.join(UPLOAD_FOLDER, filename))
+    except Exception: pass
+    try: q("DELETE FROM file_store WHERE path=%s", (filename,), commit=True)
+    except Exception:
+        try: get_db().rollback()
+        except Exception: pass
+
 def get_db():
     if 'db' not in g:
         g.db = psycopg2.connect(DATABASE_URL, cursor_factory=psycopg2.extras.RealDictCursor)
@@ -244,21 +311,44 @@ def verify_pw(stored_hash, pw):
 def is_legacy_hash(stored_hash):
     return bool(stored_hash) and not stored_hash.startswith(('pbkdf2:', 'scrypt:'))
 
+# Never send these to any browser, even when a query used SELECT *.
+SENSITIVE_KEYS = {'student_password', 'student_session_token', 'student_failed_logins', 'student_locked_until',
+                  'password', 'session_token', 'smtp_pass', 'partner_session_token'}
+
 def serialize(row):
     out = {}
     for k, v in row.items():
+        if k in SENSITIVE_KEYS: continue
         if hasattr(v,'isoformat'): out[k] = v.isoformat()
-        elif hasattr(v,'__float__'): out[k] = float(v)
+        elif isinstance(v, Decimal): out[k] = float(v)  # ints stay ints (id 2, not 2.0)
         else: out[k] = v
     return out
 
-def log_action(action, module, record_id=None, detail=None):
+def log_action(action, module, record_id=None, detail=None, changes=None):
     try:
         uid = session.get('user_id')
         if not uid: return
-        q("INSERT INTO activity_logs (tenant_id,user_id,action_type,module_name,record_id,detail,ip_address) VALUES (%s,%s,%s,%s,%s,%s,%s)",
-          (current_tenant_id(), uid, action, module, record_id, detail, request.remote_addr or 'unknown'), commit=True)
-    except Exception: pass
+        q("INSERT INTO activity_logs (tenant_id,user_id,action_type,module_name,record_id,detail,ip_address,changes) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+          (current_tenant_id(), uid, action, module, record_id, detail, request.remote_addr or 'unknown',
+           json.dumps(changes, ensure_ascii=False, default=str) if changes else None), commit=True)
+    except Exception:
+        try: get_db().rollback()
+        except Exception: pass
+
+def diff_rows(before, after, fields=None):
+    """{field: [old, new]} for every field whose value changed (for the audit log)."""
+    before, after = before or {}, after or {}
+    out = {}
+    for k in (fields or sorted(set(before) | set(after))):
+        if k in ('created_at', 'updated_at') or k in SENSITIVE_KEYS: continue
+        ov, nv = before.get(k), after.get(k)
+        norm = lambda v: '' if v is None else (str(float(v)) if isinstance(v, (int, float, Decimal)) and not isinstance(v, bool) else str(v)[:10] if isinstance(v, (date, datetime)) else str(v).strip())
+        if norm(ov) != norm(nv):
+            out[k] = [ov if not isinstance(ov, (date, datetime, Decimal)) else str(ov), nv if not isinstance(nv, (date, datetime, Decimal)) else str(nv)]
+    return out
+
+# fee_payments with a bounced cheque never count as paid
+PAID_SUM_SQL = "COALESCE((SELECT SUM(amount) FROM fee_payments WHERE student_id=%s AND COALESCE(cheque_status,'')<>'Bounced'),0)"
 
 def record_active_session(user, token):
     try:
@@ -454,6 +544,21 @@ def require_perm(perm):
         return decorated
     return decorator
 
+def has_any_perm(*perms):
+    if is_super_admin(): return True
+    p = get_user_perms(session.get('user_id'))
+    return any(p.get(x) for x in perms)
+
+def require_any_perm(*perms):
+    def decorator(f):
+        @wraps(f)
+        def decorated(*args, **kwargs):
+            if not has_any_perm(*perms):
+                return jsonify({'error':'Permission denied: ' + ' / '.join(perms)}), 403
+            return f(*args, **kwargs)
+        return decorated
+    return decorator
+
 @app.before_request
 def enforce_csrf_token():
     """Double-submit CSRF check for state-changing API requests.
@@ -482,7 +587,7 @@ def enforce_read_only_tenant():
         return None
     tenant = q("SELECT status FROM tenants WHERE id=%s", (current_tenant_id(),), one=True) if current_tenant_id() else None
     if tenant and (tenant.get('status') or '').lower() in ('read only','readonly','suspended'):
-        return jsonify({'error':'Tenant read-only/suspended mode me hai. Data dekh sakte hain, add/edit/delete nahi.'}), 403
+        return jsonify({'error':'This account is in read-only mode. You can view data but cannot add, edit or delete.'}), 403
     return None
 
 def _date_value(v):
@@ -498,7 +603,7 @@ def tenant_payload(tid):
     end_date = _date_value(tenant.get('subscription_end'))
     days_left = (end_date - date.today()).days if end_date else None
     if days_left is not None and days_left in (7, 3, 1, 0):
-        notify_tenant_admins(tid, 'Subscription renewal reminder', f"{tenant.get('name')} subscription {days_left} din me expire hoga.", 'warning')
+        notify_tenant_admins(tid, 'Subscription renewal reminder', f"{tenant.get('name')} subscription expires in {days_left} days.", 'warning')
     return {
         'tenant': serialize(tenant),
         'tenant_name': tenant.get('name') or 'Sky Eduworld',
@@ -534,7 +639,7 @@ def subscription_block(user):
     if not tenant: return None
     status = (tenant.get('status') or 'Active').lower()
     if status in ('inactive','expired','blocked'):
-        return 'Subscription inactive/expired hai. Sky Eduworld se contact karein.'
+        return 'Your subscription is inactive or expired. Please contact Sky Eduworld.'
     end_date = _date_value(tenant.get('subscription_end'))
     if end_date:
         days = (date.today() - end_date).days
@@ -542,7 +647,7 @@ def subscription_block(user):
         if days > grace:
             try: q("UPDATE tenants SET status='Expired' WHERE id=%s", (tenant.get('id'),), commit=True)
             except Exception: pass
-            return 'Subscription grace period ke baad expire ho gaya hai. Sky Eduworld se contact karein.'
+            return 'Your subscription has expired. Please contact Sky Eduworld.'
     return None
 
 def tenant_limit(tid, field):
@@ -556,12 +661,12 @@ def check_tenant_limit(tid, kind):
         limit = tenant_limit(tid, 'max_students')
         if limit:
             used = q("SELECT COUNT(*) AS c FROM students WHERE tenant_id=%s", (tid,), one=True)['c']
-            if used >= limit: return f"Student limit complete ho chuki hai ({used}/{limit}). Plan upgrade karein."
+            if used >= limit: return f"Student limit reached ({used}/{limit}). Please upgrade your plan."
     if kind == 'users':
         limit = tenant_limit(tid, 'max_users')
         if limit:
             used = q("SELECT COUNT(*) AS c FROM users WHERE tenant_id=%s", (tid,), one=True)['c']
-            if used >= limit: return f"User limit complete ho chuki hai ({used}/{limit}). Plan upgrade karein."
+            if used >= limit: return f"User limit reached ({used}/{limit}). Please upgrade your plan."
     return None
 
 def tenant_storage_used_bytes(tid):
@@ -586,11 +691,17 @@ def check_storage_limit(tid, new_bytes=0):
     if not limit_mb: return None
     used = tenant_storage_used_bytes(tid)
     if used + int(new_bytes or 0) > limit_mb * 1024 * 1024:
-        return f"Storage limit complete ho chuki hai ({round(used/1024/1024,2)}/{limit_mb} MB). Plan upgrade karein."
+        return f"Storage limit reached ({round(used/1024/1024,2)}/{limit_mb} MB). Please upgrade your plan."
     return None
 
-def next_receipt_no(payment_id=None):
+def next_receipt_no(payment_id=None, tenant_id=None):
     prefix = os.environ.get('RECEIPT_PREFIX', 'SKY')
+    if tenant_id:
+        try:
+            t = q("SELECT receipt_prefix FROM tenants WHERE id=%s", (tenant_id,), one=True)
+            if t and (t.get('receipt_prefix') or '').strip(): prefix = t['receipt_prefix'].strip()
+        except Exception:
+            get_db().rollback()
     year = date.today().year
     n = int(payment_id or 0)
     if not n:
@@ -616,6 +727,16 @@ def duplicate_candidates(name=None, mobile=None, email=None, father=None, tenant
     if not clauses: return []
     rows = q(sql + " AND (" + " OR ".join(clauses) + ") ORDER BY id DESC LIMIT 8", params)
     return [serialize(r) for r in rows]
+
+# Every university payable's paid_amount must equal the sum of its dated payment
+# entries. Old rows (and imports) only had a single paid_amount, so the missing
+# part becomes one entry dated paid_date (or the row's creation date).
+RECONCILE_UNIV_ENTRIES_SQL = """INSERT INTO university_payment_entries (tenant_id,payable_id,student_id,amount,pay_date,pay_mode,ref_no,remarks)
+    SELECT up.tenant_id, up.id, up.student_id, up.paid_amount - COALESCE(e.s,0), COALESCE(up.paid_date, up.created_at::date),
+           up.pay_mode, up.ref_no, 'Opening paid amount'
+    FROM university_payables up
+    LEFT JOIN (SELECT payable_id, SUM(amount) AS s FROM university_payment_entries GROUP BY payable_id) e ON e.payable_id=up.id
+    WHERE COALESCE(up.paid_amount,0) > COALESCE(e.s,0)"""
 
 def init_db():
     conn = psycopg2.connect(DATABASE_URL, cursor_factory=psycopg2.extras.RealDictCursor)
@@ -741,7 +862,7 @@ def init_db():
         cur.execute("INSERT INTO courses (tenant_id,name) VALUES (%s,%s) ON CONFLICT DO NOTHING", (default_tenant,c))
     for sub in ['Hindi','English','Education','Political Science','History','Sociology','Commerce','Computer Application','Management','Science','Mathematics']:
         cur.execute("INSERT INTO subjects (tenant_id,name) VALUES (%s,%s) ON CONFLICT DO NOTHING", (default_tenant,sub))
-    for ft in ['Tuition Fee','Examination Fee','Registration Fee','Degree','Migration','Notification','Other Fee']:
+    for ft in ['Admission Fee','Tuition Fee','Examination Fee','Registration Fee','Degree','Migration','Notification','Other Fee']:
         cur.execute("INSERT INTO fee_types (tenant_id,name) VALUES (%s,%s) ON CONFLICT DO NOTHING", (default_tenant,ft))
     for dt in ['Aadhar Card','10th Marksheet','12th Marksheet','Graduation Certificate','Passport Photos','Transfer Certificate','Admission Letter','Admission Confirmation Letter','Course Work Letter','Course Work Marksheet','Examination Hall Ticket','Degree Certificate','Migration Certificate','Migration / PG Document','Provisional Certificate','PG Document','PG Marksheet','PG Degree','Affidavit','All Documents']:
         cur.execute("INSERT INTO document_types (tenant_id,name) VALUES (%s,%s) ON CONFLICT DO NOTHING", (default_tenant,dt))
@@ -799,6 +920,35 @@ def init_db():
               "ALTER TABLE users ADD COLUMN IF NOT EXISTS session_token TEXT",
               "ALTER TABLE users ADD COLUMN IF NOT EXISTS failed_logins INTEGER DEFAULT 0",
               "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login TIMESTAMP",
+              "ALTER TABLE users ADD COLUMN IF NOT EXISTS locked_until TIMESTAMP",
+              "ALTER TABLE associates ADD COLUMN IF NOT EXISTS email TEXT",
+              "ALTER TABLE students ADD COLUMN IF NOT EXISTS tags TEXT",
+              "ALTER TABLE leads ADD COLUMN IF NOT EXISTS assigned_to INTEGER",
+              "ALTER TABLE leads ADD COLUMN IF NOT EXISTS lost_reason TEXT",
+              "ALTER TABLE follow_ups ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'Pending'",
+              "ALTER TABLE follow_ups ADD COLUMN IF NOT EXISTS done_at TIMESTAMP",
+              "ALTER TABLE follow_ups ADD COLUMN IF NOT EXISTS done_by INTEGER",
+              "ALTER TABLE universities ADD COLUMN IF NOT EXISTS contact_person TEXT",
+              "ALTER TABLE universities ADD COLUMN IF NOT EXISTS contact_phone TEXT",
+              "ALTER TABLE universities ADD COLUMN IF NOT EXISTS contact_email TEXT",
+              "ALTER TABLE universities ADD COLUMN IF NOT EXISTS address TEXT",
+              "ALTER TABLE universities ADD COLUMN IF NOT EXISTS notes TEXT",
+              "ALTER TABLE universities ADD COLUMN IF NOT EXISTS mou_path TEXT",
+              "ALTER TABLE universities ADD COLUMN IF NOT EXISTS mou_name TEXT",
+              "ALTER TABLE fee_payments ADD COLUMN IF NOT EXISTS cheque_status TEXT",
+              "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS receipt_prefix TEXT",
+              "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS monthly_target NUMERIC(12,2)",
+              "ALTER TABLE activity_logs ADD COLUMN IF NOT EXISTS changes TEXT",
+              "CREATE TABLE IF NOT EXISTS university_payment_entries (id SERIAL PRIMARY KEY, tenant_id INTEGER, payable_id INTEGER REFERENCES university_payables(id) ON DELETE CASCADE, student_id INTEGER, amount NUMERIC(12,2) NOT NULL, pay_date DATE, pay_mode TEXT, ref_no TEXT, remarks TEXT, created_by INTEGER, created_at TIMESTAMP DEFAULT NOW())",
+              "CREATE INDEX IF NOT EXISTS idx_upe_payable ON university_payment_entries(payable_id)",
+              "ALTER TABLE expenses ADD COLUMN IF NOT EXISTS bill_path TEXT",
+              "ALTER TABLE expenses ADD COLUMN IF NOT EXISTS bill_name TEXT",
+              "ALTER TABLE expenses ADD COLUMN IF NOT EXISTS is_recurring BOOLEAN DEFAULT FALSE",
+              "ALTER TABLE expenses ADD COLUMN IF NOT EXISTS recurring_parent_id INTEGER",
+              "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS opening_cash NUMERIC(12,2) DEFAULT 0",
+              "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS opening_bank NUMERIC(12,2) DEFAULT 0",
+              "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS opening_date DATE",
+              "ALTER TABLE references_ ADD COLUMN IF NOT EXISTS email TEXT",
               "ALTER TABLE students ADD COLUMN IF NOT EXISTS student_code TEXT",
               "ALTER TABLE students ADD COLUMN IF NOT EXISTS external_id TEXT",
               "ALTER TABLE students ADD COLUMN IF NOT EXISTS import_key TEXT",
@@ -834,6 +984,8 @@ def init_db():
               "ALTER TABLE follow_ups ADD COLUMN IF NOT EXISTS tenant_id INTEGER",
               "ALTER TABLE university_payables ADD COLUMN IF NOT EXISTS tenant_id INTEGER",
               "ALTER TABLE expenses ADD COLUMN IF NOT EXISTS tenant_id INTEGER",
+              "CREATE INDEX IF NOT EXISTS idx_fee_payments_tenant_date ON fee_payments(tenant_id, pay_date)",
+              "CREATE INDEX IF NOT EXISTS idx_expenses_tenant_date ON expenses(tenant_id, expense_date)",
               "ALTER TABLE guides ADD COLUMN IF NOT EXISTS tenant_id INTEGER",
               "UPDATE universities SET tenant_id=(SELECT id FROM tenants WHERE name='Sky Eduworld' LIMIT 1) WHERE tenant_id IS NULL",
               "UPDATE academic_sessions SET tenant_id=(SELECT id FROM tenants WHERE name='Sky Eduworld' LIMIT 1) WHERE tenant_id IS NULL",
@@ -906,10 +1058,14 @@ def init_db():
               "ALTER TABLE user_permissions ADD COLUMN IF NOT EXISTS can_view_accounts BOOLEAN DEFAULT FALSE",
               "ALTER TABLE user_permissions ADD COLUMN IF NOT EXISTS can_manage_accounts BOOLEAN DEFAULT FALSE",
               "ALTER TABLE user_permissions ADD COLUMN IF NOT EXISTS can_view_profit_report BOOLEAN DEFAULT FALSE",
-              "UPDATE users SET is_active=TRUE WHERE is_active IS NULL"]:
-        try: cur.execute(m)
-        except Exception: conn.rollback()
-    conn.commit(); conn.close(); print("ÃƒÂ¢Ã…â€œÃ¢â‚¬Â¦ Phase 2 DB ready.")
+              "UPDATE users SET is_active=TRUE WHERE is_active IS NULL",
+              RECONCILE_UNIV_ENTRIES_SQL]:
+        # Commit each migration on its own: before, one failing statement rolled
+        # back every earlier statement in this list too.
+        try: cur.execute(m); conn.commit()
+        except Exception as ex:
+            conn.rollback(); print('migration skipped:', m[:70], '->', str(ex)[:120])
+    conn.commit(); conn.close(); print("Phase 2 DB ready.")
 
 # App startup pe init_db run karo
 with app.app_context():
@@ -925,6 +1081,12 @@ try:
     app.register_blueprint(student_bp)
 except Exception as _sp_ex:
     print('student_portal blueprint not loaded:', _sp_ex)
+try:
+    from extras import extras_bp
+    app.register_blueprint(extras_bp)
+except Exception as _ex_ex:
+    import traceback; traceback.print_exc()
+    print('extras blueprint not loaded:', _ex_ex)
 
 @app.route('/')
 def index(): return send_from_directory('static','index.html')
@@ -934,7 +1096,16 @@ def index(): return send_from_directory('static','index.html')
 def serve_upload(filename):
     if filename.startswith('doc_') and not is_admin():
         return jsonify({'error':'Only Admin/Super Admin can open uploaded document files'}), 403
-    return send_from_directory(UPLOAD_FOLDER, filename)
+    # Tenant check: a file may only be opened by staff of the tenant that owns it.
+    m = re.match(r'^(doc|student|guide|ext|exp|univ|pay)_(?:s)?(\d+)_', filename)
+    if m and not is_super_admin():
+        table = {'doc':'documents','student':'students','guide':'guides','ext':'students','exp':'expenses','univ':'universities','pay':'payment_requests'}[m.group(1)]
+        if m.group(1) == 'doc' and filename.startswith('doc_s'):
+            table = 'students'  # student-portal uploads: doc_s<student_id>_...
+        owner = q(f"SELECT tenant_id FROM {table} WHERE id=%s", (int(m.group(2)),), one=True)
+        if not owner or not ensure_tenant_access(owner.get('tenant_id')):
+            return jsonify({'error':'Access denied'}), 403
+    return send_upload(filename)
 
 # AUTH
 @app.route('/api/login', methods=['POST'])
@@ -958,6 +1129,8 @@ def login():
         bypasses an existing admin's password (unlike the old recovery-mode
         logic this replaces)."""
         try:
+            if q("SELECT 1 FROM users WHERE LOWER(role)='super admin' OR LOWER(username)='admin' LIMIT 1", one=True) if q("SELECT to_regclass('public.users') AS t", one=True)['t'] else None:
+                return  # normal case: schema + admin already exist, nothing to do
             q("CREATE TABLE IF NOT EXISTS tenants (id SERIAL PRIMARY KEY, name TEXT UNIQUE NOT NULL, status TEXT DEFAULT 'Active', subscription_start DATE DEFAULT CURRENT_DATE, subscription_end DATE, plan_name TEXT DEFAULT 'Custom', client_code TEXT UNIQUE, custom_domain TEXT, subdomain TEXT, logo_url TEXT, letterhead_text TEXT, grace_days INTEGER DEFAULT 0, crm_status TEXT DEFAULT 'Active Client', next_followup_date DATE, crm_notes TEXT, max_students INTEGER, max_users INTEGER, storage_limit_mb INTEGER, notes TEXT, created_at TIMESTAMP DEFAULT NOW())", commit=True)
             q("CREATE TABLE IF NOT EXISTS users (id SERIAL PRIMARY KEY, tenant_id INTEGER, username TEXT UNIQUE NOT NULL, password TEXT NOT NULL, full_name TEXT NOT NULL DEFAULT 'Admin', role TEXT NOT NULL DEFAULT 'Staff', is_active BOOLEAN DEFAULT TRUE, session_token TEXT, failed_logins INTEGER DEFAULT 0, last_login TIMESTAMP, created_at TIMESTAMP DEFAULT NOW())", commit=True)
             q("INSERT INTO tenants (name,status,notes) VALUES (%s,%s,%s) ON CONFLICT (name) DO NOTHING", ('Sky Eduworld','Active','Default tenant for existing data'), commit=True)
@@ -979,6 +1152,12 @@ def login():
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login TIMESTAMP",
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS locked_until TIMESTAMP",
             ]:
+                # ALTER TABLE locks the whole table even when the column already
+                # exists, so only run the ones that are actually missing (this
+                # used to run on EVERY admin login and could stall it).
+                mt = re.match(r"ALTER TABLE (\w+) ADD COLUMN IF NOT EXISTS (\w+)", sql)
+                if mt and q("SELECT 1 FROM information_schema.columns WHERE table_name=%s AND column_name=%s", (mt.group(1), mt.group(2)), one=True):
+                    continue
                 q(sql, commit=True)
             existing_admin = q("SELECT id FROM users WHERE LOWER(role)='super admin' OR LOWER(username)='admin' LIMIT 1", one=True)
             if not existing_admin:
@@ -1064,6 +1243,9 @@ def login():
           (user.get('tenant_id'), user['id'], user['username'], 'Success', ip), commit=True)
     except Exception: pass
     record_active_session(user, token)
+    # Staff login replaces any student-portal login in the same browser.
+    for k in ('student_id', 'is_student', 'student_session_token', 'owner_user_id', 'partner_id', 'is_partner', 'partner_session_token'):
+        session.pop(k, None)
     session.permanent = True
     session['user_id'] = user['id']; session['username'] = user['username']; session['tenant_id'] = user.get('tenant_id')
     session['role'] = user['role']; session['session_token'] = token; session['csrf_token'] = csrf_token
@@ -1080,7 +1262,7 @@ def login_with_diagnostics():
             pass
         if os.environ.get('LOGIN_DEBUG', '0') == '1':
             return jsonify({'error': f'Login server error: {type(ex).__name__}: {str(ex)[:500]}'}), 500
-        return jsonify({'error': 'Login server error. Render me LOGIN_DEBUG=1 set karke redeploy karein, phir exact error screen par dikhega.'}), 500
+        return jsonify({'error': 'Login server error. Set LOGIN_DEBUG=1 on the server and redeploy to see the exact error.'}), 500
 app.view_functions['login'] = login_with_diagnostics
 
 @app.route('/api/logout', methods=['POST'])
@@ -1140,7 +1322,7 @@ def dashboard():
     if is_super_admin():
         user_summary = [serialize(r) for r in q("SELECT u.id, u.full_name, u.role, u.last_login, COUNT(s.id) AS student_count, COALESCE(SUM(s.paid),0) AS total_collected, COALESCE(SUM(s.total_fee-s.paid),0) AS outstanding FROM users u LEFT JOIN students s ON s.created_by=u.id AND s.tenant_id=u.tenant_id WHERE u.tenant_id=%s GROUP BY u.id,u.full_name,u.role,u.last_login ORDER BY student_count DESC", (current_tenant_id(),))]
     try:
-        followups = q("SELECT f.*, s.name AS student_name FROM follow_ups f LEFT JOIN students s ON s.id=f.student_id WHERE f.next_date >= CURRENT_DATE AND f.next_date <= CURRENT_DATE+7 AND f.created_by=%s ORDER BY f.next_date LIMIT 5", (uid,))
+        followups = q("SELECT f.*, s.name AS student_name FROM follow_ups f LEFT JOIN students s ON s.id=f.student_id WHERE f.tenant_id=%s AND f.next_date >= CURRENT_DATE AND f.next_date <= CURRENT_DATE+7 AND COALESCE(f.status,'Pending')<>'Done' AND f.created_by=%s ORDER BY f.next_date LIMIT 5", (current_tenant_id(),uid))
     except Exception: followups = []
     expiring_tenants = []
     if is_super_admin():
@@ -1170,7 +1352,43 @@ def dashboard():
             stats['pending_subscription_amount'] = 0; stats['pending_subscription_count'] = 0; usage_analytics = []
     else:
         usage_analytics = []
+    # Period (date range) figures + collection trend + monthly target
+    tid = current_tenant_id()
+    pf, pt = parse_date_value(request.args.get('from')), parse_date_value(request.args.get('to'))
+    pcond, pparams = "", []
+    if pf: pcond += " AND COALESCE(fp.pay_date,fp.created_at::date) >= %s"; pparams.append(pf)
+    if pt: pcond += " AND COALESCE(fp.pay_date,fp.created_at::date) <= %s"; pparams.append(pt)
+    pc = q(f"SELECT COALESCE(SUM(fp.amount),0) AS t, COUNT(*)::int AS c FROM fee_payments fp JOIN students s ON s.id=fp.student_id WHERE COALESCE(fp.cheque_status,'')<>'Bounced' {pcond} {fs}", pparams + list(fp), one=True)
+    acond, aparams = "", []
+    if pf: acond += " AND COALESCE(s.adm_date,s.created_at::date) >= %s"; aparams.append(pf)
+    if pt: acond += " AND COALESCE(s.adm_date,s.created_at::date) <= %s"; aparams.append(pt)
+    pa = q(f"SELECT COUNT(*)::int AS c, COALESCE(SUM(s.total_fee),0) AS business FROM students s WHERE COALESCE(s.status,'Active')<>'Draft' {acond} {fs}", aparams + list(fp), one=True)
+    stats['period_collection'] = float(pc['t'] or 0); stats['period_receipts'] = pc['c']
+    stats['period_admissions'] = pa['c']; stats['period_business'] = float(pa['business'] or 0)
+    tf_from = date.fromisoformat(pf) if pf else date.today() - timedelta(days=29)
+    tf_to = date.fromisoformat(pt) if pt else date.today()
+    monthly = (tf_to - tf_from).days > 62
+    bucket = "TO_CHAR(COALESCE(fp.pay_date,fp.created_at::date),'YYYY-MM')" if monthly else "COALESCE(fp.pay_date,fp.created_at::date)::text"
+    tr = q(f"""SELECT {bucket} AS b, COALESCE(SUM(fp.amount),0) AS amount FROM fee_payments fp JOIN students s ON s.id=fp.student_id
+               WHERE COALESCE(fp.cheque_status,'')<>'Bounced' AND COALESCE(fp.pay_date,fp.created_at::date) BETWEEN %s AND %s {fs} GROUP BY 1""",
+           [tf_from, tf_to] + list(fp))
+    got = {r['b']: float(r['amount'] or 0) for r in tr}
+    trend = []
+    if monthly:
+        y, m = tf_from.year, tf_from.month
+        while (y, m) <= (tf_to.year, tf_to.month) and len(trend) < 60:
+            k = f"{y}-{m:02d}"; trend.append({'label': k, 'amount': got.get(k, 0)})
+            m += 1
+            if m > 12: y, m = y + 1, 1
+    else:
+        dcur = tf_from
+        while dcur <= tf_to:
+            trend.append({'label': dcur.isoformat(), 'amount': got.get(dcur.isoformat(), 0)}); dcur += timedelta(days=1)
+    ten = q("SELECT monthly_target FROM tenants WHERE id=%s", (tid,), one=True) or {}
+    mc = q(f"SELECT COALESCE(SUM(fp.amount),0) AS t FROM fee_payments fp JOIN students s ON s.id=fp.student_id WHERE COALESCE(fp.cheque_status,'')<>'Bounced' AND COALESCE(fp.pay_date,fp.created_at::date) >= date_trunc('month', CURRENT_DATE)::date {fs}", list(fp), one=True)
+    target = {'monthly_target': float(ten.get('monthly_target') or 0), 'month_collection': float(mc['t'] or 0)}
     return jsonify({'stats':{k:float(v) if isinstance(v,(int,float)) else v for k,v in stats.items()},
+                    'trend':trend,'trend_monthly':monthly,'target':target,
                     'recent':[serialize(r) for r in recent],'fee_tracker':[serialize(r) for r in fee_tracker],
                     'universities':univs,'user_summary':user_summary,'permissions':perms,
                     'upcoming_followups':[serialize(r) for r in followups],
@@ -1275,19 +1493,19 @@ def app_insights():
     insights=[]
     try:
         inactive=q("SELECT COUNT(*) AS c FROM leads WHERE status NOT IN ('Converted','Lost') AND created_at < NOW()-INTERVAL '7 days' AND tenant_id=%s", (current_tenant_id(),), one=True)
-        if inactive and inactive['c']: insights.append({'type':'CRM','title':'Inactive leads', 'detail':f"{inactive['c']} leads 7 din se update nahi hue."})
+        if inactive and inactive['c']: insights.append({'type':'CRM','title':'Inactive leads', 'detail':f"{inactive['c']} leads have not been updated for 7 days."})
     except Exception: pass
     try:
         due=q(f"SELECT COUNT(*) AS c, COALESCE(SUM(fi.amount),0) AS amount FROM fee_installments fi JOIN students s ON s.id=fi.student_id WHERE fi.status='Pending' AND fi.due_date<CURRENT_DATE {fs}", fp, one=True)
-        if due and due['c']: insights.append({'type':'Finance','title':'Overdue fee recovery', 'detail':f"{due['c']} installments overdue hain, approx Rs {float(due['amount'] or 0):,.0f}."})
+        if due and due['c']: insights.append({'type':'Finance','title':'Overdue fee recovery', 'detail':f"{due['c']} installments are overdue, about Rs {float(due['amount'] or 0):,.0f}."})
     except Exception: pass
     try:
         docs=q(f"SELECT COUNT(*) AS c FROM students s WHERE TRUE {fs} AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.student_id=s.id)", fp, one=True)
-        if docs and docs['c']: insights.append({'type':'Documents','title':'No documents uploaded', 'detail':f"{docs['c']} students ke documents abhi missing hain."})
+        if docs and docs['c']: insights.append({'type':'Documents','title':'No documents uploaded', 'detail':f"{docs['c']} students have missing documents."})
     except Exception: pass
     try:
         course=q(f"SELECT COALESCE(course,'Unknown') AS course, COUNT(*) AS c, COALESCE(SUM(paid),0) AS paid FROM students s WHERE TRUE {fs} GROUP BY COALESCE(course,'Unknown') ORDER BY paid ASC LIMIT 1", fp, one=True)
-        if course and course['c']: insights.append({'type':'Business','title':'Course watch', 'detail':f"{course['course']} me collections low/track karne layak hain."})
+        if course and course['c']: insights.append({'type':'Business','title':'Course watch', 'detail':f"{course['course']} collections need attention."})
     except Exception: pass
     return jsonify(insights[:8])
 
@@ -1296,7 +1514,7 @@ def app_insights():
 @require_perm('can_view_documents')
 def document_alerts():
     uid=session['user_id']; fs, fp = student_filter(uid,'s')
-    rows=q(f"""SELECT d.*, s.name AS student_name FROM documents d JOIN students s ON s.id=d.student_id
+    rows=q(f"""SELECT d.*, s.name AS student_name, (d.expiry_date - CURRENT_DATE)::int AS days_left FROM documents d JOIN students s ON s.id=d.student_id
               WHERE d.expiry_date IS NOT NULL AND d.expiry_date <= CURRENT_DATE+30 {fs}
               ORDER BY d.expiry_date LIMIT 30""", fp)
     return jsonify([serialize(r) for r in rows])
@@ -1346,7 +1564,7 @@ def approval_status(aid):
 def work_today():
     uid=session['user_id']; fs, fp = student_filter(uid,'s')
     tasks=[]
-    for r in q("SELECT f.*, s.name AS student_name, l.name AS lead_name FROM follow_ups f LEFT JOIN students s ON s.id=f.student_id LEFT JOIN leads l ON l.id=f.lead_id WHERE f.next_date<=CURRENT_DATE AND (f.created_by=%s OR %s) ORDER BY f.next_date LIMIT 12", (uid,is_super_admin())):
+    for r in q("SELECT f.*, s.name AS student_name, l.name AS lead_name FROM follow_ups f LEFT JOIN students s ON s.id=f.student_id LEFT JOIN leads l ON l.id=f.lead_id WHERE f.tenant_id=%s AND f.next_date<=CURRENT_DATE AND COALESCE(f.status,'Pending')<>'Done' AND (f.created_by=%s OR %s) ORDER BY f.next_date LIMIT 12", (current_tenant_id(),uid,is_admin())):
         tasks.append({'type':'Follow-up','title':r.get('student_name') or r.get('lead_name') or 'Follow-up','detail':r.get('note'),'date':serialize(r).get('next_date')})
     for r in q(f"SELECT fi.*, s.name AS student_name, s.mobile FROM fee_installments fi JOIN students s ON s.id=fi.student_id WHERE fi.status='Pending' AND fi.due_date<=CURRENT_DATE {fs} ORDER BY fi.due_date LIMIT 12", fp):
         tasks.append({'type':'Fee Due','title':r.get('student_name'),'detail':f"Rs {r.get('amount')} due",'date':serialize(r).get('due_date'),'student_id':r.get('student_id')})
@@ -1368,25 +1586,17 @@ def lead_pipeline():
 
 @app.route('/api/leads/<int:lid>/status', methods=['PUT'])
 @login_required
+@require_perm('can_manage_leads')
 def lead_status_update(lid):
-    status=(request.json or {}).get('status') or 'New'
+    d = request.json or {}
+    status=d.get('status') or 'New'
     if status not in ('New','Contacted','Interested','Document Pending','Converted','Lost'): return jsonify({'error':'Invalid status'}), 400
     tf,tp=tenant_filter('', include_super=True)
-    row=q_ret("UPDATE leads SET status=%s WHERE id=%s"+tf+" RETURNING *", (status,lid,*tp))
-    if not row: return jsonify({'error':'Lead not found'}), 404
-    log_action('Status','Lead',lid,status)
+    old=q("SELECT status, lost_reason FROM leads WHERE id=%s"+tf, (lid,*tp), one=True)
+    if not old: return jsonify({'error':'Lead not found'}), 404
+    row=q_ret("UPDATE leads SET status=%s, lost_reason=CASE WHEN %s='Lost' THEN COALESCE(%s, lost_reason) ELSE lost_reason END WHERE id=%s"+tf+" RETURNING *", (status,status,d.get('lost_reason') or None,lid,*tp))
+    log_action('Status','Lead',lid,status,{'status':[old.get('status'),status]} if old.get('status')!=status else None)
     return jsonify(serialize(row))
-
-@app.route('/api/message-templates')
-@login_required
-def message_templates():
-    return jsonify([
-        {'name':'Fee Due','text':'Namaste {name}, aapki fee {amount} pending hai. Kripya payment complete karein. - Sky Eduworld'},
-        {'name':'Document Pending','text':'Namaste {name}, admission process ke liye {documents} pending hai. Kripya documents bhejein.'},
-        {'name':'Admission Confirmation','text':'Congratulations {name}, aapka admission {course} me process ho gaya hai.'},
-        {'name':'Follow-up Reminder','text':'Namaste {name}, aapke admission ke sambandh me follow-up ke liye call/WhatsApp karein.'},
-        {'name':'Receipt Shared','text':'Namaste {name}, aapki payment receipt no. {receipt_no} generate ho gayi hai.'}
-    ])
 
 @app.route('/api/fee-calendar')
 @login_required
@@ -1465,15 +1675,15 @@ def parse_wallet_payload(d, existing_id=None):
     et = 'Credit' if d.get('entry_type') == 'Credit' else 'Debit'
     tid = int(d.get('tenant_id') or current_tenant_id())
     if et == 'Credit' and not is_super_admin():
-        return None, ({'error':'Credit entry sirf Super Admin kar sakta hai'}, 403)
+        return None, ({'error':'Only the Super Admin can add a credit entry'}, 403)
     if is_super_admin() and et == 'Credit' and not d.get('tenant_id'):
-        return None, ({'error':'Credit ke liye tenant select karein'}, 400)
+        return None, ({'error':'Select a client for the credit entry'}, 400)
     if not is_super_admin() and tid != current_tenant_id():
         return None, ({'error':'Access denied'}, 403)
     student_id = d.get('student_id') or None
     if et == 'Debit':
         if not student_id:
-            return None, ({'error':'Debit entry ke liye student select karein'}, 400)
+            return None, ({'error':'Select a student for the debit entry'}, 400)
         if wallet_balance(tid, existing_id) < amount:
             return None, ({'error':'You do not have sufficient balance'}, 400)
     if student_id:
@@ -1532,7 +1742,11 @@ def get_students():
     registration = request.args.get('registration','').strip().lower()
     target_user = request.args.get('user_id'); sess_id = request.args.get('session_id')
     fs, fp = student_filter(uid, 's')
-    sql = f"SELECT s.*, u.full_name AS created_by_name, ac.name AS session_name FROM students s LEFT JOIN users u ON u.id=s.created_by LEFT JOIN academic_sessions ac ON ac.id=s.session_id WHERE TRUE {fs}"
+    sql = f"""SELECT s.*, u.full_name AS created_by_name, ac.name AS session_name,
+              (SELECT MAX(COALESCE(fp.pay_date, fp.created_at::date)) FROM fee_payments fp WHERE fp.student_id=s.id) AS last_payment_date,
+              (SELECT MIN(fi.due_date) FROM fee_installments fi WHERE fi.student_id=s.id AND COALESCE(fi.status,'Pending')<>'Paid') AS next_due_date,
+              (SELECT COUNT(*) FROM documents dd WHERE dd.student_id=s.id)::int AS docs_count
+              FROM students s LEFT JOIN users u ON u.id=s.created_by LEFT JOIN academic_sessions ac ON ac.id=s.session_id WHERE TRUE {fs}"""
     params = list(fp)
     if is_super_admin() and target_user: sql += " AND s.created_by=%s"; params.append(int(target_user))
     if search:
@@ -1577,12 +1791,17 @@ def add_student():
         cur.execute("INSERT INTO fee_payments (tenant_id,student_id,recorded_by,amount,fee_type,pay_mode,ref_no,pay_date) VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
                     (tid,row['id'],uid,paid,'Initial Payment',d.get('pay_mode'),d.get('utr'),d.get('adm_date') or None))
         payment_id = cur.fetchone()['id']
-        cur.execute("UPDATE fee_payments SET receipt_no=%s WHERE id=%s", (next_receipt_no(payment_id), payment_id))
+        cur.execute("UPDATE fee_payments SET receipt_no=%s WHERE id=%s", (next_receipt_no(payment_id, tid), payment_id))
         conn.commit()
     if row:
         assign_student_code(row['id'])
         row = q('SELECT * FROM students WHERE id=%s', (row['id'],), one=True)
-    if row and float(d.get('univ_fee',0) or 0) > 0:
+    warnings = []
+    if row and isinstance(d.get('fee_components'), list):
+        warnings += sync_student_fee_structure(row['id'], tid, uid, d['fee_components'])
+    if row and isinstance(d.get('univ_components'), list):
+        warnings += sync_university_structure(row['id'], tid, uid, d['univ_components'])
+    elif row and float(d.get('univ_fee',0) or 0) > 0:
         q_ret("INSERT INTO university_payables (tenant_id,student_id,created_by,university,student,amount,fee_type,status,remarks) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id", (tid,row['id'],uid,d.get('university'),d.get('name'),d.get('univ_fee',0),'Tuition','Pending','Auto from student admission'))
     if row and d.get('guide_id'):
         try:
@@ -1590,7 +1809,9 @@ def add_student():
         except ValueError as e:
             return jsonify({'error':str(e)}), 400
     log_action('Add','Student',row['id'] if row else None, d.get('name'))
-    return jsonify(serialize(row)), 201
+    if row: row = q('SELECT * FROM students WHERE id=%s', (row['id'],), one=True)
+    out = serialize(row); out['warnings'] = warnings
+    return jsonify(out), 201
 
 @app.route('/api/students/<int:sid>', methods=['GET'])
 @login_required
@@ -1655,7 +1876,7 @@ def cleanup_student_related_rows(student_ids=None, student_names=None, tenant_id
 @require_perm('can_edit_student')
 def update_student(sid):
     uid = session['user_id']; fs, fp = student_filter(uid)
-    existing = q(f"SELECT id,name,status,tenant_id FROM students WHERE id=%s {fs}", [sid]+list(fp), one=True)
+    existing = q(f"SELECT * FROM students WHERE id=%s {fs}", [sid]+list(fp), one=True)
     if not existing:
         return jsonify({'error':'Not found or access denied'}), 404
     d = request.json or {}
@@ -1668,8 +1889,22 @@ def update_student(sid):
         assign_student_to_guide(sid, d.get('guide_id'))
     except ValueError as e:
         return jsonify({'error':str(e)}), 400
-    log_action('Edit','Student',sid,d.get('name'))
-    return jsonify(serialize(row))
+    # Totals always follow the components when components exist (the typed
+    # total_fee / univ_fee is only used for students without any components).
+    warnings = []
+    stid = existing.get('tenant_id')
+    if isinstance(d.get('fee_components'), list):
+        warnings += sync_student_fee_structure(sid, stid, uid, d['fee_components'])
+    elif q("SELECT 1 FROM fee_installments WHERE student_id=%s LIMIT 1", (sid,), one=True):
+        refresh_student_fee_total(sid)
+    if isinstance(d.get('univ_components'), list):
+        warnings += sync_university_structure(sid, stid, uid, d['univ_components'])
+    elif q("SELECT 1 FROM university_payables WHERE student_id=%s LIMIT 1", (sid,), one=True):
+        refresh_student_univ_fee(sid)
+    row = q('SELECT * FROM students WHERE id=%s', (sid,), one=True)
+    log_action('Edit','Student',sid,row.get('name'), diff_rows(existing, row, ['name','father','mother','dob','gender','mobile','email','aadhar','address','state','district','pincode','course','branch','subject','university','batch','enroll_no','roll_no','adm_date','status','total_fee','univ_fee','apaar_id','remarks']))
+    out = serialize(row); out['warnings'] = warnings
+    return jsonify(out)
 
 @app.route('/api/students/<int:sid>', methods=['DELETE'])
 @login_required
@@ -1684,6 +1919,55 @@ def delete_student(sid):
     q("DELETE FROM students WHERE id=%s AND tenant_id=%s", (sid,st.get('tenant_id') if st.get('tenant_id') else current_tenant_id()), commit=True)
     return jsonify({'success':True})
 
+
+@app.route('/api/students/bulk-status', methods=['POST'])
+@login_required
+@require_perm('can_edit_student')
+def bulk_status_students():
+    d = request.json or {}
+    status = (d.get('status') or '').strip()
+    ids = [int(x) for x in (d.get('ids') or []) if str(x).isdigit()]
+    if not status or not ids: return jsonify({'error':'Select a status and at least one student'}), 400
+    fs, fp = student_filter(session['user_id'], 's')
+    rows = q(f"SELECT s.id, s.status FROM students s WHERE s.id = ANY(%s) {fs}", [ids] + list(fp))
+    ok = [r['id'] for r in rows]
+    if ok:
+        q("UPDATE students SET status=%s WHERE id = ANY(%s)", (status, ok), commit=True)
+        log_action('Bulk Status', 'Student', None, f"{len(ok)} students -> {status}", {'ids': [ok, status]})
+    return jsonify({'success': True, 'updated': len(ok)})
+
+@app.route('/api/students/<int:sid>/tags', methods=['PUT'])
+@login_required
+@require_perm('can_edit_student')
+def student_tags(sid):
+    fs, fp = student_filter(session['user_id'], 's')
+    st = q(f"SELECT s.id, s.tags FROM students s WHERE s.id=%s {fs}", [sid] + list(fp), one=True)
+    if not st: return jsonify({'error':'Not found or access denied'}), 404
+    tags = ', '.join(dict.fromkeys(t.strip()[:30] for t in str((request.json or {}).get('tags') or '').split(',') if t.strip()))[:300]
+    q("UPDATE students SET tags=%s WHERE id=%s", (tags or None, sid), commit=True)
+    log_action('Edit', 'Student', sid, 'Tags', {'tags': [st.get('tags'), tags]})
+    return jsonify({'success': True, 'tags': tags})
+
+@app.route('/api/students/<int:sid>/documents.zip')
+@login_required
+@admin_required
+def student_documents_zip(sid):
+    import zipfile
+    fs, fp = student_filter(session['user_id'], 's')
+    st = q(f"SELECT s.id, s.name, s.student_code FROM students s WHERE s.id=%s {fs}", [sid] + list(fp), one=True)
+    if not st: return jsonify({'error':'Not found or access denied'}), 404
+    docs = q("SELECT doc_type, file_path, file_name FROM documents WHERE student_id=%s AND file_path IS NOT NULL", (sid,))
+    buf = io.BytesIO(); n = 0
+    with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as z:
+        for dct in docs:
+            full = os.path.join(UPLOAD_FOLDER, os.path.basename(dct['file_path']))
+            if os.path.exists(full):
+                ext = dct['file_path'].rsplit('.', 1)[-1]
+                z.write(full, f"{n+1:02d}_{re.sub(r'[^A-Za-z0-9]+','_',dct.get('doc_type') or 'Document')}.{ext}"); n += 1
+    if not n: return jsonify({'error':'This student has no document files'}), 404
+    log_action('Download', 'Document', sid, f'ZIP ({n} files)')
+    fname = re.sub(r'[^A-Za-z0-9]+', '_', f"{st.get('student_code') or sid}_{st.get('name') or ''}_documents") + '.zip'
+    return Response(buf.getvalue(), mimetype='application/zip', headers={'Content-Disposition': f'attachment; filename={fname}'})
 
 @app.route('/api/students/bulk-delete', methods=['POST'])
 @login_required
@@ -1724,7 +2008,7 @@ def upload_photo(sid):
     if storage_error: return jsonify({'error':storage_error}), 403
     ext = file.filename.rsplit('.',1)[1].lower()
     filename = f"student_{sid}_photo_{uuid.uuid4().hex[:8]}.{ext}"
-    file.save(os.path.join(UPLOAD_FOLDER, filename))
+    store_upload(file, filename, current_tenant_id())
     q("UPDATE students SET photo_path=%s WHERE id=%s AND tenant_id=%s", (filename,sid,st.get('tenant_id')), commit=True)
     q_ret("INSERT INTO student_photos (tenant_id,student_id,file_path,file_name,uploaded_by) VALUES (%s,%s,%s,%s,%s) RETURNING id",
           (st.get('tenant_id'), sid, filename, file.filename, session['user_id']))
@@ -1739,49 +2023,51 @@ def get_payments(sid):
     st = q(f"SELECT id,tenant_id FROM students s WHERE s.id=%s {fs}", [sid]+list(fp), one=True)
     if not st: return jsonify({'error':'Not found or access denied'}), 404
     rows = q("SELECT fp.*, u.full_name AS by_name FROM fee_payments fp LEFT JOIN users u ON u.id=fp.recorded_by WHERE fp.student_id=%s AND fp.tenant_id=%s ORDER BY fp.id DESC", (sid,st.get('tenant_id')))
-    out = []
-    for r in rows:
-        sr = serialize(r)
-        score = 30
-        try:
-            if r.get('subscription_end') and _date_value(r.get('subscription_end')) and _date_value(r.get('subscription_end')) >= date.today(): score += 25
-            if (r.get('status') or 'Active') == 'Active': score += 20
-            if int(r.get('student_count') or 0) > 0: score += 15
-            last_login = q("SELECT MAX(last_login) AS last_login FROM users WHERE tenant_id=%s", (r['id'],), one=True)
-            if last_login and last_login.get('last_login') and (datetime.now() - last_login['last_login']).days <= 15: score += 10
-        except Exception: pass
-        sr['health_score'] = min(score, 100)
-        out.append(sr)
-    return jsonify(out)
+    return jsonify([serialize(r) for r in rows])
 
 @app.route('/api/students/<int:sid>/payments', methods=['POST'])
 @login_required
 @require_perm('can_add_payment')
 def add_payment(sid):
-    uid = session['user_id']; d = request.json or {}; amount = float(d.get('amount',0) or 0)
+    uid = session['user_id']; d = request.json or {}
+    try: amount = float(d.get('amount',0) or 0)
+    except (TypeError, ValueError): amount = 0
+    if amount <= 0: return jsonify({'error':'Enter a valid amount'}), 400
     fs, fp = student_filter(uid)
     student = q(f"SELECT * FROM students WHERE id=%s {fs}", [sid]+list(fp), one=True)
-    if not student: return jsonify({'error':'Not found or access denied'}), 404
-    new_paid = min(float(student['paid']) + amount, float(student['total_fee']))
-    conn = get_db(); cur = conn.cursor()
-    cur.execute("UPDATE students SET paid=%s WHERE id=%s", (new_paid,sid))
+    if not student: return jsonify({'error':'Student not found or access denied'}), 404
     installment_id = d.get('installment_id') or None
     if installment_id and not q("SELECT id FROM fee_installments WHERE id=%s AND student_id=%s", (installment_id, sid), one=True):
-        return jsonify({'error':'Selected fee breakup not found'}), 404
-    cur.execute("INSERT INTO fee_payments (tenant_id,student_id,recorded_by,installment_id,amount,fee_type,pay_mode,ref_no,pay_date,remarks) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
-                (student.get('tenant_id'),sid,uid,installment_id,amount,d.get('fee_type','Tuition Fee'),d.get('pay_mode','Cash'),d.get('ref_no',''),d.get('pay_date') or date.today().isoformat(),d.get('remarks','')))
+        return jsonify({'error':'Selected fee component not found'}), 404
+    res = create_fee_payment(student, uid, amount, d.get('fee_type','Tuition Fee'), d.get('pay_mode','Cash'), d.get('ref_no',''),
+                             d.get('pay_date') or date.today().isoformat(), d.get('remarks',''), installment_id, d.get('cheque_status'))
+    updated = q("SELECT * FROM students WHERE id=%s", (sid,), one=True)
+    return jsonify({'success':True,'new_paid':res['new_paid'],'payment_id':res['payment_id'],'receipt_no':res['receipt_no'],
+                    'pay_date':d.get('pay_date') or date.today().isoformat(),'student':serialize(updated)})
+
+def create_fee_payment(student, uid, amount, fee_type, pay_mode, ref_no, pay_date, remarks, installment_id=None, cheque_status=None):
+    """Single place that records a student fee payment (staff entry, UPI approval, ...)."""
+    sid = student['id']
+    conn = get_db(); cur = conn.cursor()
+    cur.execute("INSERT INTO fee_payments (tenant_id,student_id,recorded_by,installment_id,amount,fee_type,pay_mode,ref_no,pay_date,remarks,cheque_status) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+                (student.get('tenant_id'),sid,uid,installment_id,amount,fee_type or 'Tuition Fee',pay_mode or 'Cash',ref_no or '',pay_date or date.today().isoformat(),remarks or '',
+                 cheque_status if cheque_status in ('Received','Cleared','Bounced') else None))
     payment_id = cur.fetchone()['id']
-    cur.execute("UPDATE fee_payments SET receipt_no=%s WHERE id=%s", (next_receipt_no(payment_id), payment_id))
-    if d.get('installment_id'):
+    receipt_no = next_receipt_no(payment_id, student.get('tenant_id'))
+    cur.execute("UPDATE fee_payments SET receipt_no=%s WHERE id=%s", (receipt_no, payment_id))
+    if installment_id:
         cur.execute("""UPDATE fee_installments
                        SET status=CASE WHEN COALESCE((SELECT SUM(amount) FROM fee_payments WHERE installment_id=%s),0) >= amount THEN 'Paid' ELSE 'Pending' END,
                            paid_date=CASE WHEN COALESCE((SELECT SUM(amount) FROM fee_payments WHERE installment_id=%s),0) >= amount THEN CURRENT_DATE ELSE NULL END
-                       WHERE id=%s""", (d['installment_id'], d['installment_id'], d['installment_id']))
+                       WHERE id=%s""", (installment_id, installment_id, installment_id))
+    # paid is always the real sum of payments (bounced cheques excluded)
+    cur.execute("UPDATE students SET paid="+PAID_SUM_SQL+" WHERE id=%s RETURNING paid", (sid,sid))
+    new_paid = float(cur.fetchone()['paid'] or 0)
     conn.commit()
-    log_action('Payment','Fee',sid,f"Rs{amount}")
-    if new_paid >= float(student['total_fee']): notify_user(uid,'Fee Cleared!',f"{student['name']} ka poora fee jama ho gaya.",'success')
-    updated = q("SELECT * FROM students WHERE id=%s", (sid,), one=True)
-    return jsonify({'success':True,'new_paid':new_paid,'student':serialize(updated)})
+    log_action('Payment','Fee',sid,f"Rs{amount} {receipt_no}")
+    if uid and new_paid >= float(student.get('total_fee') or 0) > 0:
+        notify_user(uid,'Fee cleared',f"{student['name']} has paid the full fee.",'success')
+    return {'payment_id': payment_id, 'receipt_no': receipt_no, 'new_paid': new_paid}
 
 @app.route('/api/students/<int:sid>/payments/<int:pid>', methods=['PUT','DELETE'])
 @login_required
@@ -1803,17 +2089,124 @@ def payment_item(sid, pid):
              SET status=CASE WHEN COALESCE((SELECT SUM(amount) FROM fee_payments WHERE installment_id=%s),0) >= amount THEN 'Paid' ELSE 'Pending' END,
                  paid_date=CASE WHEN COALESCE((SELECT SUM(amount) FROM fee_payments WHERE installment_id=%s),0) >= amount THEN CURRENT_DATE ELSE NULL END
              WHERE id=%s""", (old.get('installment_id'), old.get('installment_id'), old.get('installment_id')), commit=True)
-    total=q("SELECT COALESCE(SUM(amount),0) AS paid FROM fee_payments WHERE student_id=%s", (sid,), one=True)['paid']
-    q("UPDATE students SET paid=%s WHERE id=%s", (total,sid), commit=True)
+    q("UPDATE students SET paid="+PAID_SUM_SQL+" WHERE id=%s", (sid,sid), commit=True)
+    new_row = q("SELECT * FROM fee_payments WHERE id=%s", (pid,), one=True)
+    log_action('Delete' if request.method == 'DELETE' else 'Edit', 'Payment', sid,
+               f"{student.get('name')} - {old.get('receipt_no') or ('#'+str(pid))}",
+               diff_rows(old, new_row or {}, ['amount','fee_type','pay_mode','ref_no','pay_date','remarks']))
     updated=q("SELECT * FROM students WHERE id=%s", (sid,), one=True)
     return jsonify({'success':True,'student':serialize(updated)})
+
+@app.route('/api/payments/<int:pid>/cheque-status', methods=['PUT'])
+@login_required
+@require_perm('can_add_payment')
+def payment_cheque_status(pid):
+    """Cheque payments: Received -> Cleared / Bounced. A bounced cheque no longer
+    counts towards the student's paid amount (and is left out of the Day Book)."""
+    status = (request.json or {}).get('status') or ''
+    if status not in ('', 'Received', 'Cleared', 'Bounced'): return jsonify({'error':'Invalid status'}), 400
+    tf, tp = tenant_filter('', include_super=True)
+    old = q("SELECT * FROM fee_payments WHERE id=%s"+tf, (pid, *tp), one=True)
+    if not old: return jsonify({'error':'Payment not found'}), 404
+    q("UPDATE fee_payments SET cheque_status=%s WHERE id=%s", (status or None, pid), commit=True)
+    q("UPDATE students SET paid="+PAID_SUM_SQL+" WHERE id=%s", (old['student_id'], old['student_id']), commit=True)
+    log_action('Cheque ' + (status or 'Reset'), 'Payment', old['student_id'], old.get('receipt_no'),
+               {'cheque_status': [old.get('cheque_status'), status or None]})
+    return jsonify({'success': True})
+
+@app.route('/api/payments/check-ref')
+@login_required
+def payment_check_ref():
+    """Duplicate UTR / cheque number warning before saving a payment."""
+    ref = (request.args.get('ref') or '').strip()
+    if len(ref) < 4: return jsonify([])
+    rows = q("""SELECT fp.id, fp.amount, fp.pay_date, fp.receipt_no, s.name AS student_name FROM fee_payments fp
+                LEFT JOIN students s ON s.id=fp.student_id
+                WHERE fp.tenant_id=%s AND LOWER(TRIM(fp.ref_no))=LOWER(%s) ORDER BY fp.id DESC LIMIT 5""", (current_tenant_id(), ref))
+    return jsonify([serialize(r) for r in rows])
 
 
 # INSTALLMENTS
 def refresh_student_fee_total(sid):
+    # Student Total Fee = sum of its fee components (Admission, Tuition, Degree, ...)
     total = q("SELECT COALESCE(SUM(amount),0) AS total FROM fee_installments WHERE student_id=%s", (sid,), one=True)['total']
     q("UPDATE students SET total_fee=%s WHERE id=%s", (total, sid), commit=True)
     return total
+
+def refresh_student_univ_fee(sid):
+    # University fee = sum of the university payable components of this student
+    if not sid: return 0
+    total = q("SELECT COALESCE(SUM(amount),0) AS total FROM university_payables WHERE student_id=%s", (sid,), one=True)['total']
+    q("UPDATE students SET univ_fee=%s WHERE id=%s", (total, sid), commit=True)
+    return total
+
+def _clean_components(comps):
+    out = []
+    for c in (comps or []):
+        if not isinstance(c, dict): continue
+        amt = parse_amount(c.get('amount'))
+        if amt <= 0: continue
+        cid = c.get('id')
+        cid = int(cid) if str(cid or '').isdigit() else None
+        out.append({'id': cid, 'fee_type': (str(c.get('fee_type') or '').strip() or 'Tuition Fee')[:80], 'amount': amt,
+                    'due_date': parse_date_value(c.get('due_date')), 'remarks': (str(c.get('remarks') or '').strip() or None)})
+    return out
+
+def sync_student_fee_structure(sid, tid, uid, comps):
+    """Make the student's fee components exactly match `comps` (insert / update /
+    delete) and set total_fee = their sum. A component that already has payments
+    linked to it is never deleted. Returns list of warnings."""
+    comps = _clean_components(comps); warnings = []
+    existing = {r['id']: r for r in q("SELECT * FROM fee_installments WHERE student_id=%s", (sid,))}
+    if not comps and not existing:
+        return warnings  # no structure at all -> keep the manually entered total
+    keep = set()
+    for c in comps:
+        if c['id'] in existing:
+            q("""UPDATE fee_installments SET fee_type=%s, amount=%s, due_date=%s, remarks=%s,
+                   status=CASE WHEN COALESCE((SELECT SUM(amount) FROM fee_payments WHERE installment_id=%s),0) >= %s THEN 'Paid' ELSE 'Pending' END
+                 WHERE id=%s AND student_id=%s""", (c['fee_type'], c['amount'], c['due_date'], c['remarks'], c['id'], c['amount'], c['id'], sid), commit=True)
+            keep.add(c['id'])
+        else:
+            r = q_ret("INSERT INTO fee_installments (tenant_id,student_id,created_by,amount,fee_type,due_date,remarks,status) VALUES (%s,%s,%s,%s,%s,%s,%s,'Pending') RETURNING id",
+                      (tid, sid, uid, c['amount'], c['fee_type'], c['due_date'], c['remarks']))
+            keep.add(r['id'])
+    for eid, r in existing.items():
+        if eid in keep: continue
+        if q("SELECT 1 FROM fee_payments WHERE installment_id=%s LIMIT 1", (eid,), one=True):
+            warnings.append(f"'{r.get('fee_type')}' was not removed because a payment has been recorded against it"); continue
+        q("DELETE FROM fee_installments WHERE id=%s AND student_id=%s", (eid, sid), commit=True)
+    refresh_student_fee_total(sid)
+    return warnings
+
+def sync_university_structure(sid, tid, uid, comps):
+    """Same as above for the amounts payable to the university. Rows that already
+    have a paid amount are never deleted."""
+    comps = _clean_components(comps); warnings = []
+    st = q("SELECT name, university FROM students WHERE id=%s", (sid,), one=True) or {}
+    existing = {r['id']: r for r in q("SELECT * FROM university_payables WHERE student_id=%s", (sid,))}
+    if not comps and not existing:
+        return warnings
+    keep = set()
+    for c in comps:
+        if c['id'] in existing:
+            q("""UPDATE university_payables SET fee_type=%s, amount=%s, due_date=%s, remarks=COALESCE(%s,remarks), university=%s, student=%s,
+                   status=CASE WHEN %s>0 AND COALESCE(paid_amount,0) >= %s THEN 'Paid' WHEN COALESCE(paid_amount,0)>0 THEN 'Partial' ELSE 'Pending' END
+                 WHERE id=%s AND student_id=%s""", (c['fee_type'], c['amount'], c['due_date'], c['remarks'], st.get('university'), st.get('name'),
+                                                 c['amount'], c['amount'], c['id'], sid), commit=True)
+            keep.add(c['id'])
+        else:
+            r = q_ret("""INSERT INTO university_payables (tenant_id,student_id,created_by,university,student,amount,paid_amount,fee_type,due_date,status,remarks)
+                         VALUES (%s,%s,%s,%s,%s,%s,0,%s,%s,'Pending',%s) RETURNING id""",
+                      (tid, sid, uid, st.get('university'), st.get('name'), c['amount'], c['fee_type'], c['due_date'], c['remarks']))
+            keep.add(r['id'])
+    for eid, r in existing.items():
+        if eid in keep: continue
+        if float(r.get('paid_amount') or 0) > 0:
+            warnings.append(f"University '{r.get('fee_type')}' was not removed because a payment has been made against it"); continue
+        q("DELETE FROM university_payables WHERE id=%s AND student_id=%s", (eid, sid), commit=True)
+    refresh_student_univ_fee(sid)
+    return warnings
 
 @app.route('/api/students/<int:sid>/installments', methods=['GET'])
 @login_required
@@ -1825,6 +2218,7 @@ def get_installments(sid):
 
 @app.route('/api/students/<int:sid>/installments', methods=['POST'])
 @login_required
+@require_any_perm('can_add_student','can_edit_student','can_add_payment')
 def add_installment(sid):
     uid = session['user_id']; fs, fp = student_filter(uid)
     if not q(f"SELECT id FROM students WHERE id=%s {fs}", [sid]+list(fp), one=True):
@@ -1842,6 +2236,7 @@ def add_installment(sid):
 
 @app.route('/api/students/<int:sid>/installments/<int:iid>', methods=['PUT','DELETE'])
 @login_required
+@require_any_perm('can_add_student','can_edit_student','can_add_payment')
 def installment_item(sid, iid):
     uid = session['user_id']; fs, fp = student_filter(uid)
     if not q(f"SELECT id FROM students WHERE id=%s {fs}", [sid]+list(fp), one=True):
@@ -1895,45 +2290,141 @@ def add_followup(sid):
 @app.route('/api/followups/upcoming')
 @login_required
 def upcoming_followups():
-    uid = session['user_id']; days = int(request.args.get('days',7))
-    if is_super_admin():
-        rows = q("SELECT f.*, s.name AS student_name, l.name AS lead_name, u.full_name AS by_name FROM follow_ups f LEFT JOIN students s ON s.id=f.student_id LEFT JOIN leads l ON l.id=f.lead_id LEFT JOIN users u ON u.id=f.created_by WHERE f.tenant_id=%s AND f.next_date BETWEEN CURRENT_DATE AND CURRENT_DATE+%s ORDER BY f.next_date", (current_tenant_id(),days))
-    else:
-        rows = q("SELECT f.*, s.name AS student_name, l.name AS lead_name FROM follow_ups f LEFT JOIN students s ON s.id=f.student_id LEFT JOIN leads l ON l.id=f.lead_id WHERE f.created_by=%s AND f.tenant_id=%s AND f.next_date BETWEEN CURRENT_DATE AND CURRENT_DATE+%s ORDER BY f.next_date", (uid,current_tenant_id(),days))
-    return jsonify([serialize(r) for r in rows])
+    """scope=upcoming (default, next N days) | missed (date passed, still pending) | done | all"""
+    uid = session['user_id']
+    try: days = max(0, min(int(request.args.get('days', 7)), 365))
+    except ValueError: days = 7
+    scope = request.args.get('scope', 'upcoming')
+    sql = """SELECT f.*, s.name AS student_name, s.mobile AS student_mobile, l.name AS lead_name, l.mobile AS lead_mobile,
+                    u.full_name AS by_name, d.full_name AS done_by_name
+             FROM follow_ups f LEFT JOIN students s ON s.id=f.student_id LEFT JOIN leads l ON l.id=f.lead_id
+             LEFT JOIN users u ON u.id=f.created_by LEFT JOIN users d ON d.id=f.done_by WHERE f.tenant_id=%s"""
+    params = [current_tenant_id()]
+    if not is_admin(): sql += " AND f.created_by=%s"; params.append(uid)
+    if scope == 'missed': sql += " AND f.next_date < CURRENT_DATE AND COALESCE(f.status,'Pending')<>'Done'"
+    elif scope == 'done': sql += " AND COALESCE(f.status,'Pending')='Done'"
+    elif scope == 'upcoming': sql += " AND f.next_date BETWEEN CURRENT_DATE AND CURRENT_DATE+%s AND COALESCE(f.status,'Pending')<>'Done'"; params.append(days)
+    sql += " ORDER BY f.next_date NULLS LAST, f.id DESC LIMIT 500"
+    return jsonify([serialize(r) for r in q(sql, params)])
+
+@app.route('/api/followups/<int:fid>/done', methods=['PUT'])
+@login_required
+def followup_done(fid):
+    f = q("SELECT * FROM follow_ups WHERE id=%s AND tenant_id=%s", (fid, current_tenant_id()), one=True)
+    if not f: return jsonify({'error':'Follow-up not found'}), 404
+    if not is_admin() and f.get('created_by') != session['user_id']: return jsonify({'error':'You can only update your own follow-ups'}), 403
+    done = bool((request.json or {}).get('done', True))
+    q("UPDATE follow_ups SET status=%s, done_at=%s, done_by=%s WHERE id=%s",
+      ('Done' if done else 'Pending', datetime.now() if done else None, session['user_id'] if done else None, fid), commit=True)
+    log_action('Done' if done else 'Reopen', 'Follow-up', fid, f.get('note'))
+    return jsonify({'success': True})
 
 # LEADS
 @app.route('/api/leads', methods=['GET'])
 @login_required
 def get_leads():
     uid = session['user_id']; status = request.args.get('status','')
-    if is_super_admin():
-        sql = "SELECT l.*, u.full_name AS by_name FROM leads l LEFT JOIN users u ON u.id=l.created_by WHERE l.tenant_id=%s"; params = [current_tenant_id()]
-    else:
-        sql = "SELECT l.*, u.full_name AS by_name FROM leads l LEFT JOIN users u ON u.id=l.created_by WHERE l.tenant_id=%s"; params = [current_tenant_id()]
+    sql = """SELECT l.*, u.full_name AS by_name, a.full_name AS assigned_name,
+                    (SELECT MAX(f.created_at) FROM follow_ups f WHERE f.lead_id=l.id) AS last_followup_at
+             FROM leads l LEFT JOIN users u ON u.id=l.created_by LEFT JOIN users a ON a.id=l.assigned_to
+             WHERE l.tenant_id=%s"""; params = [current_tenant_id()]
     if status: sql += " AND l.status=%s"; params.append(status)
+    if request.args.get('mine') == '1': sql += " AND l.assigned_to=%s"; params.append(uid)
     return jsonify([serialize(r) for r in q(sql+' ORDER BY l.id DESC', params)])
 
 @app.route('/api/leads', methods=['POST'])
 @login_required
+@require_perm('can_manage_leads')
 def add_lead():
     d = request.json or {}
-    row = q_ret("INSERT INTO leads (tenant_id,created_by,name,mobile,email,course,university,source,status,remarks,follow_up_date) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
-                (current_tenant_id(),session['user_id'],d.get('name'),d.get('mobile'),d.get('email'),d.get('course'),d.get('university'),d.get('source','Walk-in'),d.get('status','New'),d.get('remarks'),d.get('follow_up_date') or None))
+    if not (d.get('name') or '').strip(): return jsonify({'error':'Name is required'}), 400
+    row = q_ret("INSERT INTO leads (tenant_id,created_by,name,mobile,email,course,university,source,status,remarks,follow_up_date,assigned_to,lost_reason) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
+                (current_tenant_id(),session['user_id'],d.get('name'),d.get('mobile'),d.get('email'),d.get('course'),d.get('university'),d.get('source','Walk-in'),d.get('status','New'),d.get('remarks'),d.get('follow_up_date') or None,_tenant_user_id(d.get('assigned_to')),d.get('lost_reason') or None))
     log_action('Add','Lead',row['id'] if row else None, d.get('name'))
     return jsonify(serialize(row)), 201
 
 @app.route('/api/leads/<int:lid>', methods=['PUT'])
 @login_required
+@require_perm('can_manage_leads')
 def update_lead(lid):
     d = request.json or {}
     tf,tp = tenant_filter('', include_super=True)
-    row = q_ret("UPDATE leads SET name=%s,mobile=%s,email=%s,course=%s,university=%s,source=%s,status=%s,remarks=%s,follow_up_date=%s WHERE id=%s"+tf+" RETURNING *",
-                (d.get('name'),d.get('mobile'),d.get('email'),d.get('course'),d.get('university'),d.get('source','Walk-in'),d.get('status','New'),d.get('remarks'),d.get('follow_up_date') or None, lid, *tp))
+    old = q("SELECT * FROM leads WHERE id=%s"+tf, (lid, *tp), one=True)
+    if not old: return jsonify({'error':'Lead not found'}), 404
+    row = q_ret("UPDATE leads SET name=%s,mobile=%s,email=%s,course=%s,university=%s,source=%s,status=%s,remarks=%s,follow_up_date=%s,assigned_to=%s,lost_reason=%s WHERE id=%s"+tf+" RETURNING *",
+                (d.get('name'),d.get('mobile'),d.get('email'),d.get('course'),d.get('university'),d.get('source','Walk-in'),d.get('status','New'),d.get('remarks'),d.get('follow_up_date') or None,_tenant_user_id(d.get('assigned_to')),d.get('lost_reason') or None, lid, *tp))
+    log_action('Edit','Lead',lid,row.get('name'), diff_rows(old, row, ['name','mobile','email','course','university','source','status','remarks','follow_up_date','assigned_to','lost_reason']))
     return jsonify(serialize(row))
+
+def _tenant_user_id(v):
+    """Only accept a user id that belongs to the current tenant (lead assignment)."""
+    try: v = int(v)
+    except (TypeError, ValueError): return None
+    return v if q("SELECT 1 FROM users WHERE id=%s AND tenant_id=%s", (v, current_tenant_id()), one=True) else None
+
+@app.route('/api/users/basic')
+@login_required
+def users_basic():
+    """Active users of this tenant (for 'assign to' dropdowns) — names only."""
+    rows = q("SELECT id, full_name, role FROM users WHERE tenant_id=%s AND is_active=TRUE ORDER BY full_name", (current_tenant_id(),))
+    return jsonify([serialize(r) for r in rows])
+
+@app.route('/api/leads/duplicates')
+@login_required
+def lead_duplicates():
+    digits = re.sub(r'\D', '', request.args.get('mobile') or '')[-10:]
+    if len(digits) < 8: return jsonify([])
+    ex = request.args.get('exclude') or 0
+    tid = current_tenant_id()
+    leads = q("""SELECT id, name, mobile, status, 'Lead' AS kind FROM leads WHERE tenant_id=%s AND id<>%s
+                 AND RIGHT(regexp_replace(COALESCE(mobile,''),'\\D','','g'),10)=%s LIMIT 5""", (tid, int(ex) if str(ex).isdigit() else 0, digits))
+    studs = q("""SELECT id, name, mobile, status, 'Student' AS kind FROM students WHERE tenant_id=%s
+                 AND RIGHT(regexp_replace(COALESCE(mobile,''),'\\D','','g'),10)=%s LIMIT 5""", (tid, digits))
+    return jsonify([serialize(r) for r in leads + studs])
+
+@app.route('/api/leads/<int:lid>/history')
+@login_required
+def lead_history(lid):
+    tf, tp = tenant_filter('', include_super=True)
+    lead = q("SELECT id FROM leads WHERE id=%s"+tf, (lid, *tp), one=True)
+    if not lead: return jsonify({'error':'Lead not found'}), 404
+    items = []
+    for r in q("SELECT f.*, u.full_name AS by_name FROM follow_ups f LEFT JOIN users u ON u.id=f.created_by WHERE f.lead_id=%s", (lid,)):
+        items.append({'kind': 'Follow-up', 'title': r.get('follow_type') or 'Follow-up', 'detail': r.get('note') or '', 'by': r.get('by_name'),
+                      'status': r.get('status') or 'Pending', 'next_date': r['next_date'].isoformat() if r.get('next_date') else None,
+                      'created_at': r['created_at'].isoformat() if r.get('created_at') else ''})
+    for r in q("SELECT al.*, u.full_name AS by_name FROM activity_logs al LEFT JOIN users u ON u.id=al.user_id WHERE al.module_name='Lead' AND al.record_id=%s AND al.tenant_id=%s", (lid, current_tenant_id())):
+        items.append({'kind': r.get('action_type'), 'title': r.get('detail') or '', 'detail': r.get('changes') or '', 'by': r.get('by_name'),
+                      'created_at': r['created_at'].isoformat() if r.get('created_at') else ''})
+    items.sort(key=lambda x: x['created_at'], reverse=True)
+    return jsonify(items)
+
+@app.route('/api/leads/import', methods=['POST'])
+@login_required
+@require_perm('can_manage_leads')
+def import_leads():
+    rows = request.json or []
+    if not isinstance(rows, list) or len(rows) > 2000: return jsonify({'error':'Max 2000 rows'}), 400
+    tid, uid = current_tenant_id(), session['user_id']
+    created = skipped = 0; errors = []
+    for i, r in enumerate(rows, start=2):
+        r = clean_row(r)
+        name = first_val(r, 'Name', 'Student Name', 'name')
+        mobile = first_val(r, 'Mobile', 'Phone', 'Contact', 'mobile')
+        if not name: errors.append({'row': i, 'error': 'Name missing'}); continue
+        digits = re.sub(r'\D', '', mobile or '')[-10:]
+        if digits and q("SELECT 1 FROM leads WHERE tenant_id=%s AND RIGHT(regexp_replace(COALESCE(mobile,''),'\\D','','g'),10)=%s", (tid, digits), one=True):
+            skipped += 1; continue
+        q_ret("INSERT INTO leads (tenant_id,created_by,name,mobile,email,course,university,source,status,remarks,follow_up_date) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'New',%s,%s) RETURNING id",
+              (tid, uid, name, mobile, first_val(r,'Email','email') or None, first_val(r,'Course','course') or None, first_val(r,'University','university') or None,
+               first_val(r,'Source','source') or 'Import', first_val(r,'Remarks','Remark','remarks') or None, parse_date_value(first_val(r,'Follow-up Date','Follow Up','follow_up_date')) or None))
+        created += 1
+    log_action('Import', 'Lead', None, f'{created} created, {skipped} duplicate skipped')
+    return jsonify({'success': True, 'created': created, 'skipped': skipped, 'errors': errors})
 
 @app.route('/api/leads/<int:lid>/convert', methods=['POST'])
 @login_required
+@require_perm('can_manage_leads')
 def convert_lead(lid):
     tf,tp = tenant_filter('', include_super=True)
     lead = q("SELECT * FROM leads WHERE id=%s"+tf, (lid, *tp), one=True)
@@ -1950,6 +2441,7 @@ def convert_lead(lid):
 
 @app.route('/api/leads/<int:lid>/followups', methods=['POST'])
 @login_required
+@require_perm('can_manage_leads')
 def add_lead_followup(lid):
     d = request.json or {}
     tf,tp = tenant_filter('', include_super=True)
@@ -1962,6 +2454,7 @@ def add_lead_followup(lid):
 
 @app.route('/api/leads/<int:lid>', methods=['DELETE'])
 @login_required
+@require_perm('can_manage_leads')
 def delete_lead(lid):
     tf,tp = tenant_filter('', include_super=True)
     q("DELETE FROM leads WHERE id=%s"+tf, (lid,*tp), commit=True); return jsonify({'success':True})
@@ -1981,8 +2474,8 @@ def get_associates():
 @require_perm('can_manage_associates')
 def add_associate():
     d = request.json or {}
-    row = q_ret("INSERT INTO associates (tenant_id,created_by,name,phone,student,work_done,amount,paid_amount,pay_date,pay_mode,utr,status,notes) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
-                (current_tenant_id(),session['user_id'],d.get('name'),d.get('phone'),d.get('student'),d.get('work_done'),d.get('amount',0),d.get('paid_amount',d.get('amount',0)),d.get('pay_date') or None,d.get('pay_mode','Cash'),d.get('utr'),d.get('status','Paid'),d.get('notes')))
+    row = q_ret("INSERT INTO associates (tenant_id,created_by,name,phone,email,student,work_done,amount,paid_amount,pay_date,pay_mode,utr,status,notes) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
+                (current_tenant_id(),session['user_id'],d.get('name'),d.get('phone'),(d.get('email') or '').strip().lower() or None,d.get('student'),d.get('work_done'),d.get('amount',0),d.get('paid_amount',d.get('amount',0)),d.get('pay_date') or None,d.get('pay_mode','Cash'),d.get('utr'),d.get('status','Paid'),d.get('notes')))
     return jsonify(serialize(row)), 201
 
 @app.route('/api/associates/<int:aid>', methods=['PUT','DELETE'])
@@ -1994,8 +2487,8 @@ def delete_associate(aid):
     if request.method == 'PUT':
         d = request.json or {}
         tf,tp = tenant_filter('', include_super=True)
-        row = q_ret("UPDATE associates SET name=%s,phone=%s,student=%s,work_done=%s,amount=%s,paid_amount=%s,pay_date=%s,pay_mode=%s,utr=%s,status=%s,notes=%s WHERE id=%s"+tf+" RETURNING *",
-                    (d.get('name'),d.get('phone'),d.get('student'),d.get('work_done'),d.get('amount',0),d.get('paid_amount',0),d.get('pay_date') or None,d.get('pay_mode','Cash'),d.get('utr'),d.get('status','Pending'),d.get('notes'),aid,*tp))
+        row = q_ret("UPDATE associates SET name=%s,phone=%s,email=%s,student=%s,work_done=%s,amount=%s,paid_amount=%s,pay_date=%s,pay_mode=%s,utr=%s,status=%s,notes=%s WHERE id=%s"+tf+" RETURNING *",
+                    (d.get('name'),d.get('phone'),(d.get('email') or '').strip().lower() or None,d.get('student'),d.get('work_done'),d.get('amount',0),d.get('paid_amount',0),d.get('pay_date') or None,d.get('pay_mode','Cash'),d.get('utr'),d.get('status','Pending'),d.get('notes'),aid,*tp))
         return jsonify(serialize(row))
     tf,tp = tenant_filter('', include_super=True)
     q("DELETE FROM associates WHERE id=%s"+tf, (aid,*tp), commit=True); return jsonify({'success':True})
@@ -2028,8 +2521,8 @@ def get_references():
 @require_perm('can_manage_references')
 def add_reference():
     d = request.json or {}
-    row = q_ret("INSERT INTO references_ (tenant_id,created_by,name,phone,student,university,amount,paid_amount,pay_date,pay_mode,utr,status,notes) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
-                (current_tenant_id(),session['user_id'],d.get('name'),d.get('phone'),d.get('student'),d.get('university'),d.get('amount',0),d.get('paid_amount',d.get('amount',0)),d.get('pay_date') or None,d.get('pay_mode','Cash'),d.get('utr'),d.get('status','Paid'),d.get('notes')))
+    row = q_ret("INSERT INTO references_ (tenant_id,created_by,name,phone,email,student,university,amount,paid_amount,pay_date,pay_mode,utr,status,notes) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
+                (current_tenant_id(),session['user_id'],d.get('name'),d.get('phone'),(d.get('email') or '').strip().lower() or None,d.get('student'),d.get('university'),d.get('amount',0),d.get('paid_amount',d.get('amount',0)),d.get('pay_date') or None,d.get('pay_mode','Cash'),d.get('utr'),d.get('status','Paid'),d.get('notes')))
     return jsonify(serialize(row)), 201
 
 @app.route('/api/references/<int:rid>', methods=['PUT','DELETE'])
@@ -2041,8 +2534,8 @@ def delete_reference(rid):
     if request.method == 'PUT':
         d = request.json or {}
         tf,tp = tenant_filter('', include_super=True)
-        row = q_ret("UPDATE references_ SET name=%s,phone=%s,student=%s,university=%s,amount=%s,paid_amount=%s,pay_date=%s,pay_mode=%s,utr=%s,status=%s,notes=%s WHERE id=%s"+tf+" RETURNING *",
-                    (d.get('name'),d.get('phone'),d.get('student'),d.get('university'),d.get('amount',0),d.get('paid_amount',0),d.get('pay_date') or None,d.get('pay_mode','Cash'),d.get('utr'),d.get('status','Pending'),d.get('notes'),rid,*tp))
+        row = q_ret("UPDATE references_ SET name=%s,phone=%s,email=%s,student=%s,university=%s,amount=%s,paid_amount=%s,pay_date=%s,pay_mode=%s,utr=%s,status=%s,notes=%s WHERE id=%s"+tf+" RETURNING *",
+                    (d.get('name'),d.get('phone'),(d.get('email') or '').strip().lower() or None,d.get('student'),d.get('university'),d.get('amount',0),d.get('paid_amount',0),d.get('pay_date') or None,d.get('pay_mode','Cash'),d.get('utr'),d.get('status','Pending'),d.get('notes'),rid,*tp))
         return jsonify(serialize(row))
     tf,tp = tenant_filter('', include_super=True)
     q("DELETE FROM references_ WHERE id=%s"+tf, (rid,*tp), commit=True); return jsonify({'success':True})
@@ -2095,9 +2588,18 @@ def add_reference_part(rid):
 def get_universities():
     uid = session['user_id']; assigned = get_user_univs(uid)
     tf,tp = tenant_filter('u')
-    rows = q("SELECT u.id, u.name, u.state, u.color, u.is_active, u.tenant_id, COUNT(s.id)::int AS student_count FROM universities u LEFT JOIN students s ON s.university=u.name AND s.tenant_id=u.tenant_id WHERE TRUE"+tf+" GROUP BY u.id,u.name,u.state,u.color,u.is_active,u.tenant_id ORDER BY u.name", tp)
+    rows = q("""SELECT u.id, u.name, u.state, u.color, u.is_active, u.tenant_id, u.contact_person, u.contact_phone, u.contact_email, u.address, u.notes, u.mou_name,
+                     COUNT(s.id)::int AS student_count, COALESCE(SUM(s.paid),0) AS collected, COALESCE(SUM(s.total_fee),0) AS business,
+                     (SELECT COALESCE(SUM(up.amount - COALESCE(up.paid_amount,0)),0) FROM university_payables up WHERE up.tenant_id=u.tenant_id AND up.university=u.name) AS payable_balance
+              FROM universities u LEFT JOIN students s ON s.university=u.name AND s.tenant_id=u.tenant_id AND COALESCE(s.status,'Active')<>'Draft'
+              WHERE TRUE"""+tf+" GROUP BY u.id ORDER BY u.name", tp)
     if assigned: rows = [r for r in rows if r['name'] in assigned]
-    return jsonify(rows)
+    out = []
+    for r in rows:
+        sr = serialize(r)
+        if r.get('mou_name'): sr['mou_url'] = f"/api/universities/{r['id']}/mou"
+        out.append(sr)
+    return jsonify(out)
 
 GUIDE_LIMITS = {'Professor': 8, 'Associate Professor': 6, 'Assistant Professor': 4}
 
@@ -2136,7 +2638,7 @@ def sync_guide_students(gid, student_ids):
         except Exception:
             pass
     if cap and len(ids) > cap:
-        raise ValueError(f"{guide.get('designation')} ke under max {cap} students allowed hain")
+        raise ValueError(f"A {guide.get('designation')} can supervise at most {cap} students")
     if ids:
         rows = q("SELECT id,name,course,subject FROM students WHERE id = ANY(%s)", (ids,))
         found = {int(r['id']): r for r in rows}
@@ -2144,7 +2646,7 @@ def sync_guide_students(gid, student_ids):
         for sid in ids:
             st = found.get(int(sid))
             if not st or not is_phd_course(st.get('course')) or norm_text(st.get('subject')) != guide_subject:
-                raise ValueError('Sirf guide subject ke Ph.D students add ho sakte hain')
+                raise ValueError('Only Ph.D students of the guide\'s subject can be added')
     affected = [gid] + [r['guide_id'] for r in q("SELECT DISTINCT guide_id FROM guide_students WHERE student_id = ANY(%s)", (ids,))] if ids else [gid]
     q("DELETE FROM guide_students WHERE guide_id=%s", (gid,), commit=True)
     for sid in ids:
@@ -2163,11 +2665,11 @@ def assign_student_to_guide(student_id, guide_id):
         if not guide: return
         st = q("SELECT id,course,subject FROM students WHERE id=%s", (student_id,), one=True)
         if not st or not is_phd_course(st.get('course')) or norm_text(st.get('subject')) != norm_text(guide.get('subject')):
-            raise ValueError('Sirf guide subject ke Ph.D student assign ho sakte hain')
+            raise ValueError('Only Ph.D students of the guide\'s subject can be assigned')
         current = q("SELECT COUNT(*) AS c FROM guide_students WHERE guide_id=%s AND student_id<>%s", (gid,student_id), one=True)['c']
         cap = guide_capacity(guide.get('designation'))
         if cap and int(current or 0) >= cap:
-            raise ValueError(f"{guide.get('name')} guide ki capacity full hai")
+            raise ValueError(f"{guide.get('name')} has no free seats")
     q("DELETE FROM guide_students WHERE student_id=%s", (student_id,), commit=True)
     if guide_id:
         q("INSERT INTO guide_students (guide_id,student_id) VALUES (%s,%s) ON CONFLICT DO NOTHING", (int(guide_id),student_id), commit=True)
@@ -2216,8 +2718,42 @@ def add_university():
 def update_university(uid_):
     d = request.json or {}
     tf,tp = tenant_filter('', include_super=True)
-    q("UPDATE universities SET name=%s,state=%s,color=%s,is_active=%s WHERE id=%s"+tf,
-      (d.get('name'),d.get('state'),d.get('color','#1A6CF6'),d.get('is_active',True),uid_,*tp), commit=True)
+    old = q("SELECT * FROM universities WHERE id=%s"+tf, (uid_,*tp), one=True)
+    if not old: return jsonify({'error':'University not found'}), 404
+    name = (d.get('name') or '').strip() or old['name']
+    if name.lower() != (old['name'] or '').lower() and q("SELECT 1 FROM universities WHERE tenant_id=%s AND LOWER(name)=LOWER(%s) AND id<>%s", (old['tenant_id'], name, uid_), one=True):
+        return jsonify({'error':'A university with this name already exists'}), 409
+    q("""UPDATE universities SET name=%s,state=%s,color=%s,is_active=%s,contact_person=%s,contact_phone=%s,contact_email=%s,address=%s,notes=%s WHERE id=%s""",
+      (name,d.get('state'),d.get('color') or old.get('color') or '#1A6CF6',d.get('is_active',True),d.get('contact_person'),d.get('contact_phone'),d.get('contact_email'),d.get('address'),d.get('notes'),uid_), commit=True)
+    if name != old['name']:
+        # Students / payables / leads store the university NAME, so a rename must follow through.
+        for tbl in ('students', 'university_payables', 'leads', 'references_', 'documents', 'expenses'):
+            try: q(f"UPDATE {tbl} SET university=%s WHERE tenant_id=%s AND university=%s", (name, old['tenant_id'], old['name']), commit=True)
+            except Exception: get_db().rollback()
+    new = q("SELECT * FROM universities WHERE id=%s", (uid_,), one=True)
+    log_action('Edit','University',uid_,name, diff_rows(old, new, ['name','state','is_active','contact_person','contact_phone','contact_email','address','notes']))
+    return jsonify({'success':True})
+
+@app.route('/api/universities/<int:uid_>/mou', methods=['GET', 'POST'])
+@login_required
+def university_mou(uid_):
+    tf,tp = tenant_filter('', include_super=True)
+    u = q("SELECT id, tenant_id, mou_path FROM universities WHERE id=%s"+tf, (uid_,*tp), one=True)
+    if not u: return jsonify({'error':'University not found'}), 404
+    if request.method == 'GET':
+        if not u.get('mou_path'): return jsonify({'error':'MOU upload failed'}), 404
+        return send_upload(u['mou_path'])
+    if not has_any_perm('can_manage_universities'): return jsonify({'error':'Permission denied: can_manage_universities'}), 403
+    file = request.files.get('file')
+    if not file or not file.filename or not allowed_file(file.filename): return jsonify({'error':'Choose a PDF, image or DOC file'}), 400
+    file.seek(0, os.SEEK_END); size = file.tell(); file.seek(0)
+    if size > MAX_UPLOAD_BYTES: return jsonify({'error':f'File size max {MAX_UPLOAD_BYTES // (1024*1024)} MB allowed'}), 400
+    err = check_storage_limit(u['tenant_id'], size)
+    if err: return jsonify({'error': err}), 403
+    fname = f"univ_{uid_}_{uuid.uuid4().hex[:8]}.{file.filename.rsplit('.',1)[1].lower()}"
+    store_upload(file, fname, current_tenant_id())
+    q("UPDATE universities SET mou_path=%s, mou_name=%s WHERE id=%s", (fname, file.filename, uid_), commit=True)
+    log_action('Upload','University',uid_,'MOU '+file.filename)
     return jsonify({'success':True})
 
 @app.route('/api/universities/<int:uid_>', methods=['DELETE'])
@@ -2280,7 +2816,7 @@ def upload_guide_file(gid):
     if not allowed_file(file.filename): return jsonify({'error':'Invalid type'}), 400
     ext = file.filename.rsplit('.',1)[1].lower()
     filename = f"guide_{gid}_{uuid.uuid4().hex[:8]}.{ext}"
-    file.save(os.path.join(UPLOAD_FOLDER, filename))
+    store_upload(file, filename, current_tenant_id())
     q("UPDATE guides SET file_path=%s,file_name=%s WHERE id=%s"+tf, (filename,file.filename,gid,*tp), commit=True)
     return jsonify({'success':True,'url':f'/uploads/{filename}'})
 
@@ -2292,8 +2828,7 @@ def delete_guide(gid):
     row = q("SELECT file_path FROM guides WHERE id=%s"+tf, (gid,*tp), one=True)
     if not row: return jsonify({'error':'Guide not found or access denied'}), 404
     if row and row.get('file_path'):
-        try: os.remove(os.path.join(UPLOAD_FOLDER, row['file_path']))
-        except: pass
+        delete_upload(row['file_path'])
     q("DELETE FROM guides WHERE id=%s"+tf, (gid,*tp), commit=True)
     return jsonify({'success':True})
 
@@ -2301,8 +2836,20 @@ def delete_guide(gid):
 @app.route('/api/sessions', methods=['GET'])
 @login_required
 def get_sessions():
-    tf,tp = tenant_filter('', include_super=True)
-    return jsonify([serialize(r) for r in q("SELECT * FROM academic_sessions WHERE TRUE"+tf+" ORDER BY id DESC", tp)])
+    tf,tp = tenant_filter('a', include_super=True)
+    return jsonify([serialize(r) for r in q("SELECT a.*, (SELECT COUNT(*) FROM students s WHERE s.session_id=a.id)::int AS student_count FROM academic_sessions a WHERE TRUE"+tf+" ORDER BY a.id DESC", tp)])
+
+@app.route('/api/sessions/<int:sid>', methods=['PUT'])
+@login_required
+@super_admin_required
+def update_session(sid):
+    d = request.json or {}
+    if not (d.get('name') or '').strip(): return jsonify({'error':'Session name is required'}), 400
+    row = q_ret("UPDATE academic_sessions SET name=%s, start_date=%s, end_date=%s WHERE id=%s AND tenant_id=%s RETURNING *",
+                (d['name'].strip(), parse_date_value(d.get('start_date')), parse_date_value(d.get('end_date')), sid, current_tenant_id()))
+    if not row: return jsonify({'error':'Session not found'}), 404
+    log_action('Edit','Session',sid,row['name'])
+    return jsonify(serialize(row))
 
 @app.route('/api/sessions', methods=['POST'])
 @login_required
@@ -2339,11 +2886,33 @@ def master_table(kind):
     if not table: return None
     return table
 
+MASTER_USAGE_SQL = {
+    'courses': ["SELECT COUNT(*) AS c FROM students WHERE tenant_id=%s AND LOWER(course)=LOWER(%s)"],
+    'subjects': ["SELECT COUNT(*) AS c FROM students WHERE tenant_id=%s AND LOWER(subject)=LOWER(%s)"],
+    'document_types': ["SELECT COUNT(*) AS c FROM documents WHERE tenant_id=%s AND LOWER(doc_type)=LOWER(%s)"],
+    'fee_types': ["SELECT COUNT(*) AS c FROM fee_installments WHERE tenant_id=%s AND LOWER(fee_type)=LOWER(%s)",
+                  "SELECT COUNT(*) AS c FROM fee_payments WHERE tenant_id=%s AND LOWER(fee_type)=LOWER(%s)"],
+    'student_statuses': ["SELECT COUNT(*) AS c FROM students WHERE tenant_id=%s AND LOWER(status)=LOWER(%s)"],
+}
+def master_usage(table, tid, name):
+    total = 0
+    for sql in MASTER_USAGE_SQL.get(table, []):
+        try: total += int(q(sql, (tid, name), one=True)['c'] or 0)
+        except Exception: get_db().rollback()
+    return total
+
 @app.route('/api/masters/<kind>', methods=['GET'])
 @login_required
 def list_master(kind):
     table = master_table(kind)
     if not table: return jsonify({'error':'Invalid master'}), 404
+    if request.args.get('usage') == '1':
+        tf,tp = tenant_filter('', include_super=True)
+        rows = q(f"SELECT * FROM {table} WHERE TRUE"+tf+" ORDER BY name", tp)
+        out = []
+        for r in rows:
+            sr = serialize(r); sr['usage'] = master_usage(table, r.get('tenant_id'), r.get('name')); out.append(sr)
+        return jsonify(out)
     tf,tp = tenant_filter('', include_super=True)
     if table == 'subjects':
         rows = q("SELECT id,name,course_name,is_active,created_at FROM subjects WHERE TRUE"+tf+" ORDER BY name", tp)
@@ -2416,6 +2985,11 @@ def delete_master(kind, mid):
     elif not (is_super_admin() or get_user_perms(session['user_id']).get('can_manage_masters')): return jsonify({'error':'Permission denied: can_manage_masters'}), 403
     table = master_table(kind)
     if not table: return jsonify({'error':'Invalid master'}), 404
+    item = q(f"SELECT name FROM {table} WHERE id=%s AND tenant_id=%s", (mid,current_tenant_id()), one=True)
+    if not item: return jsonify({'error':'Not found'}), 404
+    used = master_usage(table, current_tenant_id(), item['name'])
+    if used:
+        return jsonify({'error':f"'{item['name']}' is used in {used} records. Mark it Inactive instead of deleting."}), 409
     q(f"DELETE FROM {table} WHERE id=%s AND tenant_id=%s", (mid,current_tenant_id()), commit=True)
     log_action('Delete','Master',mid,kind)
     return jsonify({'success':True})
@@ -2470,10 +3044,24 @@ def upload_doc_file(did):
     if not allowed_file(file.filename): return jsonify({'error':'Invalid type'}), 400
     ext = file.filename.rsplit('.',1)[1].lower()
     filename = f"doc_{did}_{uuid.uuid4().hex[:8]}.{ext}"
-    file.save(os.path.join(UPLOAD_FOLDER, filename))
+    store_upload(file, filename, current_tenant_id())
     q("UPDATE documents SET file_path=%s,file_name=%s,uploaded_by=%s WHERE id=%s"+tf,
       (filename,file.filename,session['user_id'],did,*tp), commit=True)
     return jsonify({'success':True,'url':f'/uploads/{filename}'})
+
+@app.route('/api/documents/<int:did>', methods=['PUT'])
+@login_required
+@require_any_perm('can_issue_document', 'can_upload_document')
+def update_document(did):
+    tf, tp = tenant_filter('', include_super=True)
+    old = q("SELECT * FROM documents WHERE id=%s"+tf, (did, *tp), one=True)
+    if not old: return jsonify({'error':'Document not found or access denied'}), 404
+    d = request.json or {}
+    row = q_ret("""UPDATE documents SET doc_type=COALESCE(NULLIF(%s,''),doc_type), status=COALESCE(NULLIF(%s,''),status), delivered_to=%s,
+                   issue_date=%s, expiry_date=%s WHERE id=%s RETURNING *""",
+                (d.get('doc_type'), d.get('status'), d.get('delivered_to'), parse_date_value(d.get('issue_date')), parse_date_value(d.get('expiry_date')), did))
+    log_action('Edit', 'Document', did, row.get('doc_type'), diff_rows(old, row, ['doc_type','status','delivered_to','issue_date','expiry_date']))
+    return jsonify(serialize(row))
 
 @app.route('/api/documents/<int:did>', methods=['DELETE'])
 @login_required
@@ -2483,8 +3071,7 @@ def delete_document(did):
     doc = q("SELECT file_path FROM documents WHERE id=%s"+tf, (did,*tp), one=True)
     if not doc: return jsonify({'error':'Document not found or access denied'}), 404
     if doc and doc.get('file_path'):
-        try: os.remove(os.path.join(UPLOAD_FOLDER, doc['file_path']))
-        except: pass
+        delete_upload(doc['file_path'])
     q("DELETE FROM documents WHERE id=%s"+tf, (did,*tp), commit=True); log_action('Delete','Document',did); return jsonify({'success':True})
 
 # NOTIFICATIONS
@@ -2527,7 +3114,20 @@ def get_tenants():
                     LEFT JOIN students s ON s.tenant_id=t.id
                     WHERE t.id=%s
                     GROUP BY t.id""", (current_tenant_id(),))
-    return jsonify([serialize(r) for r in rows])
+    # Client health score (was mistakenly computed per fee-payment row instead).
+    last_logins = {r['tenant_id']: r['last_login'] for r in q("SELECT tenant_id, MAX(last_login) AS last_login FROM users GROUP BY tenant_id")}
+    out = []
+    for r in rows:
+        sr = serialize(r); score = 30
+        end = _date_value(r.get('subscription_end'))
+        if end and end >= date.today(): score += 25
+        if (r.get('status') or 'Active') == 'Active': score += 20
+        if int(r.get('student_count') or 0) > 0: score += 15
+        ll = last_logins.get(r['id'])
+        if ll and (datetime.now() - ll).days <= 15: score += 10
+        sr['health_score'] = min(score, 100)
+        out.append(sr)
+    return jsonify(out)
 
 @app.route('/api/tenants', methods=['POST'])
 @login_required
@@ -2620,7 +3220,7 @@ def send_tenant_invoice(rid):
     row = q_ret("UPDATE tenant_renewals SET invoice_sent_at=NOW(), invoice_send_channel=%s WHERE id=%s RETURNING *", (channel,rid))
     if not row: return jsonify({'error':'Renewal not found'}), 404
     log_action('Send Invoice','Tenant Renewal',rid,channel)
-    return jsonify({'success':True,'message':'Invoice send log saved. Email/WhatsApp gateway connect hone par ye actual send karega.'})
+    return jsonify({'success':True,'message':'Invoice send log saved.'})
 
 @app.route('/api/tenant-renewals/<int:rid>/payment-status', methods=['PUT'])
 @login_required
@@ -2649,7 +3249,7 @@ def create_tenant_payment_link(rid):
     q("UPDATE tenant_renewals SET payment_status='Pending', payment_provider=%s, payment_link=%s WHERE id=%s",
       (provider, payment_link, rid), commit=True)
     log_action('Create Payment Link','Tenant Renewal',rid,provider)
-    return jsonify({'success':True,'provider':provider,'payment_link':payment_link,'message':'Payment link ready hai. Razorpay/PhonePe keys add karne par yahi flow real gateway se connect hoga.'})
+    return jsonify({'success':True,'provider':provider,'payment_link':payment_link,'message':'Payment link is ready.'})
 
 @app.route('/api/cloud-backup/run', methods=['POST'])
 @login_required
@@ -2665,7 +3265,7 @@ def run_cloud_backup():
     q("INSERT INTO backup_history (tenant_id,downloaded_by,scope,file_name) VALUES (%s,%s,%s,%s)",
       (tenant_id, session['user_id'], f'cloud:{provider}', fname), commit=True)
     log_action('Cloud Backup Requested','Backup',tenant_id,f'{provider} {folder}'.strip())
-    return jsonify({'success':True,'message':'Cloud backup request saved. Google Drive/S3 API keys configure karne ke baad auto upload active ho jayega.'})
+    return jsonify({'success':True,'message':'Cloud backup request saved. Automatic upload starts once Google Drive/S3 keys are configured.'})
 
 @app.route('/api/tenants/<int:tid>/impersonate', methods=['POST'])
 @login_required
@@ -2676,7 +3276,7 @@ def impersonate_tenant(tid):
     user = q("SELECT * FROM users WHERE tenant_id=%s AND role='Admin' AND is_active=TRUE ORDER BY id LIMIT 1", (tid,), one=True)
     if not user:
         user = q("SELECT * FROM users WHERE tenant_id=%s AND is_active=TRUE ORDER BY id LIMIT 1", (tid,), one=True)
-    if not user: return jsonify({'error':'Is client me active admin/user nahi hai'}), 404
+    if not user: return jsonify({'error':'This client has no active admin or user'}), 404
     blocked = subscription_block(user)
     if blocked: return jsonify({'error':blocked}), 403
     session['owner_user_id'] = session.get('owner_user_id') or session['user_id']
@@ -2691,11 +3291,11 @@ def impersonate_tenant(tid):
 @login_required
 def stop_impersonation():
     owner_id = session.get('owner_user_id')
-    if not owner_id: return jsonify({'error':'Support login active nahi hai'}), 400
+    if not owner_id: return jsonify({'error':'Support login is not active'}), 400
     owner = q("SELECT * FROM users WHERE id=%s AND is_active=TRUE", (owner_id,), one=True)
     if not owner:
         session.clear()
-        return jsonify({'error':'Owner session restore nahi ho paya'}), 401
+        return jsonify({'error':'Could not restore the owner session'}), 401
     token = str(uuid.uuid4())
     q("UPDATE users SET session_token=%s WHERE id=%s", (token,owner['id']), commit=True)
     session.pop('owner_user_id', None)
@@ -2781,7 +3381,7 @@ def add_user():
     for univ_id in d.get('assigned_university_ids',[]):
         try: q_ret("INSERT INTO user_universities (user_id,university_id) VALUES (%s,%s) RETURNING id", (uid,univ_id))
         except Exception: get_db().rollback()
-    notify_user(uid,'Welcome!',f"Sky Eduworld mein aapka swagat hai, {d.get('full_name')}!",'success')
+    notify_user(uid,'Welcome!',f"Welcome to Sky Eduworld, {d.get('full_name')}!",'success')
     log_action('Add','User',uid,d.get('full_name'))
     return jsonify({'success':True,'id':uid}), 201
 
@@ -2791,8 +3391,9 @@ def add_user():
 def update_user(uid):
     d = request.json or {}
     if d.get('role') == 'Super Admin' and not is_super_admin(): return jsonify({'error':'Only Super Admin can assign Super Admin role'}), 403
-    target = q("SELECT tenant_id FROM users WHERE id=%s", (uid,), one=True)
+    target = q("SELECT tenant_id,role FROM users WHERE id=%s", (uid,), one=True)
     if not target or not ensure_tenant_access(target.get('tenant_id')): return jsonify({'error':'User access denied'}), 403
+    if target.get('role') == 'Super Admin' and not is_super_admin(): return jsonify({'error':'User access denied'}), 403
     if d.get('full_name') or d.get('role'):
         q("UPDATE users SET full_name=%s,role=%s WHERE id=%s", (d.get('full_name'),d.get('role'),uid), commit=True)
     if d.get('new_password'):
@@ -2848,8 +3449,10 @@ def update_user(uid):
 @require_perm('can_manage_users')
 def toggle_user_active(uid):
     if uid == session.get('user_id'): return jsonify({'error':'Cannot disable yourself'}), 400
-    user = q("SELECT is_active FROM users WHERE id=%s", (uid,), one=True)
+    user = q("SELECT is_active,tenant_id,role FROM users WHERE id=%s", (uid,), one=True)
     if not user: return jsonify({'error':'Not found'}), 404
+    if not ensure_tenant_access(user.get('tenant_id')) or (user.get('role') == 'Super Admin' and not is_super_admin()):
+        return jsonify({'error':'User access denied'}), 403
     new_state = not user['is_active']
     q("UPDATE users SET is_active=%s WHERE id=%s", (new_state,uid), commit=True)
     if not new_state:
@@ -2862,6 +3465,10 @@ def toggle_user_active(uid):
 @require_perm('can_manage_users')
 def force_logout_user(uid):
     if uid == session.get('user_id'): return jsonify({'error':'Cannot force-logout yourself'}), 400
+    target = q("SELECT tenant_id,role FROM users WHERE id=%s", (uid,), one=True)
+    if not target: return jsonify({'error':'Not found'}), 404
+    if not ensure_tenant_access(target.get('tenant_id')) or (target.get('role') == 'Super Admin' and not is_super_admin()):
+        return jsonify({'error':'User access denied'}), 403
     q("UPDATE users SET session_token=NULL WHERE id=%s", (uid,), commit=True)
     q("UPDATE active_sessions SET is_active=FALSE, revoked_at=NOW(), revoked_by=%s WHERE user_id=%s AND is_active=TRUE", (session['user_id'],uid), commit=True)
     log_action('Force Logout','User',uid)
@@ -2910,9 +3517,69 @@ def logout_active_session(sid):
 @require_perm('can_manage_users')
 def delete_user(uid):
     if uid == session.get('user_id'): return jsonify({'error':'Cannot delete yourself'}), 400
+    target = q("SELECT tenant_id,role FROM users WHERE id=%s", (uid,), one=True)
+    if not target: return jsonify({'error':'Not found'}), 404
+    if not ensure_tenant_access(target.get('tenant_id')) or (target.get('role') == 'Super Admin' and not is_super_admin()):
+        return jsonify({'error':'User access denied'}), 403
     q("UPDATE users SET is_active=FALSE, session_token=NULL WHERE id=%s", (uid,), commit=True)
     q("UPDATE active_sessions SET is_active=FALSE, revoked_at=NOW(), revoked_by=%s WHERE user_id=%s AND is_active=TRUE", (session['user_id'],uid), commit=True)
     log_action('Disable','User',uid); return jsonify({'success':True,'disabled':True})
+
+@app.route('/api/settings/company', methods=['GET', 'PUT'])
+@login_required
+def company_settings():
+    tid = current_tenant_id()
+    if request.method == 'PUT':
+        if not is_admin(): return jsonify({'error':'Only an Admin can change company settings'}), 403
+        d = request.json or {}
+        prefix = re.sub(r'[^A-Za-z0-9\-]', '', str(d.get('receipt_prefix') or ''))[:10].upper() or None
+        old = q("SELECT receipt_prefix, logo_url, letterhead_text, monthly_target FROM tenants WHERE id=%s", (tid,), one=True) or {}
+        logo = (d.get('logo_url') or '').strip() or None
+        if logo and not re.match(r'^https?://', logo): return jsonify({'error':'Logo URL must start with http:// or https://'}), 400
+        q("UPDATE tenants SET receipt_prefix=%s, logo_url=%s, letterhead_text=%s, monthly_target=%s WHERE id=%s",
+          (prefix, logo, (d.get('letterhead_text') or '').strip() or None, parse_amount(d.get('monthly_target')) or None, tid), commit=True)
+        new = q("SELECT receipt_prefix, logo_url, letterhead_text, monthly_target FROM tenants WHERE id=%s", (tid,), one=True)
+        log_action('Edit', 'Company Settings', tid, None, diff_rows(old, new))
+    r = q("SELECT name, receipt_prefix, logo_url, letterhead_text, monthly_target FROM tenants WHERE id=%s", (tid,), one=True) or {}
+    out = serialize(r); out['receipt_prefix_effective'] = (r.get('receipt_prefix') or os.environ.get('RECEIPT_PREFIX', 'SKY'))
+    return jsonify(out)
+
+# ============================================================ reports: collection + pending commission
+@app.route('/api/reports/collection')
+@login_required
+@require_perm('can_view_fee_report')
+def report_collection():
+    """Fee collection by PAYMENT date. group = none (every receipt) | day | month | mode | staff | fee_type | university | course"""
+    uid = session['user_id']; fs, fp = student_filter(uid, 's')
+    f, t = parse_date_value(request.args.get('from')), parse_date_value(request.args.get('to'))
+    group = request.args.get('group', 'none')
+    cond, params = "", []
+    if f: cond += " AND COALESCE(fp.pay_date,fp.created_at::date) >= %s"; params.append(f)
+    if t: cond += " AND COALESCE(fp.pay_date,fp.created_at::date) <= %s"; params.append(t)
+    base = f"FROM fee_payments fp JOIN students s ON s.id=fp.student_id LEFT JOIN users u ON u.id=fp.recorded_by WHERE COALESCE(fp.cheque_status,'')<>'Bounced' {cond} {fs}"
+    if group == 'none':
+        rows = q(f"""SELECT COALESCE(fp.pay_date,fp.created_at::date) AS pay_date, fp.receipt_no, s.student_code, s.name AS student, s.course, s.university,
+                           fp.fee_type, COALESCE(NULLIF(fp.pay_mode,''),'Cash') AS pay_mode, fp.ref_no, fp.amount, u.full_name AS received_by
+                    {base} ORDER BY 1 DESC, fp.id DESC LIMIT 10000""", params + list(fp))
+        return jsonify([serialize(r) for r in rows])
+    expr = {'day': "COALESCE(fp.pay_date,fp.created_at::date)::text", 'month': "TO_CHAR(COALESCE(fp.pay_date,fp.created_at::date),'YYYY-MM')",
+            'mode': "COALESCE(NULLIF(fp.pay_mode,''),'Cash')", 'staff': "COALESCE(u.full_name,'—')", 'fee_type': "COALESCE(fp.fee_type,'—')",
+            'university': "COALESCE(s.university,'—')", 'course': "COALESCE(s.course,'—')"}.get(group)
+    if not expr: return jsonify({'error':'Invalid group'}), 400
+    rows = q(f"SELECT {expr} AS bucket, COUNT(*)::int AS receipts, COALESCE(SUM(fp.amount),0) AS amount {base} GROUP BY 1 ORDER BY {'1' if group in ('day','month') else '3 DESC'}", params + list(fp))
+    return jsonify([serialize(r) for r in rows])
+
+@app.route('/api/reports/pending-commission')
+@login_required
+@require_perm('can_view_assocref_report')
+def report_pending_commission():
+    tid = current_tenant_id(); out = []
+    for kind, table in (('Associate', 'associates'), ('Reference', 'references_')):
+        for r in q(f"""SELECT name, phone, email, COUNT(*)::int AS students, COALESCE(SUM(amount),0) AS decided, COALESCE(SUM(paid_amount),0) AS paid
+                        FROM {table} WHERE tenant_id=%s AND parent_id IS NULL GROUP BY name, phone, email
+                        HAVING COALESCE(SUM(amount),0) > COALESCE(SUM(paid_amount),0) ORDER BY (COALESCE(SUM(amount),0)-COALESCE(SUM(paid_amount),0)) DESC""", (tid,)):
+            sr = serialize(r); sr['kind'] = kind; sr['pending'] = sr['decided'] - sr['paid']; out.append(sr)
+    return jsonify(out)
 
 @app.route('/api/change-password', methods=['POST'])
 @login_required
@@ -2957,7 +3624,17 @@ def get_audit_logs():
         sql += " AND COALESCE(al.tenant_id,u.tenant_id)=%s"; params.append(current_tenant_id())
     if uid_filter: sql += " AND al.user_id=%s"; params.append(int(uid_filter))
     if module: sql += " AND al.module_name=%s"; params.append(module)
-    return jsonify([serialize(r) for r in q(f"{sql} ORDER BY al.created_at DESC LIMIT {limit}", params)])
+    f, t = parse_date_value(request.args.get('from')), parse_date_value(request.args.get('to'))
+    if f: sql += " AND al.created_at::date >= %s"; params.append(f)
+    if t: sql += " AND al.created_at::date <= %s"; params.append(t)
+    limit = max(1, min(limit, 2000))
+    out = []
+    for r in q(f"{sql} ORDER BY al.created_at DESC LIMIT {limit}", params):
+        sr = serialize(r)
+        try: sr['changes'] = json.loads(r['changes']) if r.get('changes') else None
+        except Exception: sr['changes'] = None
+        out.append(sr)
+    return jsonify(out)
 
 @app.route('/api/audit/export')
 @login_required
@@ -3065,7 +3742,7 @@ def subscription_payment_placeholder(rid):
     if not row: return Response("Payment request not found", status=404)
     html = f"""<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Subscription Payment</title>
     <style>body{{font-family:Arial,sans-serif;background:#0f172a;color:#0f172a;display:grid;place-items:center;min-height:100vh;margin:0}}.card{{background:#fff;border-radius:16px;padding:28px;max-width:460px;box-shadow:0 20px 60px rgba(0,0,0,.3)}}h1{{margin-top:0}}.amt{{font-size:34px;font-weight:900;color:#2563eb;margin:14px 0}}.note{{color:#64748b;line-height:1.5}}</style></head>
-    <body><div class='card'><h1>{row.get('tenant_name')}</h1><div class='note'>Subscription payment request</div><div class='amt'>₹{float(row.get('amount') or 0):,.2f}</div><p class='note'>Razorpay/PhonePe live keys configure karne ke baad yahan real payment button show hoga.</p></div></body></html>"""
+    <body><div class='card'><h1>{row.get('tenant_name')}</h1><div class='note'>Subscription payment request</div><div class='amt'>₹{float(row.get('amount') or 0):,.2f}</div><p class='note'>Online payment gateway is not configured.</p></div></body></html>"""
     return Response(html, mimetype='text/html')
 
 # BALANCE
@@ -3136,18 +3813,219 @@ def report_leads():
     return csv_response(rows,['Name','Mobile','Course','University','Source','Status','Date'],f'Leads_{datetime.now().strftime("%Y%m%d")}.csv')
 
 # ACCOUNTING / PROFIT
+# ----------------------------------------------------------------------------
+# ACCOUNTS (Phase 2): date ranges, cash/bank split, day book, P&L
+# ----------------------------------------------------------------------------
+def _range_args():
+    """from/to (YYYY-MM-DD) from the query string; None means open-ended."""
+    f = parse_date_value(request.args.get('from')) or None
+    t = parse_date_value(request.args.get('to')) or None
+    return f, t
+
+def _is_cash_sql(col):
+    return f"(COALESCE(NULLIF(TRIM({col}),''),'Cash') ILIKE '%%cash%%')"
+
+def money_movements_sql():
+    """One row per money movement of the current tenant: (d, kind, direction,
+    particulars, ref, mode, amount, created_by_name). direction is 'in' or 'out'.
+    Associate/Reference payouts: part payments when they exist, otherwise the
+    paid_amount stored on the main record."""
+    return """
+    SELECT COALESCE(fp.pay_date, fp.created_at::date) AS d, 'Student Fee' AS kind, 'in' AS direction,
+           COALESCE(s.name,'') || ' - ' || COALESCE(fp.fee_type,'Fee') AS particulars,
+           COALESCE(NULLIF(fp.receipt_no,''), fp.ref_no) AS ref, fp.pay_mode AS mode, fp.amount AS amount, fp.id AS rid
+      FROM fee_payments fp LEFT JOIN students s ON s.id=fp.student_id WHERE fp.tenant_id=%(tid)s AND COALESCE(fp.cheque_status,'')<>'Bounced'
+    UNION ALL
+    SELECT COALESCE(e.expense_date, e.created_at::date), 'Expense', 'out',
+           COALESCE(e.category,'Expense') || ' - ' || COALESCE(e.paid_to,''), NULL, e.pay_mode, e.amount, e.id
+      FROM expenses e WHERE e.tenant_id=%(tid)s
+    UNION ALL
+    SELECT COALESCE(pe.pay_date, pe.created_at::date), 'University', 'out',
+           COALESCE(up.university,'University') || ' - ' || COALESCE(up.student,'') || ' (' || COALESCE(up.fee_type,'') || ')',
+           pe.ref_no, pe.pay_mode, pe.amount, pe.id
+      FROM university_payment_entries pe JOIN university_payables up ON up.id=pe.payable_id WHERE pe.tenant_id=%(tid)s
+    UNION ALL
+    SELECT COALESCE(a.pay_date, a.created_at::date), 'Associate', 'out',
+           COALESCE(a.name,'') || ' - ' || COALESCE(a.student,''), a.utr, a.pay_mode, a.paid_amount, a.id
+      FROM associates a WHERE a.tenant_id=%(tid)s AND COALESCE(a.paid_amount,0)>0
+       AND (a.parent_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM associates c WHERE c.parent_id=a.id))
+    UNION ALL
+    SELECT COALESCE(r.pay_date, r.created_at::date), 'Reference', 'out',
+           COALESCE(r.name,'') || ' - ' || COALESCE(r.student,''), r.utr, r.pay_mode, r.paid_amount, r.id
+      FROM references_ r WHERE r.tenant_id=%(tid)s AND COALESCE(r.paid_amount,0)>0
+       AND (r.parent_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM references_ c WHERE c.parent_id=r.id))
+    """
+
+def _period_flows(tid, f, t):
+    where, params = [], {'tid': tid}
+    if f: where.append("m.d >= %(f)s"); params['f'] = f
+    if t: where.append("m.d <= %(t)s"); params['t'] = t
+    w = (" WHERE " + " AND ".join(where)) if where else ""
+    rows = q(f"""SELECT m.kind, m.direction, {_is_cash_sql('m.mode')} AS is_cash, COALESCE(SUM(m.amount),0) AS total, COUNT(*)::int AS cnt
+                 FROM ({money_movements_sql()}) m {w} GROUP BY m.kind, m.direction, is_cash""", params)
+    out = {'received': 0.0, 'expenses': 0.0, 'university_paid': 0.0, 'associate_paid': 0.0, 'reference_paid': 0.0,
+           'cash_in': 0.0, 'bank_in': 0.0, 'cash_out': 0.0, 'bank_out': 0.0, 'receipts_count': 0}
+    key = {'Student Fee': 'received', 'Expense': 'expenses', 'University': 'university_paid', 'Associate': 'associate_paid', 'Reference': 'reference_paid'}
+    for r in rows:
+        amt = float(r['total'] or 0)
+        out[key[r['kind']]] += amt
+        if r['kind'] == 'Student Fee': out['receipts_count'] += r['cnt']
+        out[('cash_' if r['is_cash'] else 'bank_') + r['direction']] += amt
+    out['total_out'] = out['expenses'] + out['university_paid'] + out['associate_paid'] + out['reference_paid']
+    out['net'] = out['received'] - out['total_out']
+    return out
+
 @app.route('/api/accounts/overview')
 @login_required
 @require_perm('can_view_accounts')
 def accounts_overview():
-    uid = session['user_id']; fs, fp = student_filter(uid, 's')
+    uid = session['user_id']; fs, fp = student_filter(uid, 's'); tid = current_tenant_id()
+    f, t = _range_args()
+    # Balances are "as of today" (receivable / payable right now)
     st = q(f"SELECT COALESCE(SUM(s.total_fee),0) AS student_total, COALESCE(SUM(s.paid),0) AS student_received, COALESCE(SUM(s.total_fee-s.paid),0) AS student_due FROM students s WHERE TRUE {fs}", fp, one=True)
     up = q(f"SELECT COALESCE(SUM(up.amount),0) AS payable, COALESCE(SUM(up.paid_amount),0) AS paid FROM university_payables up LEFT JOIN students s ON s.id=up.student_id WHERE TRUE {fs}", fp, one=True)
-    ex = q("SELECT COALESCE(SUM(amount),0) AS total FROM expenses WHERE tenant_id=%s", (current_tenant_id(),), one=True)
-    assoc = q("SELECT COALESCE(SUM(paid_amount),0) AS total FROM associates WHERE tenant_id=%s", (current_tenant_id(),), one=True)
-    refs = q("SELECT COALESCE(SUM(paid_amount),0) AS total FROM references_ WHERE tenant_id=%s", (current_tenant_id(),), one=True)
-    received=float(st['student_received']); total_exp=float(ex['total'])+float(assoc['total'])+float(refs['total'])+float(up['paid'])
-    return jsonify({'student_total':float(st['student_total']),'student_received':received,'student_due':float(st['student_due']),'university_payable':float(up['payable']),'university_paid':float(up['paid']),'university_balance':float(up['payable'])-float(up['paid']),'expenses_total':total_exp,'net_profit':received-total_exp})
+    period = _period_flows(tid, f, t)
+    prev = None
+    if f and t:
+        df, dt = date.fromisoformat(f), date.fromisoformat(t)
+        span = (dt - df).days + 1
+        prev = _period_flows(tid, (df - timedelta(days=span)).isoformat(), (df - timedelta(days=1)).isoformat())
+    modes = q(f"""SELECT COALESCE(NULLIF(TRIM(fp.pay_mode),''),'Cash') AS mode, COALESCE(SUM(fp.amount),0) AS amount, COUNT(*)::int AS cnt
+                  FROM fee_payments fp WHERE fp.tenant_id=%s AND COALESCE(fp.cheque_status,'')<>'Bounced' {"AND COALESCE(fp.pay_date,fp.created_at::date) >= %s" if f else ""} {"AND COALESCE(fp.pay_date,fp.created_at::date) <= %s" if t else ""}
+                  GROUP BY 1 ORDER BY 2 DESC""", [tid] + ([f] if f else []) + ([t] if t else []))
+    univ = q(f"""SELECT COALESCE(up.university,'—') AS university, COALESCE(SUM(up.amount),0) AS payable, COALESCE(SUM(up.paid_amount),0) AS paid,
+                        COUNT(DISTINCT up.student_id)::int AS students
+                 FROM university_payables up LEFT JOIN students s ON s.id=up.student_id WHERE TRUE {fs} GROUP BY 1 ORDER BY 2 DESC""", fp)
+    cats = q(f"""SELECT COALESCE(category,'Other') AS category, COALESCE(SUM(amount),0) AS amount, COUNT(*)::int AS cnt FROM expenses
+                 WHERE tenant_id=%s {"AND expense_date >= %s" if f else ""} {"AND expense_date <= %s" if t else ""} GROUP BY 1 ORDER BY 2 DESC""",
+             [tid] + ([f] if f else []) + ([t] if t else []))
+    received_all = float(st['student_received'])
+    # legacy fields kept for older screens
+    legacy_exp = _period_flows(tid, None, None)['total_out']
+    return jsonify({
+        'as_of': date.today().isoformat(), 'from': f, 'to': t,
+        'student_total': float(st['student_total']), 'student_received': received_all, 'student_due': float(st['student_due']),
+        'university_payable': float(up['payable']), 'university_paid': float(up['paid']),
+        'university_balance': float(up['payable']) - float(up['paid']),
+        'expenses_total': legacy_exp, 'net_profit': received_all - legacy_exp,
+        'period': period, 'previous': prev,
+        'modes': [serialize(r) for r in modes], 'universities': [serialize(r) for r in univ], 'expense_categories': [serialize(r) for r in cats],
+    })
+
+@app.route('/api/accounts/daybook')
+@login_required
+@require_perm('can_view_accounts')
+def accounts_daybook():
+    """Day Book / Cash Book: every money movement in date order with a running balance.
+    mode=cash|bank|all. Opening balance = tenant opening balance + all movements before `from`."""
+    tid = current_tenant_id(); f, t = _range_args()
+    mode = (request.args.get('mode') or 'all').lower()
+    ten = q("SELECT opening_cash, opening_bank, opening_date FROM tenants WHERE id=%s", (tid,), one=True) or {}
+    ob_date = ten.get('opening_date')
+    mode_sql = "" if mode == 'all' else (" AND " + (_is_cash_sql('m.mode') if mode == 'cash' else "NOT " + _is_cash_sql('m.mode')))
+    base = f"SELECT * FROM ({money_movements_sql()}) m WHERE TRUE {mode_sql}"
+    params = {'tid': tid}
+    if ob_date:
+        base += " AND m.d >= %(obd)s"; params['obd'] = ob_date
+    opening = float(ten.get('opening_cash') or 0) * (mode in ('all', 'cash')) + float(ten.get('opening_bank') or 0) * (mode in ('all', 'bank'))
+    if f:
+        prior = q(f"SELECT COALESCE(SUM(CASE WHEN x.direction='in' THEN x.amount ELSE -x.amount END),0) AS bal FROM ({base}) x WHERE x.d < %(f)s", dict(params, f=f), one=True)
+        opening += float(prior['bal'] or 0)
+    sql = f"SELECT * FROM ({base}) x WHERE TRUE" + (" AND x.d >= %(f)s" if f else "") + (" AND x.d <= %(t)s" if t else "") + " ORDER BY x.d, x.direction, x.rid LIMIT 5000"
+    rows = q(sql, dict(params, f=f, t=t))
+    bal = opening; out = []; tin = tout = 0.0
+    for r in rows:
+        amt = float(r['amount'] or 0)
+        if r['direction'] == 'in': bal += amt; tin += amt
+        else: bal -= amt; tout += amt
+        out.append({'date': r['d'].isoformat() if r['d'] else None, 'kind': r['kind'], 'particulars': r['particulars'], 'ref': r['ref'],
+                    'mode': r['mode'] or 'Cash', 'in': amt if r['direction'] == 'in' else 0, 'out': amt if r['direction'] == 'out' else 0, 'balance': round(bal, 2)})
+    return jsonify({'opening': round(opening, 2), 'closing': round(bal, 2), 'total_in': tin, 'total_out': tout, 'rows': out,
+                    'opening_date': ob_date.isoformat() if ob_date else None})
+
+@app.route('/api/accounts/pnl')
+@login_required
+@require_perm('can_view_accounts')
+def accounts_pnl():
+    """Month-wise Profit & Loss (cash basis: money actually received / paid)."""
+    tid = current_tenant_id(); f, t = _range_args()
+    where, params = [], {'tid': tid}
+    if f: where.append("m.d >= %(f)s"); params['f'] = f
+    if t: where.append("m.d <= %(t)s"); params['t'] = t
+    w = (" WHERE " + " AND ".join(where)) if where else ""
+    rows = q(f"""SELECT TO_CHAR(m.d,'YYYY-MM') AS month, m.kind, COALESCE(SUM(m.amount),0) AS total
+                 FROM ({money_movements_sql()}) m {w} GROUP BY 1,2 ORDER BY 1""", params)
+    months = {}
+    for r in rows:
+        mth = months.setdefault(r['month'] or '—', {'month': r['month'] or '—', 'income': 0.0, 'university': 0.0, 'associate': 0.0, 'reference': 0.0, 'expenses': 0.0})
+        k = {'Student Fee': 'income', 'University': 'university', 'Associate': 'associate', 'Reference': 'reference', 'Expense': 'expenses'}[r['kind']]
+        mth[k] += float(r['total'] or 0)
+    out = []
+    for m in sorted(months.values(), key=lambda x: x['month']):
+        m['total_out'] = m['university'] + m['associate'] + m['reference'] + m['expenses']
+        m['net'] = m['income'] - m['total_out']
+        out.append(m)
+    tot = {k: sum(m[k] for m in out) for k in ('income', 'university', 'associate', 'reference', 'expenses', 'total_out', 'net')}
+    return jsonify({'months': out, 'totals': tot})
+
+@app.route('/api/accounts/opening-balance', methods=['GET', 'PUT'])
+@login_required
+@require_perm('can_view_accounts')
+def accounts_opening_balance():
+    tid = current_tenant_id()
+    if request.method == 'PUT':
+        if not has_any_perm('can_manage_accounts'): return jsonify({'error': 'Permission denied: can_manage_accounts'}), 403
+        d = request.json or {}
+        q("UPDATE tenants SET opening_cash=%s, opening_bank=%s, opening_date=%s WHERE id=%s",
+          (parse_amount(d.get('opening_cash')), parse_amount(d.get('opening_bank')), parse_date_value(d.get('opening_date')), tid), commit=True)
+        log_action('Update', 'Opening Balance', tid, f"cash {d.get('opening_cash')} bank {d.get('opening_bank')}")
+    r = q("SELECT opening_cash, opening_bank, opening_date FROM tenants WHERE id=%s", (tid,), one=True) or {}
+    return jsonify(serialize(r))
+
+# ---------------------------------------------------------------- university part payments
+def recompute_univ_payable(pid):
+    q("""UPDATE university_payables up SET paid_amount=COALESCE(e.s,0), paid_date=e.d,
+            status=CASE WHEN up.amount>0 AND COALESCE(e.s,0)>=up.amount THEN 'Paid' WHEN COALESCE(e.s,0)>0 THEN 'Partial' ELSE 'Pending' END
+         FROM (SELECT SUM(amount) AS s, MAX(pay_date) AS d FROM university_payment_entries WHERE payable_id=%s) e
+         WHERE up.id=%s""", (pid, pid), commit=True)
+
+def _payable_for_user(pid):
+    tf, tp = tenant_filter('', include_super=True)
+    return q("SELECT * FROM university_payables WHERE id=%s" + tf, (pid, *tp), one=True)
+
+@app.route('/api/accounts/university-payables/<int:pid>/payments', methods=['GET', 'POST'])
+@login_required
+def university_payable_payments(pid):
+    up = _payable_for_user(pid)
+    if not up: return jsonify({'error': 'Record not found'}), 404
+    if request.method == 'POST':
+        if not has_any_perm('can_manage_accounts'): return jsonify({'error': 'Permission denied: can_manage_accounts'}), 403
+        d = request.json or {}
+        amt = parse_amount(d.get('amount'))
+        if amt <= 0: return jsonify({'error': 'A valid amount is required'}), 400
+        q_ret("""INSERT INTO university_payment_entries (tenant_id,payable_id,student_id,amount,pay_date,pay_mode,ref_no,remarks,created_by)
+                 VALUES (%s,%s,%s,%s,COALESCE(%s::date,CURRENT_DATE),%s,%s,%s,%s) RETURNING id""",
+              (up['tenant_id'], pid, up.get('student_id'), amt, parse_date_value(d.get('pay_date')), d.get('pay_mode') or 'Cash',
+               d.get('ref_no'), d.get('remarks'), session['user_id']))
+        recompute_univ_payable(pid)
+        log_action('Payment', 'University Payable', pid, f"Rs{amt}")
+    elif not has_any_perm('can_view_accounts'):
+        return jsonify({'error': 'Permission denied: can_view_accounts'}), 403
+    rows = q("""SELECT pe.*, u.full_name AS by_name FROM university_payment_entries pe LEFT JOIN users u ON u.id=pe.created_by
+                WHERE pe.payable_id=%s ORDER BY pe.pay_date, pe.id""", (pid,))
+    fresh = q("SELECT * FROM university_payables WHERE id=%s", (pid,), one=True)
+    return jsonify({'payable': serialize(fresh), 'payments': [serialize(r) for r in rows]}), (201 if request.method == 'POST' else 200)
+
+@app.route('/api/accounts/university-payment-entries/<int:eid>', methods=['DELETE'])
+@login_required
+@require_perm('can_manage_accounts')
+def delete_university_payment_entry(eid):
+    e = q("SELECT * FROM university_payment_entries WHERE id=%s", (eid,), one=True)
+    if not e or not _payable_for_user(e['payable_id']): return jsonify({'error': 'Entry not found'}), 404
+    q("DELETE FROM university_payment_entries WHERE id=%s", (eid,), commit=True)
+    recompute_univ_payable(e['payable_id'])
+    log_action('Delete', 'University Payment', e['payable_id'], f"Rs{e.get('amount')}")
+    return jsonify({'success': True})
 
 @app.route('/api/accounts/university-payables', methods=['GET','POST'])
 @login_required
@@ -3159,16 +4037,26 @@ def university_payables():
         fs, fp = student_filter(uid,'s')
         student = q(f"SELECT id,tenant_id,name,university,univ_fee FROM students s WHERE s.id=%s {fs}", [sid]+list(fp), one=True) if sid else None
         if not student: return jsonify({'error':'Valid existing student select karo'}), 400
-        if not q("SELECT id FROM universities WHERE name=%s AND tenant_id=%s AND is_active=TRUE", (student['university'],student.get('tenant_id')), one=True): return jsonify({'error':'Student ki university master mein active nahi hai'}), 400
+        if not q("SELECT id FROM universities WHERE name=%s AND tenant_id=%s AND is_active=TRUE", (student['university'],student.get('tenant_id')), one=True): return jsonify({'error':"The student's university is not active in the master list"}), 400
         amount = d.get('amount') if d.get('amount') not in (None,'') else student.get('univ_fee',0)
         paid_amount = float(d.get('paid_amount',0) or 0)
         status = 'Paid' if paid_amount >= float(amount or 0) and float(amount or 0)>0 else d.get('status','Pending')
-        row=q_ret("INSERT INTO university_payables (tenant_id,student_id,created_by,university,student,amount,paid_amount,fee_type,due_date,paid_date,pay_mode,ref_no,status,remarks) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *", (student.get('tenant_id'),student['id'],uid,student['university'],student['name'],amount,paid_amount,d.get('fee_type','Tuition'),d.get('due_date') or None,d.get('paid_date') or None,d.get('pay_mode'),d.get('ref_no'),status,d.get('remarks')))
+        row=q_ret("INSERT INTO university_payables (tenant_id,student_id,created_by,university,student,amount,paid_amount,fee_type,due_date,paid_date,pay_mode,ref_no,status,remarks) VALUES (%s,%s,%s,%s,%s,%s,0,%s,%s,NULL,%s,%s,'Pending',%s) RETURNING *", (student.get('tenant_id'),student['id'],uid,student['university'],student['name'],amount,d.get('fee_type','Tuition'),d.get('due_date') or None,d.get('pay_mode'),d.get('ref_no'),d.get('remarks')))
+        if row and paid_amount > 0:  # "paid now" becomes the first dated payment entry
+            q_ret("""INSERT INTO university_payment_entries (tenant_id,payable_id,student_id,amount,pay_date,pay_mode,ref_no,remarks,created_by)
+                     VALUES (%s,%s,%s,%s,COALESCE(%s::date,CURRENT_DATE),%s,%s,%s,%s) RETURNING id""",
+                  (row['tenant_id'], row['id'], student['id'], paid_amount, d.get('paid_date') or None, d.get('pay_mode') or 'Cash', d.get('ref_no'), d.get('remarks'), uid))
+            recompute_univ_payable(row['id'])
+            row = q("SELECT * FROM university_payables WHERE id=%s", (row['id'],), one=True)
         log_action('Add','University Payable',row['id'] if row else None,d.get('student'))
+        refresh_student_univ_fee(student['id'])
         return jsonify(serialize(row)),201
     if not (is_super_admin() or get_user_perms(session['user_id']).get('can_view_accounts')): return jsonify({'error':'Permission denied: can_view_accounts'}), 403
     uid=session['user_id']; fs, fp = student_filter(uid, 's')
-    rows=q(f"SELECT up.* FROM university_payables up LEFT JOIN students s ON s.id=up.student_id WHERE TRUE {fs} ORDER BY up.created_at DESC", fp)
+    rows=q(f"""SELECT up.*, s.student_code, u.full_name AS by_name,
+                     (SELECT COUNT(*) FROM university_payment_entries pe WHERE pe.payable_id=up.id)::int AS payments_count
+              FROM university_payables up LEFT JOIN students s ON s.id=up.student_id LEFT JOIN users u ON u.id=up.created_by
+              WHERE TRUE {fs} ORDER BY up.created_at DESC""", fp)
     return jsonify([serialize(r) for r in rows])
 
 @app.route('/api/expenses', methods=['GET','POST'])
@@ -3180,14 +4068,71 @@ def expenses_api():
 
         try: amount_val=float(d.get('amount',0) or 0)
         except (TypeError, ValueError): amount_val=0
-        if not d.get('category') or not d.get('paid_to') or amount_val <= 0: return jsonify({'error':'Category, Paid To aur valid amount zaroori hai'}), 400
-        row=q_ret("INSERT INTO expenses (tenant_id,created_by,expense_date,category,amount,pay_mode,paid_to,student,university,associate,reference_name,remarks) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *", (current_tenant_id(),uid,d.get('expense_date') or None,d.get('category','Office'),amount_val,d.get('pay_mode'),d.get('paid_to'),d.get('student'),d.get('university'),d.get('associate'),d.get('reference_name'),d.get('remarks')))
+        if not d.get('category') or not d.get('paid_to') or amount_val <= 0: return jsonify({'error':'Category, Paid To and a valid amount are required'}), 400
+        row=q_ret("INSERT INTO expenses (tenant_id,created_by,expense_date,category,amount,pay_mode,paid_to,student,university,associate,reference_name,remarks,is_recurring) VALUES (%s,%s,COALESCE(%s::date,CURRENT_DATE),%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *", (current_tenant_id(),uid,d.get('expense_date') or None,d.get('category','Office'),amount_val,d.get('pay_mode'),d.get('paid_to'),d.get('student'),d.get('university'),d.get('associate'),d.get('reference_name'),d.get('remarks'),bool(d.get('is_recurring'))))
         log_action('Add','Expense',row['id'] if row else None,d.get('category'))
         return jsonify(serialize(row)),201
     if not (is_super_admin() or get_user_perms(session['user_id']).get('can_view_accounts')): return jsonify({'error':'Permission denied: can_view_accounts'}), 403
-    uid=session['user_id']
-    rows=q("SELECT * FROM expenses WHERE tenant_id=%s ORDER BY expense_date DESC, id DESC", (current_tenant_id(),))
-    return jsonify([serialize(r) for r in rows])
+    generate_recurring_expenses(current_tenant_id())
+    rows=q("""SELECT e.*, u.full_name AS by_name FROM expenses e LEFT JOIN users u ON u.id=e.created_by
+              WHERE e.tenant_id=%s ORDER BY e.expense_date DESC, e.id DESC""", (current_tenant_id(),))
+    out=[]
+    for r in rows:
+        sr=serialize(r)
+        if r.get('bill_path'): sr['bill_url']=f"/api/expenses/{r['id']}/bill"
+        out.append(sr)
+    return jsonify(out)
+
+def _add_months(d, n):
+    import calendar
+    y, m = d.year + (d.month - 1 + n) // 12, (d.month - 1 + n) % 12 + 1
+    return date(y, m, min(d.day, calendar.monthrange(y, m)[1]))
+
+def generate_recurring_expenses(tid):
+    """Monthly recurring expenses (rent, salary...): when the list is opened, any
+    month that has passed since the last copy gets its entry created automatically."""
+    try:
+        for tpl in q("SELECT * FROM expenses WHERE tenant_id=%s AND is_recurring=TRUE AND recurring_parent_id IS NULL", (tid,)):
+            base = tpl.get('expense_date')
+            if not base: continue
+            last = q("SELECT MAX(expense_date) AS d FROM expenses WHERE id=%s OR recurring_parent_id=%s", (tpl['id'], tpl['id']), one=True)['d'] or base
+            k = 0
+            while True:
+                k += 1
+                nxt = _add_months(base, ((last.year - base.year) * 12 + last.month - base.month) + 1)
+                if nxt > date.today() or k > 24: break
+                q("""INSERT INTO expenses (tenant_id,created_by,expense_date,category,amount,pay_mode,paid_to,student,university,associate,reference_name,remarks,recurring_parent_id)
+                     VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                  (tid, tpl.get('created_by'), nxt, tpl.get('category'), tpl.get('amount'), tpl.get('pay_mode'), tpl.get('paid_to'), tpl.get('student'),
+                   tpl.get('university'), tpl.get('associate'), tpl.get('reference_name'), ((tpl.get('remarks') or '') + ' (auto monthly)').strip(), tpl['id']), commit=True)
+                last = nxt
+    except Exception as ex:
+        get_db().rollback(); print('recurring expense generation failed:', ex)
+
+@app.route('/api/expenses/<int:eid>/bill', methods=['GET', 'POST'])
+@login_required
+def expense_bill(eid):
+    tf,tp = tenant_filter('', include_super=True)
+    e = q("SELECT id,tenant_id,bill_path FROM expenses WHERE id=%s"+tf, (eid,*tp), one=True)
+    if not e: return jsonify({'error':'Expense not found'}), 404
+    if request.method == 'GET':
+        if not has_any_perm('can_view_accounts'): return jsonify({'error':'Permission denied'}), 403
+        if not e.get('bill_path'): return jsonify({'error':'No bill attached'}), 404
+        return send_upload(e['bill_path'])
+    if not has_any_perm('can_manage_accounts'): return jsonify({'error':'Permission denied: can_manage_accounts'}), 403
+    file = request.files.get('file')
+    if not file or not file.filename: return jsonify({'error':'Please choose a file'}), 400
+    if not allowed_file(file.filename): return jsonify({'error':'Only image, PDF or DOC files are allowed'}), 400
+    file.seek(0, os.SEEK_END); size = file.tell(); file.seek(0)
+    if size > MAX_UPLOAD_BYTES: return jsonify({'error':f'File size max {MAX_UPLOAD_BYTES // (1024*1024)} MB allowed'}), 400
+    storage_error = check_storage_limit(e['tenant_id'], size)
+    if storage_error: return jsonify({'error':storage_error}), 403
+    fname = f"exp_{eid}_{uuid.uuid4().hex[:8]}.{file.filename.rsplit('.',1)[1].lower()}"
+    store_upload(file, fname, current_tenant_id())
+    if e.get('bill_path'):
+        delete_upload(e['bill_path'])
+    q("UPDATE expenses SET bill_path=%s, bill_name=%s WHERE id=%s", (fname, file.filename, eid), commit=True)
+    return jsonify({'success':True,'bill_url':f'/api/expenses/{eid}/bill'})
 
 
 @app.route('/api/expenses/<int:eid>', methods=['PUT','DELETE'])
@@ -3196,28 +4141,46 @@ def expense_item(eid):
     if not (is_super_admin() or get_user_perms(session['user_id']).get('can_manage_accounts')): return jsonify({'error':'Permission denied: can_manage_accounts'}), 403
     if request.method == 'DELETE':
         tf,tp = tenant_filter('', include_super=True)
-        q("DELETE FROM expenses WHERE id=%s"+tf, (eid,*tp), commit=True); return jsonify({'success':True})
+        old = q("SELECT bill_path, is_recurring FROM expenses WHERE id=%s"+tf, (eid,*tp), one=True)
+        if not old: return jsonify({'error':'Expense not found'}), 404
+        # deleting a recurring "template" only stops future copies; past copies stay
+        q("UPDATE expenses SET recurring_parent_id=NULL WHERE recurring_parent_id=%s", (eid,), commit=True)
+        q("DELETE FROM expenses WHERE id=%s"+tf, (eid,*tp), commit=True)
+        if old.get('bill_path'):
+            delete_upload(old['bill_path'])
+        log_action('Delete','Expense',eid)
+        return jsonify({'success':True})
     d=request.json or {}
     try: amount_val=float(d.get('amount',0) or 0)
     except (TypeError, ValueError): amount_val=0
-    if not d.get('category') or not d.get('paid_to') or amount_val <= 0: return jsonify({'error':'Category, Paid To aur valid amount zaroori hai'}), 400
+    if not d.get('category') or not d.get('paid_to') or amount_val <= 0: return jsonify({'error':'Category, Paid To and a valid amount are required'}), 400
     tf,tp = tenant_filter('', include_super=True)
-    row=q_ret("UPDATE expenses SET expense_date=%s,category=%s,amount=%s,pay_mode=%s,paid_to=%s,student=%s,university=%s,associate=%s,reference_name=%s,remarks=%s WHERE id=%s"+tf+" RETURNING *", (d.get('expense_date') or None,d.get('category'),amount_val,d.get('pay_mode'),d.get('paid_to'),d.get('student'),d.get('university'),d.get('associate'),d.get('reference_name'),d.get('remarks'),eid,*tp))
+    old_exp = q("SELECT * FROM expenses WHERE id=%s"+tf, (eid,*tp), one=True)
+    row=q_ret("UPDATE expenses SET expense_date=COALESCE(%s::date,expense_date),category=%s,amount=%s,pay_mode=%s,paid_to=%s,student=%s,university=%s,associate=%s,reference_name=%s,remarks=%s,is_recurring=CASE WHEN recurring_parent_id IS NULL THEN %s ELSE FALSE END WHERE id=%s"+tf+" RETURNING *", (d.get('expense_date') or None,d.get('category'),amount_val,d.get('pay_mode'),d.get('paid_to'),d.get('student'),d.get('university'),d.get('associate'),d.get('reference_name'),d.get('remarks'),bool(d.get('is_recurring')),eid,*tp))
+    if not row: return jsonify({'error':'Expense not found'}), 404
+    log_action('Edit','Expense',eid,d.get('category'), diff_rows(old_exp, row, ['expense_date','category','amount','pay_mode','paid_to','remarks','is_recurring']) if old_exp else None)
     return jsonify(serialize(row))
 
 @app.route('/api/accounts/university-payables/<int:pid>', methods=['PUT','DELETE'])
 @login_required
 def university_payable_item(pid):
     if not (is_super_admin() or get_user_perms(session['user_id']).get('can_manage_accounts')): return jsonify({'error':'Permission denied: can_manage_accounts'}), 403
-    if request.method == 'DELETE':
-        tf,tp = tenant_filter('', include_super=True)
-        q("DELETE FROM university_payables WHERE id=%s"+tf, (pid,*tp), commit=True); return jsonify({'success':True})
-    d=request.json or {}
-    try: paid=float(d.get('paid_amount',0) or 0); amount=float(d.get('amount',0) or 0)
-    except (TypeError, ValueError): return jsonify({'error':'Valid amount zaroori hai'}), 400
-    status='Paid' if amount>0 and paid>=amount else d.get('status','Pending')
     tf,tp = tenant_filter('', include_super=True)
-    row=q_ret("UPDATE university_payables SET amount=%s,paid_amount=%s,fee_type=%s,due_date=%s,paid_date=%s,pay_mode=%s,ref_no=%s,status=%s,remarks=%s WHERE id=%s"+tf+" RETURNING *", (amount,paid,d.get('fee_type','Tuition'),d.get('due_date') or None,d.get('paid_date') or None,d.get('pay_mode'),d.get('ref_no'),status,d.get('remarks'),pid,*tp))
+    old = q("SELECT student_id FROM university_payables WHERE id=%s"+tf, (pid,*tp), one=True)
+    if not old: return jsonify({'error':'Record not found'}), 404
+    if request.method == 'DELETE':
+        q("DELETE FROM university_payables WHERE id=%s"+tf, (pid,*tp), commit=True)
+        refresh_student_univ_fee(old.get('student_id'))
+        return jsonify({'success':True})
+    d=request.json or {}
+    amount = parse_amount(d.get('amount'))
+    if amount <= 0: return jsonify({'error':'A valid amount is required'}), 400
+    # Paid amount is no longer typed here: it is the sum of the dated payment
+    # entries (Payments button), so the history and the total can never disagree.
+    row=q_ret("UPDATE university_payables SET amount=%s,fee_type=%s,due_date=%s,remarks=%s WHERE id=%s"+tf+" RETURNING *", (amount,d.get('fee_type','Tuition'),d.get('due_date') or None,d.get('remarks'),pid,*tp))
+    recompute_univ_payable(pid)
+    row = q("SELECT * FROM university_payables WHERE id=%s", (pid,), one=True)
+    refresh_student_univ_fee(old.get('student_id'))
     return jsonify(serialize(row))
 
 @app.route('/api/reports/profit')
@@ -3247,18 +4210,18 @@ def report_profit():
         params.extend(ref_filter_vals)
     expr = {'student':'s.name','year':"TO_CHAR(COALESCE(fp.pay_date,fp.created_at::date),'YYYY')"}.get(group, "TO_CHAR(COALESCE(fp.pay_date,fp.created_at::date),'YYYY-MM')")
     if group == 'associate':
-        where_assoc = ''
-        assoc_params = []
+        where_assoc = "WHERE a.tenant_id=%s AND a.parent_id IS NULL"
+        assoc_params = [current_tenant_id()]
         if assoc_filter_vals:
-            where_assoc = "WHERE a.name IN (" + ','.join(['%s']*len(assoc_filter_vals)) + ")"
-            assoc_params = assoc_filter_vals
+            where_assoc += " AND a.name IN (" + ','.join(['%s']*len(assoc_filter_vals)) + ")"
+            assoc_params += assoc_filter_vals
         rows=q(f"""SELECT COALESCE(a.name,'Unassigned') AS bucket, COALESCE(SUM(a.paid_amount),0) AS income, COALESCE(SUM(a.amount),0) AS university_cost FROM associates a {where_assoc} GROUP BY bucket ORDER BY bucket""", assoc_params)
     elif group == 'reference':
-        where_ref = ''
-        ref_params = []
+        where_ref = "WHERE r.tenant_id=%s AND r.parent_id IS NULL"
+        ref_params = [current_tenant_id()]
         if ref_filter_vals:
-            where_ref = "WHERE r.name IN (" + ','.join(['%s']*len(ref_filter_vals)) + ")"
-            ref_params = ref_filter_vals
+            where_ref += " AND r.name IN (" + ','.join(['%s']*len(ref_filter_vals)) + ")"
+            ref_params += ref_filter_vals
         rows=q(f"""SELECT COALESCE(r.name,'Unassigned') AS bucket, COALESCE(SUM(r.paid_amount),0) AS income, COALESCE(SUM(r.amount),0) AS university_cost FROM references_ r {where_ref} GROUP BY bucket ORDER BY bucket""", ref_params)
     else:
         rows=q(f"""WITH pay AS (
@@ -3287,7 +4250,11 @@ def report_profit():
 @login_required
 @admin_required
 def report_staff_business():
-    rows=q("""SELECT u.id, u.full_name, u.role, COUNT(s.id)::int AS admissions, COALESCE(SUM(s.total_fee),0) AS total_business, COALESCE(SUM(s.paid),0) AS received, COALESCE(SUM(s.total_fee-s.paid),0) AS outstanding, COALESCE(SUM(s.univ_fee),0) AS university_payable FROM users u LEFT JOIN students s ON s.created_by=u.id WHERE u.role <> 'Super Admin' GROUP BY u.id,u.full_name,u.role ORDER BY total_business DESC""")
+    f, t = _range_args()
+    cond, params = "", []
+    if f: cond += " AND COALESCE(s.adm_date, s.created_at::date) >= %s"; params.append(f)
+    if t: cond += " AND COALESCE(s.adm_date, s.created_at::date) <= %s"; params.append(t)
+    rows=q(f"""SELECT u.id, u.full_name, u.role, COUNT(s.id)::int AS admissions, COALESCE(SUM(s.total_fee),0) AS total_business, COALESCE(SUM(s.paid),0) AS received, COALESCE(SUM(s.total_fee-s.paid),0) AS outstanding, COALESCE(SUM(s.univ_fee),0) AS university_payable FROM users u LEFT JOIN students s ON s.created_by=u.id AND s.tenant_id=u.tenant_id AND COALESCE(s.status,'Active')<>'Draft' {cond} WHERE u.role <> 'Super Admin' AND u.tenant_id=%s GROUP BY u.id,u.full_name,u.role ORDER BY total_business DESC""", params + [current_tenant_id()])
     return jsonify([serialize(r) for r in rows])
 
 @app.route('/api/backup')
@@ -3352,8 +4319,14 @@ def import_multi():
     payload = request.json or {}
     if not isinstance(payload, dict): return jsonify({'error':'Invalid multi import data'}), 400
     uid = session['user_id']
+    tid = current_tenant_id()  # was never defined -> every multi import failed with NameError
+    if not tid: return jsonify({'error':'Tenant not found'}), 400
     perms = get_user_perms(uid)
     if not (is_super_admin() or perms.get('can_add_student')): return jsonify({'error':'Permission denied: can_add_student'}), 403
+    # Wiping a tenant's whole student data is now opt-in, Admin-only, and needs
+    # an explicit typed confirmation (the old frontend sent cleanup_all on EVERY import).
+    if payload.get('cleanup_all') and not (is_admin() and payload.get('confirm_cleanup') == 'DELETE'):
+        return jsonify({'error':'Deleting all data requires an Admin login and typing DELETE to confirm'}), 403
 
     sheets = {str(k or '').strip().lower(): v for k, v in payload.items() if isinstance(v, list)}
     students = [clean_row(r) for r in (sheets.get('students') or [])]
@@ -3382,7 +4355,7 @@ def import_multi():
             "DELETE FROM fee_payments WHERE tenant_id=%s",
             "DELETE FROM fee_installments WHERE tenant_id=%s",
             "DELETE FROM university_payables WHERE tenant_id=%s",
-            "DELETE FROM expenses WHERE tenant_id=%s",
+            # expenses are NOT part of the import sheets, so they are no longer wiped
             "DELETE FROM associates WHERE tenant_id=%s",
             "DELETE FROM references_ WHERE tenant_id=%s",
             "DELETE FROM students WHERE tenant_id=%s",
@@ -3597,6 +4570,8 @@ def import_multi():
                     continue
                 q_ret("INSERT INTO university_payables (tenant_id,student_id,created_by,university,student,amount,paid_amount,fee_type,due_date,paid_date,pay_mode,ref_no,status,remarks) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
                       (tid,st['id'],uid,st.get('university'),st.get('name'),payable,paid,fee_type,parse_date_value(first_val(raw,'Due Date')),pay_date,pay_mode,ref_no,status,remarks))
+                q(RECONCILE_UNIV_ENTRIES_SQL, commit=True)
+                refresh_student_univ_fee(st['id'])
                 stats['university_payments'] += 1
             except Exception as ex:
                 get_db().rollback()
@@ -3714,12 +4689,15 @@ def import_students():
             ok+=1
         except Exception as ex:
             get_db().rollback(); errors.append({'row':i,'error':str(ex)[:180]})
-    get_db().commit(); log_action('Import','Students',None,f'{ok} rows')
+    get_db().commit()
+    try: q(RECONCILE_UNIV_ENTRIES_SQL, commit=True)
+    except Exception: get_db().rollback()
+    log_action('Import','Students',None,f'{ok} rows')
     return jsonify({'success':ok,'errors':errors})
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT',5000))
-    print(f"\n{'='*50}\n  Sky Eduworld Phase 2\n  URL: http://localhost:{port}\n  Login: admin / sky@2024\n{'='*50}\n")
+    print(f"\n{'='*50}\n  Sky Eduworld Phase 2\n  URL: http://localhost:{port}\n  First-run admin password: see the FIRST-RUN SETUP log above (or ADMIN_BOOTSTRAP_PASSWORD)\n{'='*50}\n")
     app.run(host='0.0.0.0', port=port, debug=os.environ.get('FLASK_ENV')=='development')
 
 
