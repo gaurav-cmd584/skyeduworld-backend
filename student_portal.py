@@ -90,12 +90,28 @@ PHD progress, never total_fee/paid/fee_payments.
 
 import os
 import re
+import sys
 import uuid
+from datetime import datetime, timedelta
 from functools import wraps
 
 from flask import Blueprint, request, jsonify, session, g, send_from_directory
 
-import app as core  # reuses the existing Flask app + all its DB/auth helpers
+# Reuse the already-loading app module instead of importing it a second time.
+# Under gunicorn (app:app) it is sys.modules['app']; with `python app.py` it is
+# '__main__' — a plain `import app` there would load app.py twice (two Flask
+# apps, init_db twice).
+core = sys.modules.get('app')
+if core is None or not hasattr(core, 'q'):
+    _main = sys.modules.get('__main__')
+    if _main is not None and hasattr(_main, 'q'):
+        core = _main
+    else:
+        import app as core  # noqa: E402
+
+STUDENT_MAX_FAILED = 5
+STUDENT_LOCK_MINUTES = 15
+NAME_RE = re.compile(r"^[A-Za-zऀ-ॿ .'\-]{2,100}$")  # English/Hindi letters, space . ' -
 
 student_bp = Blueprint('student_portal', __name__)
 
@@ -148,8 +164,22 @@ def ensure_schema():
             "ADD COLUMN IF NOT EXISTS extension_duration_months INTEGER",
             "ADD COLUMN IF NOT EXISTS extension_document_path TEXT",
             "ADD COLUMN IF NOT EXISTS extension_document_name TEXT",
+            "ADD COLUMN IF NOT EXISTS student_failed_logins INTEGER DEFAULT 0",
+            "ADD COLUMN IF NOT EXISTS student_locked_until TIMESTAMP",
+            "ADD COLUMN IF NOT EXISTS student_must_change_password BOOLEAN DEFAULT FALSE",
         ]:
             core.q(f"ALTER TABLE students {col_sql}", commit=True)
+        core.q("""
+            CREATE TABLE IF NOT EXISTS student_notifications (
+                id SERIAL PRIMARY KEY,
+                tenant_id INTEGER,
+                student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+                title TEXT NOT NULL,
+                message TEXT,
+                is_read BOOLEAN DEFAULT FALSE,
+                created_at TIMESTAMP DEFAULT NOW()
+            )
+        """, commit=True)
         core.q("""
             CREATE TABLE IF NOT EXISTS student_phd_stages (
                 id SERIAL PRIMARY KEY,
@@ -180,14 +210,21 @@ def ensure_schema():
         """, commit=True)
         core.q("UPDATE students SET registration_stage='Registered' WHERE registration_stage IS NULL", commit=True)
         core.q("UPDATE students SET extension_status='Not Requested' WHERE extension_status IS NULL", commit=True)
-        # Backfill progress-report rows for any student that self-registered
-        # before this table existed (safe / idempotent — ON CONFLICT no-op).
-        existing = core.q("SELECT id, tenant_id FROM students WHERE self_registered=TRUE")
-        for s in existing or []:
-            for i in range(1, NUM_PROGRESS_REPORTS + 1):
-                core.q("""INSERT INTO student_progress_reports (tenant_id,student_id,report_no,status)
-                          VALUES (%s,%s,%s,'Pending') ON CONFLICT (student_id,report_no) DO NOTHING""",
-                       (s['tenant_id'], s['id'], i), commit=True)
+        # Backfill progress-report rows for any self-registered student, in ONE
+        # query (was 4 queries per student on every deploy).
+        core.q("""INSERT INTO student_progress_reports (tenant_id,student_id,report_no,status)
+                  SELECT s.tenant_id, s.id, n, 'Pending' FROM students s CROSS JOIN generate_series(1,%s) AS n
+                  WHERE s.self_registered=TRUE
+                  ON CONFLICT (student_id,report_no) DO NOTHING""", (NUM_PROGRESS_REPORTS,), commit=True)
+    except Exception as ex:
+        try:
+            core.get_db().rollback()
+        except Exception:
+            pass
+        print('student_portal schema migration failed:', ex)
+    # Separate step: may fail on old data that already has duplicate stages.
+    try:
+        core.q("CREATE UNIQUE INDEX IF NOT EXISTS idx_phd_stage_unique ON student_phd_stages(student_id, stage_order)", commit=True)
     except Exception as ex:
         try:
             core.get_db().rollback()
@@ -241,7 +278,23 @@ def seed_phd_stages(student_id, tenant_id):
     for i, name in enumerate(PHD_STAGES, start=1):
         status = 'Completed' if i == 1 else 'Pending'
         core.q("INSERT INTO student_phd_stages (tenant_id,student_id,stage_order,stage_name,status) "
-               "VALUES (%s,%s,%s,%s,%s)", (tenant_id, student_id, i, name, status), commit=True)
+               "VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING", (tenant_id, student_id, i, name, status), commit=True)
+
+
+def notify_student(student, title, message):
+    """In-portal notification for the student (students have no staff user id,
+    so they get their own small table)."""
+    try:
+        core.q("INSERT INTO student_notifications (tenant_id,student_id,title,message) VALUES (%s,%s,%s,%s)",
+               (student.get('tenant_id'), student['id'], title, message), commit=True)
+    except Exception:
+        try: core.get_db().rollback()
+        except Exception: pass
+
+
+def recalc_student_paid(sid):
+    core.q("UPDATE students SET paid=" + core.PAID_SUM_SQL + " WHERE id=%s",
+           (sid, sid), commit=True)
 
 
 def seed_progress_reports(student_id, tenant_id):
@@ -288,9 +341,10 @@ def student_login_required(f):
     return wrap
 
 
-def can_manage_fee(student):
-    """Fee section gate: Admin/Super Admin always; otherwise only the
-    permission-holder matching how this student was referred."""
+def can_manage_fee(student, fallback_perm='can_add_payment'):
+    """Fee / progress gate: Admin/Super Admin always; for referred students the
+    matching Associate/Reference manager; for every other student the normal
+    app permission (before: ANY logged-in staff was allowed)."""
     if core.is_admin():
         return True
     uid = session.get('user_id')
@@ -302,7 +356,7 @@ def can_manage_fee(student):
         return bool(perms.get('can_manage_associates'))
     if rtype == 'reference':
         return bool(perms.get('can_manage_references'))
-    return True  # normal (non self-registered) student — leave to existing app perms
+    return bool(perms.get(fallback_perm))
 
 
 # --------------------------------------------------------------------------
@@ -313,58 +367,85 @@ def public_student_register():
     d = request.json or {}
     ip = request.remote_addr or 'unknown'
     if core._ip_rate_limited(ip):
-        return jsonify({'error': 'Bahut zyada attempts. Thodi der baad try karein.'}), 429
+        return jsonify({'error': 'Too many attempts. Please try again later.'}), 429
 
     name = (d.get('name') or '').strip()
     phone = re.sub(r'\D', '', str(d.get('phone') or ''))
     email = (d.get('email') or '').strip()
     ref_email = (d.get('ref_email') or '').strip()
+    partner = None
+    if d.get('ref_code'):
+        ex = sys.modules.get('extras')
+        partner = ex.resolve_ref_code(d.get('ref_code')) if ex else None
+        if not partner:
+            return jsonify({'error': 'This referral link is no longer valid. Please contact the institute.'}), 400
+        ref_email = partner['email']
 
     if not name or not phone or not email or not ref_email:
-        return jsonify({'error': 'Name, Phone, Email aur Reference Email — sabhi zaroori hain'}), 400
+        return jsonify({'error': 'Name, phone, email and reference email are required'}), 400
     if len(phone) < 8:
         return jsonify({'error': 'Sahi phone number daaliye'}), 400
-    if '@' not in email or '@' not in ref_email:
+    # Honeypot: a hidden "website" field that real users never fill. Bots do.
+    if (d.get('website') or '').strip():
+        return jsonify({'success': True, 'message': 'Registration successful.'}), 201
+    if not NAME_RE.match(name):
+        return jsonify({'error': 'Name may contain only letters, spaces, dots or hyphens'}), 400
+    email_re = r'^[^@\s<>"\']+@[^@\s<>"\']+\.[^@\s<>"\']+$'
+    if not re.match(email_re, email) or not re.match(email_re, ref_email):
         return jsonify({'error': 'Sahi email format daaliye'}), 400
+    if len(phone) > 13:
+        return jsonify({'error': 'Sahi phone number daaliye'}), 400
 
-    tid = resolve_tenant_id(d)
+    tid = partner['tenant_id'] if partner else resolve_tenant_id(d)
     if not tid:
-        return jsonify({'error': 'Institute record nahi mila'}), 404
+        return jsonify({'error': 'Institute not found'}), 404
+    tenant = core.q("SELECT status FROM tenants WHERE id=%s", (tid,), one=True) or {}
+    if (tenant.get('status') or 'Active').lower() in ('inactive', 'expired', 'blocked', 'suspended', 'read only', 'readonly'):
+        return jsonify({'error': 'Registration is currently closed for this institute'}), 403
+    limit_error = core.check_tenant_limit(tid, 'students')
+    if limit_error:
+        return jsonify({'error': 'Registration is currently closed for this institute (seat limit reached)'}), 403
 
-    dup = core.q("SELECT id FROM students WHERE tenant_id=%s AND (mobile=%s OR LOWER(email)=LOWER(%s))",
+    dup = core.q("SELECT id FROM students WHERE tenant_id=%s AND (regexp_replace(COALESCE(mobile,''),'\\D','','g')=%s OR LOWER(email)=LOWER(%s))",
                  (tid, phone, email), one=True)
     if dup:
-        return jsonify({'error': 'Is phone ya email se pehle se ek registration maujood hai. Login karein.'}), 400
+        return jsonify({'error': 'An account with this phone or email already exists. Please log in.'}), 400
 
     referred_type, referred_id = find_referrer_by_email(tid, ref_email)
+    if partner and referred_type == 'unassigned':
+        referred_type = partner['kind']
 
     row = core.q_ret("""
         INSERT INTO students (tenant_id,name,mobile,email,ref_email,referred_type,referred_id,
-                               registration_stage,status,student_password,self_registered)
-        VALUES (%s,%s,%s,%s,%s,%s,%s,'Unregistered','Draft',%s,TRUE) RETURNING *
+                               registration_stage,status,student_password,self_registered,
+                               student_must_change_password)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,'Unregistered','Draft',%s,TRUE,TRUE) RETURNING *
     """, (tid, name, phone, email, ref_email, referred_type, referred_id, core.hash_pw(phone)))
 
     if not row:
-        return jsonify({'error': 'Registration fail ho gayi, dobara try karein'}), 500
+        return jsonify({'error': 'Registration failed. Please try again.'}), 500
+    if partner:
+        core.q("UPDATE students SET partner_id=%s WHERE id=%s", (partner['id'], row['id']), commit=True)
 
+    student_code = None
     try:
-        core.assign_student_code(row['id'])
+        student_code = core.assign_student_code(row['id'])
         seed_phd_stages(row['id'], tid)
         seed_progress_reports(row['id'], tid)
         if referred_type == 'unassigned':
             core.notify_tenant_admins(tid, 'New unassigned student registration',
-                                       f"{name} ne register kiya, reference email match nahi hui — please assign.",
+                                       f"{name} has registered but the reference email did not match. Please assign.",
                                        'warning')
         else:
             core.notify_tenant_admins(tid, 'New student registration',
-                                       f"{name} ne register kiya hai ({referred_type} ke through).", 'info')
+                                       f"{name} has registered (via {referred_type}).", 'info')
     except Exception:
         pass
 
     return jsonify({
         'success': True,
-        'message': 'Registration successful. Aapka default password aapka phone number hai — login karke turant badal lein.',
-        'student_code': row.get('student_code'),
+        'message': 'Registration successful. Your temporary password is your phone number. Please log in and change it.',
+        'student_code': student_code or row.get('student_code'),
     }), 201
 
 
@@ -373,22 +454,52 @@ def public_student_login():
     d = request.json or {}
     ip = request.remote_addr or 'unknown'
     if core._ip_rate_limited(ip):
-        return jsonify({'error': 'Bahut zyada attempts. Thodi der baad try karein.'}), 429
+        return jsonify({'error': 'Too many attempts. Please try again later.'}), 429
 
     identifier = (d.get('identifier') or '').strip()
     password = (d.get('password') or '').strip()
+    client_code = (d.get('client_code') or '').strip()
     if not identifier or not password:
-        return jsonify({'error': 'Phone/Email aur Password daalein'}), 400
+        return jsonify({'error': 'Enter your phone/email and password'}), 400
 
-    student = core.q("SELECT * FROM students WHERE mobile=%s OR LOWER(email)=LOWER(%s) LIMIT 1",
-                      (identifier, identifier), one=True)
-    if not student or not student.get('student_password') or not core.verify_pw(student['student_password'], password):
+    # Phone may be typed as "+91 98xxx" / "98xxx-xxxxx": compare digits only
+    # (last 10 digits, so a +91 prefix still matches).
+    digits = re.sub(r'\D', '', identifier)
+    sql = """SELECT s.* FROM students s LEFT JOIN tenants t ON t.id=s.tenant_id
+             WHERE s.student_password IS NOT NULL AND (
+                   (%s <> '' AND RIGHT(regexp_replace(COALESCE(s.mobile,''),'\\D','','g'),10)=RIGHT(%s,10))
+                   OR LOWER(s.email)=LOWER(%s))"""
+    params = [digits, digits, identifier]
+    if client_code:
+        sql += " AND LOWER(COALESCE(t.client_code,''))=LOWER(%s)"
+        params.append(client_code)
+    candidates = core.q(sql + " ORDER BY s.id", params)
+    if not candidates:
         return jsonify({'error': 'Invalid login details'}), 401
 
-    token = str(uuid.uuid4())
-    core.q("UPDATE students SET student_session_token=%s WHERE id=%s", (token, student['id']), commit=True)
+    now = datetime.now()
+    unlocked = [c for c in candidates if not (c.get('student_locked_until') and c['student_locked_until'] > now)]
+    if not unlocked:
+        return jsonify({'error': f'Too many wrong attempts. The account is locked for {STUDENT_LOCK_MINUTES} minutes.'}), 403
+    matches = [c for c in unlocked if core.verify_pw(c['student_password'], password)]
+    if not matches:
+        for c in unlocked:
+            fails = int(c.get('student_failed_logins') or 0) + 1
+            lock = now + timedelta(minutes=STUDENT_LOCK_MINUTES) if fails >= STUDENT_MAX_FAILED else None
+            core.q("UPDATE students SET student_failed_logins=%s, student_locked_until=%s WHERE id=%s",
+                   (0 if lock else fails, lock, c['id']), commit=True)
+        return jsonify({'error': 'Invalid login details'}), 401
+    if len(matches) > 1:
+        # Same phone/email registered with more than one institute.
+        return jsonify({'error': 'This phone/email is registered with more than one institute. Please enter the Institute Code.',
+                        'need_client_code': True}), 409
+    student = matches[0]
 
-    for k in ('user_id', 'role', 'tenant_id', 'session_token', 'csrf_token'):
+    token = str(uuid.uuid4())
+    core.q("UPDATE students SET student_session_token=%s, student_failed_logins=0, student_locked_until=NULL WHERE id=%s",
+           (token, student['id']), commit=True)
+
+    for k in ('user_id', 'role', 'tenant_id', 'session_token', 'csrf_token', 'partner_id', 'is_partner', 'partner_session_token'):
         session.pop(k, None)
     session.permanent = True
     session['student_id'] = student['id']
@@ -431,6 +542,17 @@ def student_me():
     payload['extension_document_name'] = s.get('extension_document_name')
     payload['extension_document_url'] = (f"/api/student/extension-document/{s['id']}"
                                           if s.get('extension_document_path') else None)
+    payload['must_change_password'] = bool(s.get('student_must_change_password'))
+    # Assigned PhD guide (the Guide / University tab was always empty before).
+    guide = None
+    try:
+        guide = core.q("""SELECT g.name, g.email, g.mobile AS phone, g.department, g.designation
+                          FROM guide_students gs JOIN guides g ON g.id=gs.guide_id
+                          WHERE gs.student_id=%s ORDER BY gs.id DESC LIMIT 1""", (s['id'],), one=True)
+    except Exception:
+        try: core.get_db().rollback()
+        except Exception: pass
+    payload['guide'] = guide or {}
     return jsonify(payload)
 
 
@@ -442,19 +564,33 @@ def student_complete_profile():
     required = ['father', 'dob', 'gender', 'address', 'course', 'university']
     missing = [r for r in required if not d.get(r)]
     if missing:
-        return jsonify({'error': f"Ye fields zaroori hain: {', '.join(missing)}"}), 400
+        return jsonify({'error': f"These fields are required: {', '.join(missing)}"}), 400
+    aadhar_digits = re.sub(r'\D', '', str(d.get('aadhar') or ''))
+    if aadhar_digits and core.q("""SELECT id FROM students WHERE tenant_id=%s AND id<>%s
+                                    AND regexp_replace(COALESCE(aadhar,''),'\\D','','g')=%s LIMIT 1""",
+                                 (s['tenant_id'], s['id'], aadhar_digits), one=True):
+        return jsonify({'error': 'This Aadhaar number is already used in another registration'}), 400
+
+    # Once staff have activated the admission, the academic/enrolment fields
+    # belong to staff — the student can no longer overwrite them.
+    locked = s.get('registration_stage') == 'Active'
+    def val(field):
+        return s.get(field) if locked else d.get(field)
+    first_time = s.get('registration_stage') in (None, '', 'Unregistered', 'Registered')
+    new_stage = 'Profile Completed' if first_time else s.get('registration_stage')  # never move backwards
     core.q("""
         UPDATE students SET father=%s, mother=%s, dob=%s, gender=%s, aadhar=%s, address=%s, state=%s,
                district=%s, pincode=%s, course=%s, subject=%s, university=%s, batch=%s, enroll_no=%s,
-               roll_no=%s, remarks=%s, registration_stage='Profile Completed'
+               roll_no=%s, remarks=%s, registration_stage=%s
         WHERE id=%s
     """, (d.get('father'), d.get('mother'), d.get('dob') or None, d.get('gender'), d.get('aadhar'),
-          d.get('address'), d.get('state'), d.get('district'), d.get('pincode'), d.get('course'),
-          d.get('subject'), d.get('university'), d.get('batch'), d.get('enroll_no'), d.get('roll_no'),
-          d.get('remarks'), s['id']), commit=True)
-    core.notify_tenant_admins(s['tenant_id'], 'Student profile completed',
-                               f"{s['name']} ne apna profile complete kar diya — fee section fill karein.", 'info')
-    return jsonify({'success': True})
+          d.get('address'), d.get('state'), d.get('district'), d.get('pincode'), val('course'),
+          d.get('subject') if not locked else s.get('subject'), val('university'), val('batch'),
+          val('enroll_no'), val('roll_no'), d.get('remarks'), new_stage, s['id']), commit=True)
+    if first_time:
+        core.notify_tenant_admins(s['tenant_id'], 'Student profile completed',
+                                   f"{s['name']} completed their profile. Please fill in the fee details.", 'info')
+    return jsonify({'success': True, 'academic_locked': locked})
 
 
 @student_bp.route('/api/student/change-password', methods=['POST'])
@@ -465,10 +601,103 @@ def student_change_password():
     old = (d.get('old_password') or '').strip()
     new = (d.get('new_password') or '').strip()
     if not core.verify_pw(s.get('student_password'), old):
-        return jsonify({'error': 'Purana password galat hai'}), 400
-    if len(new) < 4:
-        return jsonify({'error': 'Naya password kam se kam 4 characters ka ho'}), 400
-    core.q("UPDATE students SET student_password=%s WHERE id=%s", (core.hash_pw(new), s['id']), commit=True)
+        return jsonify({'error': 'Current password is incorrect'}), 400
+    if len(new) < 6:
+        return jsonify({'error': 'New password must be at least 6 characters'}), 400
+    mobile_digits = re.sub(r'\D', '', s.get('mobile') or '')
+    if new.isdigit() and mobile_digits and new[-10:] == mobile_digits[-10:]:
+        return jsonify({'error': 'Do not use your phone number as the password. Choose a different one.'}), 400
+    if new == old:
+        return jsonify({'error': 'New password must be different from the current one'}), 400
+    # Rotate the session token: every other device gets logged out, this one stays.
+    token = str(uuid.uuid4())
+    core.q("""UPDATE students SET student_password=%s, student_must_change_password=FALSE,
+              student_session_token=%s WHERE id=%s""", (core.hash_pw(new), token, s['id']), commit=True)
+    session['student_session_token'] = token
+    return jsonify({'success': True, 'message': 'Password changed. You have been signed out on all other devices.'})
+
+
+# --------------------------------------------------------------------------
+# Student documents + notifications (the portal called these but they did
+# not exist, so uploads 404'd and the tabs showed a fallback message)
+# --------------------------------------------------------------------------
+@student_bp.route('/api/student/documents', methods=['GET'])
+@student_login_required
+def student_documents():
+    s = g.student
+    rows = core.q("""SELECT id, doc_type, status, issue_date, file_path, file_name, created_at
+                     FROM documents WHERE student_id=%s AND tenant_id=%s ORDER BY id DESC""",
+                  (s['id'], s['tenant_id']))
+    return jsonify([{
+        'id': r['id'], 'type': r.get('doc_type'), 'name': r.get('doc_type'),
+        'status': r.get('status'), 'issued_date': (r['issue_date'].isoformat() if r.get('issue_date') else None),
+        'file_name': r.get('file_name'),
+        'url': (f"/api/student/document-file/{r['id']}" if r.get('file_path') else None),
+    } for r in rows])
+
+
+@student_bp.route('/api/student/documents', methods=['POST'])
+@student_login_required
+def student_upload_document():
+    s = g.student
+    doc_type = (request.form.get('doc_type') or '').strip()
+    file = request.files.get('file')
+    if not doc_type or len(doc_type) > 80:
+        return jsonify({'error': 'Document type is required'}), 400
+    if not file or not file.filename:
+        return jsonify({'error': 'Please choose a file'}), 400
+    if not core.allowed_file(file.filename):
+        return jsonify({'error': 'Only image, PDF or DOC files are allowed'}), 400
+    file.seek(0, 2); size = file.tell(); file.seek(0)
+    if size > core.MAX_UPLOAD_BYTES:
+        return jsonify({'error': f'File size max {core.MAX_UPLOAD_BYTES // (1024*1024)} MB allowed'}), 400
+    storage_error = core.check_storage_limit(s.get('tenant_id'), size)
+    if storage_error:
+        return jsonify({'error': storage_error}), 403
+    ext = file.filename.rsplit('.', 1)[1].lower()
+    # "doc_" prefix keeps app.py's rule that only Admins open document files
+    # from /uploads; "s<id>" lets the tenant check find the owning student.
+    filename = f"doc_s{s['id']}_{uuid.uuid4().hex[:10]}.{ext}"
+    core.store_upload(file, filename, s.get('tenant_id'))
+    row = core.q_ret("""INSERT INTO documents (tenant_id,student_id,student,doc_type,university,issue_date,status,
+                                               delivered_to,file_path,file_name,uploaded_by)
+                        VALUES (%s,%s,%s,%s,%s,CURRENT_DATE,'Uploaded by Student','',%s,%s,NULL) RETURNING id""",
+                     (s['tenant_id'], s['id'], s.get('name'), doc_type, s.get('university'), filename, file.filename))
+    core.notify_tenant_admins(s['tenant_id'], 'Student uploaded a document',
+                               f"{s.get('name')} uploaded '{doc_type}'. Please verify.", 'info')
+    return jsonify({'success': True, 'id': row['id'] if row else None}), 201
+
+
+@student_bp.route('/api/student/document-file/<int:doc_id>')
+def student_document_file(doc_id):
+    doc = core.q("SELECT id,tenant_id,student_id,file_path FROM documents WHERE id=%s", (doc_id,), one=True)
+    if not doc or not doc.get('file_path'):
+        return jsonify({'error': 'Not found'}), 404
+    is_owner_student = session.get('is_student') and doc.get('student_id') and session.get('student_id') == doc['student_id']
+    is_staff = 'user_id' in session
+    if not is_owner_student and not is_staff:
+        return jsonify({'error': 'Login required'}), 401
+    if is_staff and not is_owner_student and not core.is_super_admin():
+        if doc.get('tenant_id') != core.current_tenant_id():
+            return jsonify({'error': 'Access denied'}), 403
+    return core.send_upload(doc['file_path'])
+
+
+@student_bp.route('/api/student/notifications', methods=['GET'])
+@student_login_required
+def student_notifications():
+    s = g.student
+    rows = core.q("SELECT id,title,message,is_read,created_at FROM student_notifications WHERE student_id=%s ORDER BY id DESC LIMIT 50",
+                  (s['id'],))
+    out = [{'id': r['id'], 'title': r['title'], 'message': r.get('message'), 'read': bool(r.get('is_read')),
+            'created_at': r['created_at'].strftime('%d %b %Y, %I:%M %p') if r.get('created_at') else ''} for r in rows]
+    return jsonify(out)
+
+
+@student_bp.route('/api/student/notifications/read-all', methods=['POST'])
+@student_login_required
+def student_notifications_read_all():
+    core.q("UPDATE student_notifications SET is_read=TRUE WHERE student_id=%s", (g.student['id'],), commit=True)
     return jsonify({'success': True})
 
 
@@ -495,7 +724,7 @@ def student_upload_photo():
         return jsonify({'error': storage_error}), 403
     ext = file.filename.rsplit('.', 1)[1].lower()
     filename = f"student_{s['id']}_photo_{uuid.uuid4().hex[:8]}.{ext}"
-    file.save(os.path.join(core.UPLOAD_FOLDER, filename))
+    core.store_upload(file, filename, s.get('tenant_id'))
     core.q("UPDATE students SET photo_path=%s WHERE id=%s", (filename, s['id']), commit=True)
     core.q_ret("INSERT INTO student_photos (tenant_id,student_id,file_path,file_name,uploaded_by) VALUES (%s,%s,%s,%s,%s) RETURNING id",
                (s.get('tenant_id'), s['id'], filename, file.filename, None))
@@ -509,9 +738,9 @@ def student_request_extension():
     s = g.student
     current = s.get('extension_status') or 'Not Requested'
     if current == 'Requested':
-        return jsonify({'error': 'Extension request pehle se pending hai, Super Admin approval ka wait karein.'}), 400
+        return jsonify({'error': 'An extension request is already pending approval.'}), 400
     if current == 'Approved':
-        return jsonify({'error': 'Extension pehle se approve ho chuki hai.'}), 400
+        return jsonify({'error': 'The extension has already been approved.'}), 400
 
     # Accepts multipart/form-data (so a supporting document can be attached)
     # as well as plain JSON (so old callers without a file still work).
@@ -523,13 +752,13 @@ def student_request_extension():
     reason = (d.get('reason') or '').strip()
     duration_raw = str(d.get('duration_months') or '').strip()
     if not reason:
-        return jsonify({'error': 'Extension ki wajah (reason) likhna zaroori hai'}), 400
+        return jsonify({'error': 'Please give a reason for the extension'}), 400
     try:
         duration_months = int(duration_raw)
     except (TypeError, ValueError):
-        return jsonify({'error': 'Kitne mahine ki extension chahiye — sahi number daalein'}), 400
+        return jsonify({'error': 'Enter the number of months required'}), 400
     if duration_months < 1 or duration_months > 24:
-        return jsonify({'error': 'Duration 1 se 24 mahine ke beech hona chahiye'}), 400
+        return jsonify({'error': 'Duration must be between 1 and 24 months'}), 400
 
     doc_path, doc_name = None, None
     file = request.files.get('document') if request.files else None
@@ -545,7 +774,7 @@ def student_request_extension():
         ext = file.filename.rsplit('.', 1)[1].lower()
         doc_name = file.filename
         doc_path = f"ext_{s['id']}_{uuid.uuid4().hex[:8]}.{ext}"
-        file.save(os.path.join(core.UPLOAD_FOLDER, doc_path))
+        core.store_upload(file, doc_path, s.get('tenant_id'))
 
     core.q("""UPDATE students SET extension_status='Requested', extension_remarks=NULL,
               extension_reason=%s, extension_duration_months=%s,
@@ -553,7 +782,7 @@ def student_request_extension():
               extension_requested_at=NOW(), extension_decided_at=NULL WHERE id=%s""",
            (reason, duration_months, doc_path, doc_name, s['id']), commit=True)
     core.notify_tenant_admins(s['tenant_id'], 'Extension request',
-                               f"{s['name']} ne {duration_months} mahine ki extension request bheji hai — approval ka wait hai.",
+                               f"{s['name']} requested a {duration_months}-month extension.",
                                'warning')
     core.log_action('Request', 'PhD Extension', s['id'], f'Requested ({duration_months}mo)')
     return jsonify({'success': True})
@@ -574,7 +803,7 @@ def get_extension_document(sid):
         if tid and student.get('tenant_id') != tid:
             return jsonify({'error': 'Access denied'}), 403
 
-    return send_from_directory(core.UPLOAD_FOLDER, student['extension_document_path'])
+    return core.send_upload(student['extension_document_path'])
 
 
 @student_bp.route('/api/student/photo/<int:sid>')
@@ -599,7 +828,7 @@ def get_student_photo(sid):
         if tid and student.get('tenant_id') != tid:
             return jsonify({'error': 'Access denied'}), 403
 
-    return send_from_directory(core.UPLOAD_FOLDER, student['photo_path'])
+    return core.send_upload(student['photo_path'])
 
 
 # --------------------------------------------------------------------------
@@ -634,6 +863,9 @@ def get_phd_stages(sid):
     student = core.q(f"SELECT * FROM students WHERE id=%s{tf}", (sid, *tp), one=True)
     if not student:
         return jsonify({'error': 'Not found'}), 404
+    # Safety net: staff-created PhD students never had stages seeded.
+    if not core.q("SELECT 1 FROM student_phd_stages WHERE student_id=%s LIMIT 1", (sid,), one=True):
+        seed_phd_stages(sid, student.get('tenant_id'))
     rows = core.q("SELECT * FROM student_phd_stages WHERE student_id=%s ORDER BY stage_order", (sid,))
     return jsonify([core.serialize(r) for r in rows])
 
@@ -645,15 +877,18 @@ def update_phd_stage(sid, stage_id):
     student = core.q(f"SELECT * FROM students WHERE id=%s{tf}", (sid, *tp), one=True)
     if not student:
         return jsonify({'error': 'Not found'}), 404
-    if not can_manage_fee(student):
-        return jsonify({'error': 'Permission denied: sirf Admin ya referring Associate/Reference handler hi update kar sakte hain'}), 403
+    if not can_manage_fee(student, 'can_edit_student'):
+        return jsonify({'error': 'Permission denied. Only an Admin or the referring associate/reference handler can update this.'}), 403
     d = request.json or {}
     status = d.get('status', 'Pending')
     if status not in ('Pending', 'In Progress', 'Completed'):
         return jsonify({'error': 'Invalid status'}), 400
-    core.q("UPDATE student_phd_stages SET status=%s, remarks=%s, updated_by=%s, updated_at=NOW() "
-           "WHERE id=%s AND student_id=%s", (status, d.get('remarks'), session.get('user_id'), stage_id, sid), commit=True)
-    core.log_action('Update', 'PHD Stage', sid, status)
+    stage = core.q_ret("UPDATE student_phd_stages SET status=%s, remarks=%s, updated_by=%s, updated_at=NOW() "
+                       "WHERE id=%s AND student_id=%s RETURNING stage_name", (status, d.get('remarks'), session.get('user_id'), stage_id, sid))
+    if not stage:
+        return jsonify({'error': 'Stage not found'}), 404
+    core.log_action('Update', 'PHD Stage', sid, f"{stage['stage_name']}: {status}")
+    notify_student(student, 'PhD progress update', f"{stage['stage_name']} is now '{status}'.")
     return jsonify({'success': True})
 
 
@@ -676,15 +911,18 @@ def update_progress_report(sid, report_id):
     student = core.q(f"SELECT * FROM students WHERE id=%s{tf}", (sid, *tp), one=True)
     if not student:
         return jsonify({'error': 'Not found'}), 404
-    if not can_manage_fee(student):
-        return jsonify({'error': 'Permission denied: sirf Admin ya referring Associate/Reference handler hi update kar sakte hain'}), 403
+    if not can_manage_fee(student, 'can_edit_student'):
+        return jsonify({'error': 'Permission denied. Only an Admin or the referring associate/reference handler can update this.'}), 403
     d = request.json or {}
     status = d.get('status', 'Pending')
     if status not in ('Pending', 'In Progress', 'Completed'):
         return jsonify({'error': 'Invalid status'}), 400
-    core.q("UPDATE student_progress_reports SET status=%s, remarks=%s, updated_by=%s, updated_at=NOW() "
-           "WHERE id=%s AND student_id=%s", (status, d.get('remarks'), session.get('user_id'), report_id, sid), commit=True)
-    core.log_action('Update', 'Progress Report', sid, status)
+    rep = core.q_ret("UPDATE student_progress_reports SET status=%s, remarks=%s, updated_by=%s, updated_at=NOW() "
+                     "WHERE id=%s AND student_id=%s RETURNING report_no", (status, d.get('remarks'), session.get('user_id'), report_id, sid))
+    if not rep:
+        return jsonify({'error': 'Report not found'}), 404
+    core.log_action('Update', 'Progress Report', sid, f"Report {rep['report_no']}: {status}")
+    notify_student(student, 'Progress report update', f"Progress Report {rep['report_no']} is now '{status}'.")
     return jsonify({'success': True})
 
 
@@ -696,17 +934,22 @@ def update_extension(sid):
     if not student:
         return jsonify({'error': 'Not found'}), 404
     if not core.is_admin():
-        return jsonify({'error': 'Permission denied: sirf Admin/Super Admin extension approve/reject kar sakte hain'}), 403
+        return jsonify({'error': 'Permission denied. Only an Admin can approve or reject extensions.'}), 403
     d = request.json or {}
     decision = d.get('status')
     if decision not in ('Approved', 'Rejected'):
-        return jsonify({'error': "status 'Approved' ya 'Rejected' hona chahiye"}), 400
+        return jsonify({'error': "status must be 'Approved' or 'Rejected'"}), 400
     core.q("""UPDATE students SET extension_status=%s, extension_remarks=%s, extension_decided_at=NOW()
               WHERE id=%s""", (decision, d.get('remarks'), sid), commit=True)
     core.log_action('Decide', 'PhD Extension', sid, decision)
+    months = student.get('extension_duration_months')
+    notify_student(student, f"Extension request {decision.lower()}",
+                   (f"Your {months}-month extension has been approved." if decision == 'Approved' and months
+                    else f"Your extension request has been {decision.lower()}.")
+                   + (f" Remarks: {d.get('remarks')}" if d.get('remarks') else ''))
     core.notify_tenant_admins(student.get('tenant_id'),
                                f"Extension {decision.lower()}",
-                               f"{student.get('name')} ki extension request {decision.lower()} kar di gayi hai.", 'info')
+                               f"{student.get('name')}'s extension request has been {decision.lower()}.", 'info')
     return jsonify({'success': True})
 
 
@@ -718,7 +961,7 @@ def referral_fee(sid):
     if not student:
         return jsonify({'error': 'Not found'}), 404
     if not can_manage_fee(student):
-        return jsonify({'error': 'Permission denied. Sirf Admin ya referring Associate/Reference handler hi fee section access kar sakte hain.'}), 403
+        return jsonify({'error': 'Permission denied. Only an Admin or the referring associate/reference handler can access fees.'}), 403
 
     if request.method == 'GET':
         payments = core.q("SELECT * FROM fee_payments WHERE student_id=%s ORDER BY id DESC", (sid,))
@@ -726,22 +969,39 @@ def referral_fee(sid):
 
     d = request.json or {}
     uid = session.get('user_id')
-    tid = core.current_tenant_id() or student.get('tenant_id')
-    amount = float(d.get('amount') or 0)
+    tid = student.get('tenant_id')
+    try:
+        amount = float(d.get('amount') or 0)
+        total_fee = None if d.get('total_fee') in (None, '') else float(d.get('total_fee'))
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Amount and Total Fee must be valid numbers'}), 400
+    if amount < 0 or (total_fee is not None and total_fee < 0):
+        return jsonify({'error': 'Amount cannot be negative'}), 400
+    if amount == 0 and total_fee is None:
+        return jsonify({'error': 'Enter a payment amount or a total fee'}), 400
+
+    receipt_no = None
     if amount > 0:
-        core.q_ret("""INSERT INTO fee_payments (tenant_id,student_id,recorded_by,amount,fee_type,pay_mode,ref_no,pay_date,remarks)
-                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
-                   (tid, sid, uid, amount, d.get('fee_type', 'Tuition Fee'), d.get('pay_mode', 'Cash'),
-                    d.get('ref_no'), d.get('pay_date') or None, d.get('remarks')))
-    if d.get('total_fee') is not None:
-        core.q("UPDATE students SET total_fee=%s WHERE id=%s", (d.get('total_fee'), sid), commit=True)
+        pay = core.q_ret("""INSERT INTO fee_payments (tenant_id,student_id,recorded_by,amount,fee_type,pay_mode,ref_no,pay_date,remarks,account_bucket)
+                             VALUES (%s,%s,%s,%s,%s,%s,%s,COALESCE(%s::date,CURRENT_DATE),%s,'student_receivable') RETURNING id""",
+                         (tid, sid, uid, amount, d.get('fee_type') or 'Tuition Fee', d.get('pay_mode') or 'Cash',
+                          d.get('ref_no'), d.get('pay_date') or None, d.get('remarks')))
+        receipt_no = core.next_receipt_no(pay['id'], tid)
+        core.q("UPDATE fee_payments SET receipt_no=%s WHERE id=%s", (receipt_no, pay['id']), commit=True)
+        # Keep students.paid in sync — before, referral payments never showed up
+        # in the dashboard, fee management or outstanding report.
+        recalc_student_paid(sid)
+    if total_fee is not None:
+        core.q("UPDATE students SET total_fee=%s WHERE id=%s", (total_fee, sid), commit=True)
     if student.get('registration_stage') != 'Active':
         core.q("UPDATE students SET registration_stage='Active', status='Active' WHERE id=%s", (sid,), commit=True)
-    core.log_action('Add', 'Referral Fee', sid, str(amount))
-    return jsonify({'success': True})
+        notify_student(student, 'Admission active', 'Your admission is now active.')
+    core.log_action('Add', 'Referral Fee', sid, f"{amount} {receipt_no or ''}".strip())
+    return jsonify({'success': True, 'receipt_no': receipt_no})
 
 
 @student_bp.route('/api/unassigned-students', methods=['GET'])
+@core.login_required
 @core.super_admin_required
 def unassigned_students():
     rows = core.q("""SELECT s.*, t.name AS tenant_name FROM students s JOIN tenants t ON t.id=s.tenant_id
@@ -750,6 +1010,7 @@ def unassigned_students():
 
 
 @student_bp.route('/api/unassigned-students/<int:sid>/assign', methods=['POST'])
+@core.login_required
 @core.super_admin_required
 def assign_unassigned(sid):
     d = request.json or {}
@@ -776,7 +1037,7 @@ def assign_unassigned(sid):
     table = 'associates' if rtype == 'associate' else 'references_'
     match = core.q(f"SELECT id FROM {table} WHERE id=%s AND tenant_id=%s AND parent_id IS NULL", (rid, tid), one=True)
     if not match:
-        return jsonify({'error': f'Selected {rtype} is chosen tenant se match nahi karta'}), 400
+        return jsonify({'error': f'The selected {rtype} does not belong to the chosen institute'}), 400
 
     tenant_changed = tid != student['tenant_id']
     core.q("UPDATE students SET referred_type=%s, referred_id=%s, tenant_id=%s WHERE id=%s",
@@ -792,6 +1053,7 @@ def assign_unassigned(sid):
 
 
 @student_bp.route('/api/unassigned-students/candidates', methods=['GET'])
+@core.login_required
 @core.super_admin_required
 def unassigned_candidates():
     """Associates + References available for a given tenant, so the
