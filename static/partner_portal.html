@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Partner Portal</title>
+<meta name="robots" content="noindex">
+<script src="/static/qrcode.js"></script>
+<style>
+:root{--sky:#1A6CF6;--sky-dk:#0F44B5;--sky-lt:#EAF2FF;--ink:#0F172A;--ink2:#334155;--slate:#64748B;--bd:#E2E8F0;--ok:#10B981;--ok-lt:#ECFDF5;--warn:#F59E0B;--warn-lt:#FFFBEB;--err:#E11D48;--err-lt:#FEF2F2;--bg:#F2F5FB}
+*{box-sizing:border-box}body{margin:0;font-family:'Segoe UI',system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--ink)}
+.hidden{display:none!important}
+#auth{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;background:radial-gradient(circle at top left,#2563EB 0%,#0F172A 45%,#020617 100%)}
+.auth-box{width:100%;max-width:400px;background:#fff;border-radius:18px;box-shadow:0 30px 80px rgba(2,6,23,.45);padding:28px}
+.logo{width:50px;height:50px;border-radius:14px;background:var(--sky);display:flex;align-items:center;justify-content:center;color:#fff;font-size:22px;margin-bottom:12px}
+h1{font-size:21px;margin:0 0 4px}.sub{color:var(--slate);font-size:13px}
+label{display:block;font-size:11.5px;font-weight:700;color:var(--ink2);margin:14px 0 5px}
+input{width:100%;padding:10px 12px;border:1.5px solid var(--bd);border-radius:9px;font-size:14px;font-family:inherit;outline:none}
+input:focus{border-color:var(--sky);box-shadow:0 0 0 3px rgba(26,108,246,.12)}
+.btn{display:inline-flex;align-items:center;gap:6px;padding:9px 14px;border-radius:9px;border:1px solid var(--bd);background:#fff;font-weight:700;font-size:13px;cursor:pointer;color:var(--ink);text-decoration:none;font-family:inherit}
+.btn:hover{border-color:var(--sky);color:var(--sky)}
+.btn.p{background:linear-gradient(135deg,var(--sky),var(--sky-dk));border:none;color:#fff}.btn.p:hover{filter:brightness(1.06);color:#fff}
+.btn.full{width:100%;justify-content:center;margin-top:20px;padding:12px}
+.btn.wa{background:#25D366;border-color:#25D366;color:#fff}
+.msg{font-size:12.5px;margin-top:10px;min-height:16px}.msg.ok{color:#047857}.msg.err{color:var(--err)}
+.top{background:#0F172A;color:#fff;padding:14px 24px;display:flex;align-items:center;gap:14px}
+.top img{height:34px;border-radius:6px;background:#fff;padding:2px}
+.top .nm{font-weight:800;font-size:15px}.top .meta{font-size:12px;color:#94A3B8}
+.wrap{max-width:1100px;margin:0 auto;padding:22px}
+.stats{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin-bottom:16px}
+.stat{background:#fff;border:1px solid var(--bd);border-radius:14px;padding:14px 16px;border-top:3px solid var(--sky)}
+.stat .l{font-size:11px;font-weight:700;color:var(--slate);text-transform:uppercase;letter-spacing:.4px}.stat .v{font-size:22px;font-weight:800;margin-top:4px}
+.stat.g{border-top-color:var(--ok)}.stat.a{border-top-color:var(--warn)}.stat.r{border-top-color:var(--err)}
+.card{background:#fff;border:1px solid var(--bd);border-radius:14px;padding:18px;margin-bottom:16px}
+.card h2{font-size:15px;margin:0 0 4px}
+.ref{display:grid;grid-template-columns:180px 1fr;gap:20px;align-items:center;margin-top:12px}
+.qr{border:1px solid var(--bd);border-radius:12px;padding:10px;background:#fff}.qr svg{width:100%;height:auto}
+.link-box{display:flex;gap:8px;margin:10px 0}.link-box input{font-size:13px;background:#F8FAFC}
+.acts{display:flex;gap:8px;flex-wrap:wrap}
+.tabs{display:flex;gap:6px;margin-bottom:12px}.tab{padding:8px 14px;border-radius:99px;border:1px solid var(--bd);background:#fff;font-weight:700;font-size:12.5px;cursor:pointer;color:var(--slate)}
+.tab.on{background:var(--sky);border-color:var(--sky);color:#fff}
+table{width:100%;border-collapse:collapse;font-size:13px}th{text-align:left;font-size:11px;color:var(--slate);text-transform:uppercase;letter-spacing:.4px;padding:9px 8px;border-bottom:1px solid var(--bd)}td{padding:10px 8px;border-bottom:1px solid #F1F5F9}
+.tw{overflow-x:auto}.num{text-align:right;white-space:nowrap}
+.pill{display:inline-block;padding:2px 9px;border-radius:99px;font-size:11px;font-weight:700;background:var(--sky-lt);color:var(--sky)}.pill.ok{background:var(--ok-lt);color:#047857}.pill.warn{background:var(--warn-lt);color:#B45309}
+.empty{color:var(--slate);font-size:13px;padding:14px 4px}
+.modal-bg{position:fixed;inset:0;background:rgba(15,23,42,.55);display:flex;align-items:center;justify-content:center;padding:20px;z-index:50}
+.modal{background:#fff;border-radius:16px;max-width:400px;width:100%;padding:22px}
+@media(max-width:600px){.top{flex-wrap:wrap;padding:12px 16px}.top>div{flex-basis:100%}.top .btn{padding:7px 10px;font-size:12px}.wrap{padding:14px}}
+@media(max-width:900px){.stats{grid-template-columns:repeat(2,1fr)}.ref{grid-template-columns:1fr}.qr{max-width:200px}}
+</style>
+</head>
+<body>
+<div id="auth">
+  <div class="auth-box">
+    <div class="logo">&#129309;</div>
+    <h1>Partner Portal</h1>
+    <div class="sub">For associates and references</div>
+    <label>Email</label><input id="l-email" type="email" autocomplete="username">
+    <label>Password</label><input id="l-pass" type="password" autocomplete="current-password">
+    <div id="l-code-wrap" class="hidden"><label>Institute Code</label><input id="l-code"></div>
+    <button class="btn p full" id="l-btn" onclick="doLogin()">Sign in &#8594;</button>
+    <div class="msg" id="l-msg"></div>
+  </div>
+</div>
+
+<div id="app" class="hidden">
+  <div class="top">
+    <img id="t-logo" class="hidden" alt="">
+    <div style="flex:1"><div class="nm" id="t-inst">—</div><div class="meta" id="t-who">—</div></div>
+    <button class="btn" onclick="openPw()">Change Password</button>
+    <button class="btn" onclick="doLogout()">Sign out</button>
+  </div>
+  <div class="wrap">
+    <div class="stats" id="stats"></div>
+    <div class="card">
+      <h2>Your Referral Link</h2>
+      <div class="sub">Students who register through this link are added to your account automatically.</div>
+      <div class="ref">
+        <div class="qr" id="qr"></div>
+        <div>
+          <div class="link-box"><input id="ref-link" readonly><button class="btn" onclick="copyLink()">Copy</button></div>
+          <div class="acts">
+            <a class="btn wa" id="wa-share" target="_blank" rel="noopener">Share on WhatsApp</a>
+            <button class="btn" onclick="downloadQr()">Download QR</button>
+          </div>
+          <div class="sub" style="margin-top:10px" id="clicks"></div>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="tabs"><div class="tab on" data-t="students" onclick="showTab('students')">Students</div><div class="tab" data-t="commission" onclick="showTab('commission')">Commission</div><div class="tab" data-t="payouts" onclick="showTab('payouts')">Payouts</div></div>
+      <div class="tw" id="tab-students"></div>
+      <div class="tw hidden" id="tab-commission"></div>
+      <div class="tw hidden" id="tab-payouts"></div>
+    </div>
+  </div>
+</div>
+
+<div class="modal-bg hidden" id="pw-modal"><div class="modal">
+  <h1 style="font-size:18px">Change Password</h1>
+  <div class="sub" id="pw-note"></div>
+  <label>Current Password</label><input id="pw-old" type="password">
+  <label>New Password</label><input id="pw-new" type="password" title="At least 8 characters">
+  <label>Confirm New Password</label><input id="pw-cf" type="password">
+  <div style="display:flex;gap:8px;margin-top:18px"><button class="btn" id="pw-cancel" onclick="closePw()">Cancel</button><button class="btn p" onclick="changePw()" style="flex:1;justify-content:center">Update Password</button></div>
+  <div class="msg" id="pw-msg"></div>
+</div></div>
+
+<script>
+function esc(v){return String(v==null?'':v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
+function inr(n){return '₹'+Math.round(Number(n)||0).toLocaleString('en-IN');}
+function fdate(v){if(!v)return '—';var d=new Date(String(v).slice(0,10)+'T00:00:00');return isNaN(d)?'—':d.toLocaleDateString('en-IN',{day:'2-digit',month:'short',year:'numeric'});}
+async function api(m,u,b){var r=await fetch(u,{method:m,credentials:'same-origin',headers:b?{'Content-Type':'application/json'}:{},body:b?JSON.stringify(b):undefined});var j=await r.json().catch(function(){return {};});if(!r.ok){var e=new Error(j.error||'Request failed');e.data=j;e.status=r.status;throw e;}return j;}
+function msg(id,t,ok){var el=document.getElementById(id);el.textContent=t||'';el.className='msg '+(ok?'ok':'err');}
+var ME=null;
+async function doLogin(){
+  var b=document.getElementById('l-btn');b.disabled=true;
+  try{var r=await api('POST','/api/partner/login',{email:document.getElementById('l-email').value.trim(),password:document.getElementById('l-pass').value,client_code:document.getElementById('l-code').value.trim()});
+    await load();if(r.must_change_password)openPw(true);}
+  catch(e){if(e.data&&e.data.need_client_code)document.getElementById('l-code-wrap').classList.remove('hidden');msg('l-msg',e.message,false);}
+  b.disabled=false;
+}
+async function doLogout(){await api('POST','/api/partner/logout').catch(function(){});location.reload();}
+async function load(){
+  ME=await api('GET','/api/partner/me');
+  document.getElementById('auth').classList.add('hidden');document.getElementById('app').classList.remove('hidden');
+  document.getElementById('t-inst').textContent=ME.institute||'';document.title='Partner Portal - '+(ME.institute||'');
+  document.getElementById('t-who').textContent=ME.name+' · '+(ME.kind==='associate'?'Associate':'Reference')+' · Code '+ME.ref_code;
+  var lg=document.getElementById('t-logo');if(ME.logo_url){lg.src=ME.logo_url;lg.classList.remove('hidden');}
+  var s=ME.stats;
+  document.getElementById('stats').innerHTML=[['Students referred',s.students,''],['Admitted',s.admitted,'g'],['Commission',inr(s.decided),''],['Received',inr(s.paid),'g'],['Pending',inr(s.pending),s.pending>0?'a':'g']].map(function(x){return '<div class="stat '+x[2]+'"><div class="l">'+x[0]+'</div><div class="v">'+x[1]+'</div></div>';}).join('');
+  document.getElementById('ref-link').value=ME.link;
+  document.getElementById('wa-share').href='https://wa.me/?text='+encodeURIComponent('Register for admission with '+(ME.institute||'us')+': '+ME.link);
+  document.getElementById('clicks').textContent='Link opened '+(ME.clicks||0)+' time(s)';
+  var q=document.getElementById('qr');if(typeof qrcode==='function'){var qq=qrcode(0,'M');qq.addData(ME.link);qq.make();q.innerHTML=qq.createSvgTag({cellSize:4,margin:2,scalable:true});}
+  document.getElementById('tab-students').innerHTML=ME.students.length?'<table><tr><th>Student</th><th>Course</th><th>University</th><th>Status</th><th>Registered</th></tr>'+ME.students.map(function(r){var st=r.status==='Draft'?'Registered':(r.status||'—');return '<tr><td><b>'+esc(r.name)+'</b></td><td>'+esc(r.course||'—')+'</td><td>'+esc(r.university||'—')+'</td><td><span class="pill '+(st==='Active'?'ok':'')+'">'+esc(st)+'</span></td><td>'+fdate(r.created_at)+'</td></tr>';}).join('')+'</table>':'<div class="empty">No students yet. Share your referral link to get started.</div>';
+  document.getElementById('tab-commission').innerHTML=ME.commission.length?'<table><tr><th>Student</th><th>Details</th><th>Date</th><th class="num">Commission</th><th class="num">Received</th><th class="num">Pending</th><th>Status</th></tr>'+ME.commission.map(function(r){var p=Math.max(Number(r.amount||0)-Number(r.paid_amount||0),0);return '<tr><td>'+esc(r.student||'—')+'</td><td>'+esc(r.detail||'')+'</td><td>'+fdate(r.pay_date)+'</td><td class="num">'+inr(r.amount)+'</td><td class="num">'+inr(r.paid_amount)+'</td><td class="num">'+inr(p)+'</td><td><span class="pill '+(p>0?'warn':'ok')+'">'+(p>0?'Pending':'Paid')+'</span></td></tr>';}).join('')+'</table>':'<div class="empty">No commission entries yet.</div>';
+  document.getElementById('tab-payouts').innerHTML=ME.payouts.length?'<table><tr><th>Date</th><th>Mode</th><th>Remarks</th><th class="num">Amount</th></tr>'+ME.payouts.map(function(r){return '<tr><td>'+fdate(r.pay_date)+'</td><td>'+esc(r.pay_mode||'—')+'</td><td>'+esc(r.remarks||'')+'</td><td class="num">'+inr(r.amount)+'</td></tr>';}).join('')+'</table>':'<div class="empty">No payouts recorded yet.</div>';
+}
+function showTab(t){document.querySelectorAll('.tab').forEach(function(x){x.classList.toggle('on',x.dataset.t===t);});['students','commission','payouts'].forEach(function(k){document.getElementById('tab-'+k).classList.toggle('hidden',k!==t);});}
+function copyLink(){var i=document.getElementById('ref-link');i.select();try{navigator.clipboard.writeText(i.value);}catch(e){document.execCommand('copy');}var b=event.target;b.textContent='Copied';setTimeout(function(){b.textContent='Copy';},1500);}
+function downloadQr(){
+  var svg=document.querySelector('#qr svg');if(!svg)return;var xml=new XMLSerializer().serializeToString(svg);var img=new Image();
+  img.onload=function(){var c=document.createElement('canvas');c.width=c.height=600;var x=c.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,600,600);x.drawImage(img,20,20,560,560);var a=document.createElement('a');a.download='referral-qr-'+ME.ref_code+'.png';a.href=c.toDataURL('image/png');a.click();};
+  img.src='data:image/svg+xml;base64,'+btoa(unescape(encodeURIComponent(xml)));
+}
+var PW_FORCED=false;
+function openPw(forced){PW_FORCED=!!forced;document.getElementById('pw-note').textContent=forced?'Please replace the temporary password you received.':'';document.getElementById('pw-cancel').classList.toggle('hidden',PW_FORCED);document.getElementById('pw-modal').classList.remove('hidden');}
+function closePw(){if(!PW_FORCED)document.getElementById('pw-modal').classList.add('hidden');}
+async function changePw(){
+  var n=document.getElementById('pw-new').value;if(n!==document.getElementById('pw-cf').value){msg('pw-msg','Passwords do not match',false);return;}
+  try{await api('POST','/api/partner/change-password',{old_password:document.getElementById('pw-old').value,new_password:n});PW_FORCED=false;msg('pw-msg','Password updated',true);setTimeout(closePw,700);}
+  catch(e){msg('pw-msg',e.message,false);}
+}
+document.getElementById('l-pass').addEventListener('keydown',function(e){if(e.key==='Enter')doLogin();});
+(async function(){try{await load();if(ME.must_change_password)openPw(true);}catch(e){}})();
+</script>
+</body>
+</html>
