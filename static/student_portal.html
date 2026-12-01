@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="hi">
+<html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Student Portal — PhD Progress</title>
+<title>Student Portal</title>
 <style>
 :root{--sky:#1A6CF6;--sky-dk:#0F44B5;--sky-lt:#eaf2ff;--ink:#0f172a;--ink2:#334155;--slate:#64748b;--bd:#e2e8f0;--ok:#10B981;--ok-lt:#ecfdf5;--warn:#f59e0b;--warn-lt:#fffbeb;--err:#e11d48;--err-lt:#fef2f2;--card:#fff;--bg:#f2f5fb}
 *{box-sizing:border-box}
@@ -114,7 +114,25 @@ button.secondary:hover{background:var(--bg);color:var(--ink)}
   .nav-item{flex:0 0 auto;white-space:nowrap}
   .nav-item .dot-warn{margin-left:5px}
 }
+
+.ref-banner{margin:-6px 0 14px;padding:10px 12px;border-radius:10px;background:var(--ok-lt);color:#065f46;font-size:12.5px;font-weight:600}
+.tip{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;border-radius:50%;background:var(--sky-lt);color:var(--sky);font:italic 700 10px/1 Georgia,serif;cursor:help;vertical-align:middle;margin-left:4px}
+#tip-bubble{position:fixed;z-index:9999;max-width:260px;background:#0F172A;color:#F8FAFC;font-size:12px;line-height:1.45;padding:8px 10px;border-radius:8px;pointer-events:none;opacity:0;transition:opacity .12s;font-weight:500}
+#tip-bubble.show{opacity:1}
+.pay-grid{display:grid;grid-template-columns:220px 1fr;gap:20px;align-items:start;margin-top:8px}
+.qr-box{border:1px solid var(--bd);border-radius:14px;padding:14px;text-align:center;background:#fff}
+.qr-box svg{width:100%;height:auto;max-width:190px}
+.upi-id{font-size:12px;color:var(--slate);margin-top:6px;word-break:break-all}
+.primary-link{display:inline-block;margin-top:12px;padding:10px 14px;border-radius:10px;background:var(--sky);color:#fff;font-weight:700;font-size:13px;text-decoration:none}
+.pay-steps{margin-top:14px;display:grid;gap:8px;font-size:12.5px;color:var(--ink2)}
+.pay-steps b{display:inline-flex;width:20px;height:20px;border-radius:50%;background:var(--sky-lt);color:var(--sky);align-items:center;justify-content:center;font-size:11px;margin-right:6px}
+.pay-form{border-top:1px solid var(--bd);margin-top:18px;padding-top:6px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}
+.mini-table{width:100%;border-collapse:collapse;font-size:13px}.mini-table th{text-align:left;font-size:11px;color:var(--slate);text-transform:uppercase;letter-spacing:.4px;padding:8px;border-bottom:1px solid var(--bd)}.mini-table td{padding:9px 8px;border-bottom:1px solid #f1f5f9}
+.pill{display:inline-block;padding:2px 9px;border-radius:99px;font-size:11px;font-weight:700}.pill.ok{background:var(--ok-lt);color:#047857}.pill.warn{background:var(--warn-lt);color:#b45309}.pill.err{background:var(--err-lt);color:var(--err)}
+@media(max-width:640px){.pay-grid,.grid2{grid-template-columns:1fr}.qr-box{max-width:240px;margin:0 auto}}
 </style>
+<script src="/static/qrcode.js"></script>
 </head>
 <body>
 
@@ -123,7 +141,7 @@ button.secondary:hover{background:var(--bg);color:var(--ink)}
     <div class="auth-hd">
       <div class="em">🎓</div>
       <h1>Student Portal</h1>
-      <div class="sub">PhD progress dekhne / register karne ke liye yahan login karein</div>
+      <div class="sub">Register or sign in to track your admission, fees and progress</div><div class="ref-banner hidden" id="ref-banner"></div>
     </div>
     <div class="tabs">
       <div class="tab active" id="tabReg" onclick="switchTab('reg')">New Registration</div>
@@ -132,27 +150,29 @@ button.secondary:hover{background:var(--bg);color:var(--ink)}
     <div class="auth-body">
       <div id="regForm">
         <label>Full Name *</label>
-        <input id="r-name" placeholder="Apna poora naam likhein">
+        <input id="r-name" title="Your full name as in your certificates">
         <label>Phone Number *</label>
-        <input id="r-phone" placeholder="10-digit mobile number">
+        <input id="r-phone" inputmode="numeric" title="10-digit mobile number">
         <label>Email ID *</label>
-        <input id="r-email" type="email" placeholder="you@example.com">
-        <label>Reference Email ID *</label>
-        <input id="r-ref" type="email" placeholder="Aapke associate/reference/consultant ki email">
-        <label>Institute Code (agar diya gaya ho)</label>
-        <input id="r-code" placeholder="Optional — CLIENT code">
+        <input id="r-email" type="email" title="Your email address">
+        <div id="r-ref-wrap"><label>Reference Email ID * <span class="tip" data-tip="Email of the associate, reference or consultant who referred you.">i</span></label>
+        <input id="r-ref" type="email"></div>
+        <div id="r-code-wrap"><label>Institute Code <span class="tip" data-tip="Only if your institute has given you a code.">i</span></label>
+        <input id="r-code"></div>
+        <div style="position:absolute;left:-9999px;top:-9999px" aria-hidden="true"><label>Website</label><input id="r-website" tabindex="-1" autocomplete="off"></div>
         <button class="primary" id="r-btn" onclick="doRegister()">Register &#8594;</button>
         <div class="msg" id="r-msg"></div>
       </div>
 
       <div id="loginForm" class="hidden">
         <label>Phone Number or Email</label>
-        <input id="l-id" placeholder="Registered phone ya email">
-        <label>Password</label>
-        <input id="l-pass" type="password" placeholder="Password (default = aapka phone number)">
+        <input id="l-id" title="Registered phone number or email">
+        <label>Password <span class="tip" data-tip="On first login, your password is your registered phone number.">i</span></label>
+        <input id="l-pass" type="password" title="On first login, the password is your registered phone number">
+        <div id="l-code-wrap" class="hidden"><label>Institute Code</label><input id="l-code" title="Code given by your institute"></div>
         <button class="primary" id="l-btn" onclick="doLogin()">Login &#8594;</button>
         <div class="msg" id="l-msg"></div>
-        <div class="hint">Pehli baar login karte waqt password aapka registered phone number hota hai.</div>
+        
       </div>
     </div>
   </div>
@@ -176,6 +196,7 @@ button.secondary:hover{background:var(--bg);color:var(--ink)}
       <button class="nav-item active" data-tab="overview" onclick="switchDashTab('overview')"><span class="ic">🏠</span>Overview</button>
       <button class="nav-item" data-tab="profile" onclick="switchDashTab('profile')"><span class="ic">📝</span>My Profile<span class="dot-warn hidden" id="profileWarnDot"></span></button>
       <button class="nav-item" data-tab="progress" onclick="switchDashTab('progress')"><span class="ic">📊</span>PhD Progress</button>
+      <button class="nav-item" data-tab="fees" onclick="switchDashTab('fees')"><span class="ic">💳</span>Fees &amp; Payments</button>
       <button class="nav-item" data-tab="documents" onclick="switchDashTab('documents')"><span class="ic">📄</span>Documents</button>
       <button class="nav-item" data-tab="guide" onclick="switchDashTab('guide')"><span class="ic">🎓</span>Guide / University</button>
       <button class="nav-item" data-tab="notifications" onclick="switchDashTab('notifications')"><span class="ic">🔔</span>Notifications<span class="dot-warn hidden" id="notifWarnDot"></span></button>
@@ -184,6 +205,11 @@ button.secondary:hover{background:var(--bg);color:var(--ink)}
 
     <div class="content">
 
+      <div class="card hidden" id="pw-warn-card" style="border-color:#fde68a;background:#fffbeb">
+        <h2>Please set a new password</h2>
+        <div class="sub" style="margin-bottom:10px">Your current password is your phone number. Set a new password to keep your account secure.</div>
+        <button class="primary sm" onclick="switchDashTab('security')">Change Password &#8594;</button>
+      </div>
       <!-- Overview -->
       <div class="tab-panel active" id="tab-overview">
         <div class="stat-row">
@@ -202,8 +228,8 @@ button.secondary:hover{background:var(--bg);color:var(--ink)}
           </div>
         </div>
         <div class="card" id="ov-incomplete-card">
-          <h2>Profile abhi incomplete hai</h2>
-          <div class="sub">PhD progress track karne ke liye pehle apni poori details bhar dein.</div>
+          <h2>Your profile is incomplete</h2>
+          <div class="sub">Complete your profile to track your progress.</div>
           <button class="primary sm" onclick="switchDashTab('profile')">Complete Profile &#8594;</button>
         </div>
         <div class="card">
@@ -217,13 +243,13 @@ button.secondary:hover{background:var(--bg);color:var(--ink)}
       <div class="tab-panel" id="tab-profile">
         <div class="card hidden" id="profileSummaryCard">
           <h2>Your Profile</h2>
-          <div class="sub">Aapki saved details</div>
+          <div class="sub">Your saved details</div>
           <div class="pic-row">
             <div class="pic-round" id="sum-pic-round">ST</div>
             <div class="pic-upload">
               <label class="pic-btn" for="sum-photo-input">Change Photo</label>
               <input type="file" id="sum-photo-input" accept="image/*" onchange="onPhotoSelected(this)">
-              <div class="pic-hint">JPG/PNG, gol (round) profile picture ke liye</div>
+              <div class="pic-hint">JPG or PNG</div>
               <div class="msg" id="pic-msg-sum" style="margin-top:8px"></div>
             </div>
           </div>
@@ -232,13 +258,13 @@ button.secondary:hover{background:var(--bg);color:var(--ink)}
         </div>
         <div class="card" id="profileCard">
           <h2>Complete Your Profile</h2>
-          <div class="sub">PhD progress track karne ke liye apni poori details bhar dein</div>
+          <div class="sub">Fill in your personal and academic details</div>
           <div class="pic-row">
             <div class="pic-round" id="p-pic-round">ST</div>
             <div class="pic-upload">
               <label class="pic-btn" for="p-photo-input">Upload Photo</label>
               <input type="file" id="p-photo-input" accept="image/*" onchange="onPhotoSelected(this)">
-              <div class="pic-hint">JPG/PNG, gol (round) profile picture ke liye</div>
+              <div class="pic-hint">JPG or PNG</div>
               <div class="msg" id="pic-msg" style="margin-top:8px"></div>
             </div>
           </div>
@@ -275,7 +301,7 @@ button.secondary:hover{background:var(--bg);color:var(--ink)}
           </div>
 
           <div id="ptab-documents" class="hidden">
-            <div class="sub">Neeche diye gaye documents upload karein (jo bhi ready hain, baaki baad me bhi upload kar sakte hain)</div>
+            <div class="sub">Upload the documents you have ready. You can add the rest later.</div>
             <div id="profile-doc-list"></div>
           </div>
 
@@ -291,21 +317,21 @@ button.secondary:hover{background:var(--bg);color:var(--ink)}
       <div class="tab-panel" id="tab-progress">
         <div class="card">
           <h2>PhD Progress</h2>
-          <div class="sub">Aapke PhD journey ka current status</div>
+          <div class="sub">Current status of your Ph.D</div>
           <ul class="stepper" id="stepList"></ul>
           <div class="msg" id="progress-msg" style="margin-top:10px"></div>
         </div>
 
         <div class="card hidden" id="extensionCard">
           <h2>Request for Extension</h2>
-          <div class="sub" id="ext-sub">Kam se kam 4 Progress Reports ke baad, agar aapko extra time chahiye to yahan se request bhejein.</div>
+          <div class="sub" id="ext-sub">Available after at least 4 progress reports.</div>
 
           <div id="ext-form-wrap">
             <label>Reason *</label>
-            <textarea id="ext-reason" rows="3" placeholder="Extension ki wajah likhein (e.g. lab access delay, health issue, data collection mein deri, etc.)"></textarea>
-            <label>Kitne mahine ki extension chahiye? *</label>
-            <input id="ext-months" type="number" min="1" max="24" placeholder="e.g. 6">
-            <label>Supporting Document (optional — medical certificate, guide letter, etc.)</label>
+            <textarea id="ext-reason" rows="3" title="e.g. lab access delay, health reasons, data collection delay"></textarea>
+            <label>Extension required (months) *</label>
+            <input id="ext-months" type="number" min="1" max="24" title="1 to 24 months">
+            <label>Supporting Document (optional) <span class="tip" data-tip="e.g. medical certificate or a letter from your guide">i</span></label>
             <input id="ext-doc" type="file">
             <button class="primary sm" id="ext-btn" onclick="requestExtension()" style="margin-top:14px">Submit Extension Request &#8594;</button>
           </div>
@@ -316,6 +342,39 @@ button.secondary:hover{background:var(--bg);color:var(--ink)}
 
           <div class="msg" id="ext-msg" style="margin-top:10px"></div>
         </div>
+      </div>
+
+      <!-- Fees -->
+      <div class="tab-panel" id="tab-fees">
+        <div class="stat-row">
+          <div class="stat"><div class="lbl">Total Fee</div><div class="val" id="fee-total">—</div></div>
+          <div class="stat green"><div class="lbl">Paid</div><div class="val" id="fee-paid">—</div></div>
+          <div class="stat amber"><div class="lbl">Balance</div><div class="val" id="fee-bal">—</div></div>
+        </div>
+        <div class="card" id="upi-card">
+          <h2>Pay by UPI <span class="tip" data-tip="Scan the QR code or tap Open UPI app on your phone. After paying, enter the 12-digit UTR / transaction ID below. Your receipt is issued once the institute verifies the payment.">i</span></h2>
+          <div class="pay-grid">
+            <div class="qr-box"><div id="upi-qr"></div><div class="upi-id" id="upi-id-text"></div></div>
+            <div>
+              <label>Amount to pay (&#8377;)</label><input id="pay-amt" type="number" min="1" oninput="renderUpiQr()">
+              <a class="primary-link" id="upi-app-link" href="#">Open UPI app</a>
+            </div>
+          </div>
+          <div class="pay-form">
+            <div class="grid2">
+              <div><label>UTR / Transaction ID *</label><input id="pay-utr" maxlength="30" title="12-digit number shown in your UPI app after payment"></div>
+              <div><label>Payment date</label><input id="pay-date" type="date"></div>
+              <div><label>Amount paid (&#8377;) *</label><input id="pay-paid" type="number" min="1"></div>
+              <div><label>Screenshot (optional)</label><input id="pay-proof" type="file" accept="image/*,.pdf"></div>
+            </div>
+            <button class="primary sm" id="pay-btn" onclick="submitPayment()" style="margin-top:14px">Submit for Verification &#8594;</button>
+            <div class="msg" id="pay-msg"></div>
+          </div>
+        </div>
+        <div class="card hidden" id="upi-off-card"><h2>Online payment</h2><div class="sub">Online payment is not enabled by your institute. Please contact the office to pay your fee.</div></div>
+        <div class="card"><h2>Payment Status</h2><div id="payreq-body"><div class="sub">No submissions yet.</div></div></div>
+        <div class="card"><h2>Fee Schedule</h2><div id="sched-body"></div></div>
+        <div class="card"><h2>Receipts</h2><div id="receipts-body"></div></div>
       </div>
 
       <!-- Documents -->
@@ -330,7 +389,7 @@ button.secondary:hover{background:var(--bg);color:var(--ink)}
       <div class="tab-panel" id="tab-guide">
         <div class="card">
           <h2>Guide / University Info</h2>
-          <div class="sub">Assigned supervisor aur university details</div>
+          <div class="sub">Your supervisor and university</div>
           <div class="summary-grid" id="guide-body"></div>
         </div>
       </div>
@@ -339,7 +398,7 @@ button.secondary:hover{background:var(--bg);color:var(--ink)}
       <div class="tab-panel" id="tab-notifications">
         <div class="card">
           <h2>Notifications</h2>
-          <div class="sub">Announcements aur account updates</div>
+          <div class="sub">Announcements and account updates</div>
           <div id="notif-body"><div class="sub">Loading…</div></div>
         </div>
       </div>
@@ -348,9 +407,9 @@ button.secondary:hover{background:var(--bg);color:var(--ink)}
       <div class="tab-panel" id="tab-security">
         <div class="card">
           <h2>Change Password — Student Account</h2>
-          <div class="sub">Yeh sirf aapke <b>Student</b> login (<span id="sec-code">—</span>) ka password change karega. Update hone ke baad, agar yeh account kahin aur (kisi doosre phone/browser) pehle se login hai, wahan se automatically logout ho jayega.</div>
+          <div class="sub">Student ID <b id="sec-code">—</b></div>
           <label>Current Password</label><input id="c-old" type="password">
-          <label>New Password</label><input id="c-new" type="password">
+          <label>New Password <span class="tip" data-tip="At least 6 characters. Do not use your phone number. You will be signed out on other devices.">i</span></label><input id="c-new" type="password">
           <button class="primary sm" id="c-btn" onclick="changePassword()" style="margin-top:16px">Update Password</button>
           <div class="msg" id="c-msg"></div>
         </div>
@@ -361,13 +420,14 @@ button.secondary:hover{background:var(--bg);color:var(--ink)}
 </div>
 
 <script>
+function esc(v){return String(v==null?'':v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
 async function api(method, url, body){
   const opt = {method, headers:{'Content-Type':'application/json'}, credentials:'same-origin'};
   if(body !== undefined) opt.body = JSON.stringify(body);
   const r = await fetch(url, opt);
   let data = {};
   try{ data = await r.json(); }catch(e){}
-  if(!r.ok){ throw new Error(data.error || ('Error '+r.status)); }
+  if(!r.ok){ var err=new Error(data.error || ('Error '+r.status)); err.data=data; throw err; }
   return data;
 }
 function showMsg(id, text, ok){
@@ -381,6 +441,8 @@ function switchTab(t){
   document.getElementById('loginForm').classList.toggle('hidden', t!=='login');
 }
 function switchDashTab(t){
+  if(t==='fees'){ loadFees(); }
+  if(t==='notifications'){ api('POST','/api/student/notifications/read-all').then(function(){ document.getElementById('notifWarnDot').classList.add('hidden'); }).catch(function(){}); }
   document.querySelectorAll('#sideNav .nav-item').forEach(function(n){ n.classList.toggle('active', n.dataset.tab===t); });
   document.querySelectorAll('.tab-panel').forEach(function(p){ p.classList.toggle('active', p.id === 'tab-'+t); });
 }
@@ -393,21 +455,27 @@ async function doRegister(){
       email: document.getElementById('r-email').value.trim(),
       ref_email: document.getElementById('r-ref').value.trim(),
       client_code: document.getElementById('r-code').value.trim(),
+      website: document.getElementById('r-website').value,
+      ref_code: REF_CODE || undefined,
     };
     const res = await api('POST','/api/public/student-register', payload);
     showMsg('r-msg', res.message + (res.student_code ? (' Student Code: '+res.student_code) : ''), true);
     switchTab('login');
     document.getElementById('l-id').value = payload.phone;
+    document.getElementById('l-code').value = payload.client_code;
   }catch(e){ showMsg('r-msg', e.message, false); }
   btn.disabled=false;
 }
 async function doLogin(){
   const btn=document.getElementById('l-btn'); btn.disabled=true;
   try{
-    const payload = { identifier: document.getElementById('l-id').value.trim(), password: document.getElementById('l-pass').value };
+    const payload = { identifier: document.getElementById('l-id').value.trim(), password: document.getElementById('l-pass').value, client_code: document.getElementById('l-code').value.trim() };
     await api('POST','/api/public/student-login', payload);
     await loadDashboard();
-  }catch(e){ showMsg('l-msg', e.message, false); }
+  }catch(e){
+    if(e.data && e.data.need_client_code){ document.getElementById('l-code-wrap').classList.remove('hidden'); }
+    showMsg('l-msg', e.message, false);
+  }
   btn.disabled=false;
 }
 async function doLogout(){
@@ -425,7 +493,7 @@ function renderAvatar(me){
   var profileRound = document.getElementById('p-pic-round');
   var sumRound = document.getElementById('sum-pic-round');
   if(src){
-    var img = '<img src="'+src+'" alt="profile">';
+    var img = '<img src="'+esc(src)+'" alt="profile">';
     topbar.innerHTML = img; profileRound.innerHTML = img; sumRound.innerHTML = img;
   } else {
     topbar.textContent = init; profileRound.textContent = init; sumRound.textContent = init;
@@ -471,7 +539,7 @@ function renderProfileSummary(me){
   var grid = document.getElementById('profileSummaryGrid');
   grid.innerHTML = PROFILE_FIELDS.map(function(f){
     var v = p[f[0]];
-    return '<div><div class="k">'+f[1]+'</div><div class="v">'+(v ? String(v) : '—')+'</div></div>';
+    return '<div><div class="k">'+esc(f[1])+'</div><div class="v">'+(v ? esc(v) : '—')+'</div></div>';
   }).join('');
 }
 function prefillProfileForm(me){
@@ -498,11 +566,11 @@ function renderStepList(targetId, steps){
     // Extension request itself is handled by the dedicated "Request for
     // Extension" card below the stepper (reason + duration + document) —
     // this step item is just a status readout, no inline action button.
-    li.innerHTML = '<div class="dot '+dotClass+'">'+s.stage_order+'</div>'+
-      '<div><div class="step-name">'+s.stage_name+'</div><div class="step-status '+dotClass+'">'+s.status+(s.remarks? ' — '+s.remarks:'')+'</div></div>';
+    li.innerHTML = '<div class="dot '+dotClass+'">'+esc(s.stage_order)+'</div>'+
+      '<div><div class="step-name">'+esc(s.stage_name)+'</div><div class="step-status '+dotClass+'">'+esc(s.status)+(s.remarks? ' — '+esc(s.remarks):'')+'</div></div>';
     list.appendChild(li);
   });
-  if(!(steps||[]).length){ list.innerHTML = '<div style="color:var(--slate);font-size:12.5px;padding:6px 0">Abhi koi progress record nahi hai</div>'; }
+  if(!(steps||[]).length){ list.innerHTML = '<div style="color:var(--slate);font-size:12.5px;padding:6px 0">No progress records yet</div>'; }
 }
 function buildCombinedProgressItems(me){
   // Real backend stages (Registration, Coursework, RRC/Proposal Approval,
@@ -529,7 +597,7 @@ function buildCombinedProgressItems(me){
   var extensionItem = {
     stage_name: 'Request for Extension',
     status: extStatus,
-    remarks: extStatus === 'Approved' ? 'Approved — 6 mahine extra mil gaye hain' : (extStatus === 'Requested' ? 'Super Admin approval ka wait hai' : (extStatus === 'Rejected' ? 'Reject ho gaya hai' : '')),
+    remarks: extStatus === 'Approved' ? ('Approved — '+(me.extension_duration_months ? me.extension_duration_months+' month(s)' : 'extension')+' granted') : (extStatus === 'Requested' ? 'Awaiting approval' : (extStatus === 'Rejected' ? ('Rejected'+(me.extension_remarks ? ' — '+me.extension_remarks : '')) : '')),
     isExtension: true
   };
 
@@ -569,10 +637,11 @@ function renderExtensionCard(me){
   var reports = me.progress_reports || [];
   var anyReportStarted = reports.some(function(r){ return r.status && r.status !== 'Pending'; });
   var shouldShow = status !== 'Not Requested' || anyReportStarted || (me.phd_progress||[]).length > 0;
+  if(status === 'Rejected'){ document.getElementById('ext-sub').textContent = 'Your previous request was rejected'+(me.extension_remarks ? ' ('+me.extension_remarks+')' : '')+'. You can submit a new request.'; }
   card.classList.toggle('hidden', !shouldShow);
   if(!shouldShow) return;
 
-  if(status === 'Not Requested'){
+  if(status === 'Not Requested' || status === 'Rejected'){
     formWrap.classList.remove('hidden');
     statusWrap.classList.add('hidden');
   } else {
@@ -585,11 +654,11 @@ function renderExtensionCard(me){
     ];
     var grid = document.getElementById('ext-status-grid');
     grid.innerHTML = rows.map(function(f){
-      return '<div><div class="k">'+f[0]+'</div><div class="v">'+f[1]+'</div></div>';
+      return '<div><div class="k">'+esc(f[0])+'</div><div class="v">'+esc(f[1])+'</div></div>';
     }).join('') + (me.extension_document_url
-      ? '<div><div class="k">Document</div><div class="v"><a class="linkbtn" href="'+me.extension_document_url+'" target="_blank">'+(me.extension_document_name||'View')+'</a></div></div>'
+      ? '<div><div class="k">Document</div><div class="v"><a class="linkbtn" href="'+esc(me.extension_document_url)+'" target="_blank">'+esc(me.extension_document_name||'View')+'</a></div></div>'
       : '<div><div class="k">Document</div><div class="v">—</div></div>')
-      + (me.extension_remarks ? '<div><div class="k">Remarks</div><div class="v">'+me.extension_remarks+'</div></div>' : '');
+      + (me.extension_remarks ? '<div><div class="k">Remarks</div><div class="v">'+esc(me.extension_remarks)+'</div></div>' : '');
   }
 }
 async function requestExtension(){
@@ -600,8 +669,8 @@ async function requestExtension(){
     var fileInput = document.getElementById('ext-doc');
     var file = fileInput.files && fileInput.files[0];
 
-    if(!reason){ throw new Error('Extension ki wajah likhein'); }
-    if(!months || Number(months) < 1 || Number(months) > 24){ throw new Error('Kitne mahine chahiye — 1 se 24 ke beech daalein'); }
+    if(!reason){ throw new Error('Please enter the reason'); }
+    if(!months || Number(months) < 1 || Number(months) > 24){ throw new Error('Enter the number of months (1 to 24)'); }
 
     var fd = new FormData();
     fd.append('reason', reason);
@@ -610,9 +679,9 @@ async function requestExtension(){
 
     var r = await fetch('/api/student/request-extension', { method:'POST', body: fd, credentials:'same-origin' });
     var data = {}; try{ data = await r.json(); }catch(e){}
-    if(!r.ok) throw new Error(data.error || 'Request fail ho gayi');
+    if(!r.ok) throw new Error(data.error || 'Request failed');
 
-    showMsg('ext-msg', 'Extension request Super Admin ko bhej diya gaya hai, approval ka wait karein.', true);
+    showMsg('ext-msg', 'Your extension request has been submitted for approval.', true);
     document.getElementById('ext-reason').value = '';
     document.getElementById('ext-months').value = '';
     fileInput.value = '';
@@ -648,7 +717,7 @@ async function uploadProfileDoc(i){
   var input = document.getElementById('pdoc-file-'+i);
   var file = input.files && input.files[0];
   var msgId = 'pdoc-msg-'+i;
-  if(!file){ showMsg(msgId, 'Pehle file select karein', false); return; }
+  if(!file){ showMsg(msgId, 'Please choose a file first', false); return; }
   try{
     var fd = new FormData(); fd.append('doc_type', docType); fd.append('file', file);
     var r = await fetch('/api/student/documents', { method:'POST', body: fd, credentials:'same-origin' });
@@ -666,17 +735,17 @@ function renderGuideInfo(me){
   var body = document.getElementById('guide-body');
   var fields = [ ['University', p.university], ['Subject', p.subject], ['Course', p.course],
     ['Guide Name', g.name], ['Guide Email', g.email], ['Guide Phone', g.phone], ['Department', g.department] ];
-  body.innerHTML = fields.map(function(f){ return '<div><div class="k">'+f[0]+'</div><div class="v">'+(f[1] ? f[1] : '—')+'</div></div>'; }).join('');
+  body.innerHTML = fields.map(function(f){ return '<div><div class="k">'+esc(f[0])+'</div><div class="v">'+(f[1] ? esc(f[1]) : '—')+'</div></div>'; }).join('');
 }
 async function loadDocuments(){
   var body = document.getElementById('doc-body');
   try{
     var rows = await api('GET','/api/student/documents');
     body.innerHTML = (rows && rows.length) ? rows.map(function(d){
-      return '<div style="display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid var(--bd)"><div><div style="font-weight:700;font-size:13px">'+(d.name||d.type||'Document')+'</div><div class="sub" style="margin:0">'+(d.status||'')+(d.issued_date?' · '+d.issued_date:'')+'</div></div>'+(d.url?'<a href="'+d.url+'" target="_blank" class="linkbtn">Download</a>':'')+'</div>';
-    }).join('') : '<div class="sub">Abhi koi document issue nahi hua.</div>';
+      return '<div style="display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid var(--bd)"><div><div style="font-weight:700;font-size:13px">'+esc(d.name||d.type||'Document')+'</div><div class="sub" style="margin:0">'+esc(d.status||'')+(d.issued_date?' · '+esc(d.issued_date):'')+'</div></div>'+(d.url?'<a href="'+esc(d.url)+'" target="_blank" class="linkbtn">Download</a>':'')+'</div>';
+    }).join('') : '<div class="sub">No documents issued yet.</div>';
   }catch(e){
-    body.innerHTML = '<div class="sub">Documents abhi available nahi hain (backend endpoint <code>/api/student/documents</code> add karni hogi).</div>';
+    body.innerHTML = '<div class="sub">Could not load documents: '+esc(e.message)+'</div>';
   }
 }
 async function loadNotifications(){
@@ -686,10 +755,10 @@ async function loadNotifications(){
     var unread = (rows||[]).filter(function(n){ return !n.read; }).length;
     document.getElementById('notifWarnDot').classList.toggle('hidden', unread===0);
     body.innerHTML = (rows && rows.length) ? rows.map(function(n){
-      return '<div style="padding:10px 0;border-bottom:1px solid var(--bd)"><div style="font-weight:700;font-size:13px">'+(n.title||'Update')+'</div><div class="sub" style="margin:2px 0 0">'+(n.message||'')+'</div><div class="sub" style="margin:2px 0 0;font-size:10.5px">'+(n.created_at||'')+'</div></div>';
-    }).join('') : '<div class="sub">Koi naya notification nahi hai.</div>';
+      return '<div style="padding:10px 0;border-bottom:1px solid var(--bd)'+(n.read?'':';background:#f0f6ff')+'"><div style="font-weight:700;font-size:13px">'+esc(n.title||'Update')+'</div><div class="sub" style="margin:2px 0 0">'+esc(n.message||'')+'</div><div class="sub" style="margin:2px 0 0;font-size:10.5px">'+esc(n.created_at||'')+'</div></div>';
+    }).join('') : '<div class="sub">No notifications.</div>';
   }catch(e){
-    body.innerHTML = '<div class="sub">Notifications abhi available nahi hain (backend endpoint <code>/api/student/notifications</code> add karni hogi).</div>';
+    body.innerHTML = '<div class="sub">Could not load notifications: '+esc(e.message)+'</div>';
   }
 }
 async function loadDashboard(){
@@ -707,6 +776,7 @@ async function loadDashboard(){
   document.getElementById('ov-code').textContent = me.student_code || '—';
   document.getElementById('ov-stage').textContent = me.registration_stage || '—';
   var secCode = document.getElementById('sec-code'); if(secCode) secCode.textContent = me.student_code || me.name || '—';
+  document.getElementById('pw-warn-card').classList.toggle('hidden', !me.must_change_password);
 
   var steps = me.phd_progress || [];
   // Compute completion % from the actual field values every time, instead of
@@ -776,9 +846,64 @@ async function changePassword(){
       old_password: document.getElementById('c-old').value,
       new_password: document.getElementById('c-new').value,
     });
-    showMsg('c-msg', res.message || 'Password updated! Aap yahan logged-in rahenge, baaki sab jagah se logout ho gaye.', true);
+    showMsg('c-msg', res.message || 'Password updated. You have been signed out on all other devices.', true);
     document.getElementById('c-old').value=''; document.getElementById('c-new').value='';
+    document.getElementById('pw-warn-card').classList.add('hidden');
   }catch(e){ showMsg('c-msg', e.message, false); }
+  btn.disabled=false;
+}
+
+// ---------- referral link (?ref=CODE&c=CLIENT)
+var REF_CODE=null;
+(function(){
+  var qs=new URLSearchParams(location.search);var ref=qs.get('ref'),c=qs.get('c');
+  if(c){document.getElementById('r-code').value=c;document.getElementById('l-code').value=c;}
+  if(ref){fetch('/api/public/ref/'+encodeURIComponent(ref)+'?hit=1',{credentials:'same-origin'}).then(function(r){return r.ok?r.json():null;}).then(function(d){
+    if(!d)return;REF_CODE=ref;var b=document.getElementById('ref-banner');b.textContent='Referred by '+d.name+' \u00b7 '+d.institute;b.classList.remove('hidden');
+    document.getElementById('r-ref-wrap').classList.add('hidden');document.getElementById('r-code-wrap').classList.add('hidden');}).catch(function(){});}
+})();
+// ---------- hover help bubbles
+(function(){var bub=null;document.addEventListener('mouseover',function(e){var el=e.target.closest&&e.target.closest('[data-tip]');if(!el)return;if(!bub){bub=document.createElement('div');bub.id='tip-bubble';document.body.appendChild(bub);}bub.textContent=el.getAttribute('data-tip');var r=el.getBoundingClientRect();bub.classList.add('show');var w=bub.offsetWidth,h=bub.offsetHeight;bub.style.left=Math.min(Math.max(8,r.left+r.width/2-w/2),innerWidth-w-8)+'px';bub.style.top=(r.top-h-8<8?r.bottom+8:r.top-h-8)+'px';});
+document.addEventListener('mouseout',function(e){if(bub&&e.target.closest&&e.target.closest('[data-tip]'))bub.classList.remove('show');});})();
+// ---------- fees & UPI
+var PAYINFO=null;
+function inr(n){return '\u20b9'+Math.round(Number(n)||0).toLocaleString('en-IN');}
+function fdate(v){if(!v)return '—';var d=new Date(String(v).slice(0,10)+'T00:00:00');return isNaN(d)?String(v).slice(0,10):d.toLocaleDateString('en-IN',{day:'2-digit',month:'short',year:'numeric'});}
+function upiUri(amt){var p=PAYINFO||{};var u='upi://pay?pa='+encodeURIComponent(p.upi_id)+'&pn='+encodeURIComponent(p.upi_name||p.institute||'')+'&cu=INR&tn='+encodeURIComponent('Fee '+(p.student_code||''));if(amt>0)u+='&am='+encodeURIComponent(Number(amt).toFixed(2));return u;}
+function renderUpiQr(){
+  if(!PAYINFO||!PAYINFO.upi_id)return;var amt=parseFloat(document.getElementById('pay-amt').value)||0;var uri=upiUri(amt);
+  document.getElementById('upi-app-link').href=uri;var box=document.getElementById('upi-qr');
+  if(typeof qrcode==='function'){var q=qrcode(0,'M');q.addData(uri);q.make();box.innerHTML=q.createSvgTag({cellSize:4,margin:2,scalable:true});}
+  else box.textContent='QR code unavailable';
+  document.getElementById('upi-id-text').textContent=PAYINFO.upi_id+(amt>0?' \u00b7 '+inr(amt):'');
+  if(amt>0)document.getElementById('pay-paid').value=amt;
+}
+async function loadFees(){
+  try{
+    var d=PAYINFO=await api('GET','/api/student/pay-info');
+    document.getElementById('fee-total').textContent=inr(d.total_fee);document.getElementById('fee-paid').textContent=inr(d.paid);document.getElementById('fee-bal').textContent=inr(d.balance);
+    document.getElementById('upi-card').classList.toggle('hidden',!d.upi_id);document.getElementById('upi-off-card').classList.toggle('hidden',!!d.upi_id);
+    if(d.upi_id){var a=document.getElementById('pay-amt');if(!a.value&&d.balance>0)a.value=Math.round(d.balance);renderUpiQr();}
+    var pd=document.getElementById('pay-date');if(!pd.value)pd.value=new Date().toISOString().slice(0,10);
+    var st={Pending:'warn',Approved:'ok',Rejected:'err'};
+    document.getElementById('payreq-body').innerHTML=(d.requests||[]).length?'<table class="mini-table"><tr><th>Date</th><th>UTR</th><th>Amount</th><th>Status</th></tr>'+d.requests.map(function(r){return '<tr><td>'+fdate(r.pay_date)+'</td><td>'+esc(r.utr)+'</td><td>'+inr(r.amount)+'</td><td><span class="pill '+(st[r.status]||'warn')+'">'+esc(r.status==='Pending'?'Awaiting verification':r.status)+'</span>'+(r.remarks?'<div style="font-size:11.5px;color:var(--slate);margin-top:3px">'+esc(r.remarks)+'</div>':'')+'</td></tr>';}).join('')+'</table>':'<div class="sub">No submissions yet.</div>';
+    var left=Number(d.paid)||0;document.getElementById('sched-body').innerHTML=(d.schedule||[]).length?'<table class="mini-table"><tr><th>Component</th><th>Due date</th><th>Amount</th><th>Status</th></tr>'+d.schedule.map(function(r){var a=Number(r.amount)||0,cov=Math.min(a,Math.max(left,0));left-=a;var st=cov>=a?'Paid':(cov>0?'Part paid':'Due');return '<tr><td>'+esc(r.fee_type)+'</td><td>'+fdate(r.due_date)+'</td><td>'+inr(a)+'</td><td><span class="pill '+(st==='Paid'?'ok':'warn')+'">'+st+'</span></td></tr>';}).join('')+'</table>':'<div class="sub">The fee schedule has not been added yet.</div>';
+    document.getElementById('receipts-body').innerHTML=(d.payments||[]).length?'<table class="mini-table"><tr><th>Date</th><th>Receipt No.</th><th>Fee Type</th><th>Mode</th><th>Amount</th></tr>'+d.payments.map(function(r){return '<tr><td>'+fdate(r.pay_date)+'</td><td>'+esc(r.receipt_no||'')+'</td><td>'+esc(r.fee_type||'')+'</td><td>'+esc(r.pay_mode||'')+'</td><td>'+inr(r.amount)+'</td></tr>';}).join('')+'</table>':'<div class="sub">No payments yet.</div>';
+  }catch(e){}
+}
+async function submitPayment(){
+  var btn=document.getElementById('pay-btn');btn.disabled=true;
+  try{
+    var utr=document.getElementById('pay-utr').value.trim(),amt=document.getElementById('pay-paid').value;
+    if(!amt||Number(amt)<=0)throw new Error('Enter the amount you paid');
+    if(!/^[A-Za-z0-9\-\/]{6,30}$/.test(utr))throw new Error('Enter the UTR / transaction ID shown in your UPI app');
+    var fd=new FormData();fd.append('amount',amt);fd.append('utr',utr);fd.append('pay_date',document.getElementById('pay-date').value);
+    var f=document.getElementById('pay-proof').files[0];if(f)fd.append('proof',f);
+    var r=await fetch('/api/student/payment-requests',{method:'POST',body:fd,credentials:'same-origin'});var j=await r.json().catch(function(){return {};});
+    if(!r.ok)throw new Error(j.error||'Submission failed');
+    showMsg('pay-msg','Submitted. You will be notified once the payment is verified.',true);
+    document.getElementById('pay-utr').value='';document.getElementById('pay-proof').value='';loadFees();
+  }catch(e){showMsg('pay-msg',e.message,false);}
   btn.disabled=false;
 }
 (async function init(){
