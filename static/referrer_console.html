@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="hi">
+<html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -60,20 +60,25 @@ input,select{width:100%;padding:8px 10px;border:1px solid var(--bd);border-radiu
 
 <div class="wrap">
   <div class="card hidden" id="loginWarningCard" style="border-color:#fecdd3;background:#fef2f2">
-    <div class="sub" style="margin:0;color:#9F1239;font-weight:600">Login required. Pehle main console mein staff/admin login karein, phir yeh page kholein.</div>
+    <div class="sub" style="margin:0;color:#9F1239;font-weight:600">Please sign in to the main console first, then reopen this page.</div>
   </div>
   <div class="card" id="mainCard">
-    <div class="sub">Yeh page aapki maujooda staff/admin login session use karta hai. Yahan sirf woh students dikhte hain jinhone khud register kiya aur reference email se aapko (Associate/Reference/Consultant) ya Admin ko assign hue hain. Logout karne se aap dono jagah (yeh console + main app) se sign out ho jayenge.</div>
+    <div class="sub">Self-registered students referred to you or your team.</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin:10px 0">
+      <input id="rc-q" placeholder="Search name, phone or email" style="flex:1;min-width:180px;padding:7px 10px;border:1px solid #cbd5e1;border-radius:8px">
+      <select id="rc-stage" style="padding:7px 10px;border:1px solid #cbd5e1;border-radius:8px"><option value="">All stages</option></select>
+      <button class="btn" id="rc-csv">CSV Export</button>
+    </div>
     <table>
       <thead><tr><th>Name</th><th>Phone</th><th>Email</th><th>Referred Via</th><th>Stage</th><th>Actions</th></tr></thead>
       <tbody id="rows"></tbody>
     </table>
-    <div class="empty hidden" id="empty">Koi referred student nahi mila.</div>
+    <div class="empty hidden" id="empty">No referred students found.</div>
   </div>
 
   <div class="card" id="unassignedCard" style="display:none">
     <h1>Unassigned Registrations (Super Admin)</h1>
-    <div class="sub">Inka reference email kisi bhi Associate/Reference se match nahi hua — manually assign karein. Agar baad mein pata chale ki student galat institute/tenant ke under register hua tha, pehle sahi Institute select karein — Associate/Reference list usi institute ke hisaab se reload ho jayegi.</div>
+    <div class="sub">Students whose reference email did not match any associate or reference. Choose the institute first, then assign.</div>
     <table>
       <thead><tr><th>Name</th><th>Phone</th><th>Ref Email</th><th>Institute (Tenant)</th><th>Assign To</th></tr></thead>
       <tbody id="unassignedRows"></tbody>
@@ -118,6 +123,7 @@ input,select{width:100%;padding:8px 10px;border:1px solid var(--bd);border-radiu
 
 <script>
 let currentStudentId = null;
+function esc(v){return String(v==null?'':v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
 let csrfToken = null;
 async function api(method, url, body){
   const headers = {'Content-Type':'application/json'};
@@ -150,21 +156,41 @@ async function doLogout(){
   window.location.href = '/';
 }
 
+let _rcRows = [];
+function rcFiltered(){
+  const q = (document.getElementById('rc-q').value||'').toLowerCase().trim(), st = document.getElementById('rc-stage').value;
+  return _rcRows.filter(s => (!st || (s.registration_stage||'')===st) && (!q || [s.name,s.mobile,s.email].join(' ').toLowerCase().includes(q)));
+}
+function rcExport(){
+  const rows = rcFiltered(); if(!rows.length){ alert('No data to export'); return; }
+  const cell = v => '"'+String(v==null?'':v).replace(/"/g,'""')+'"';
+  const csv = [['Name','Phone','Email','Referred Via','Stage'].map(cell).join(',')].concat(rows.map(s=>[s.name,s.mobile,s.email,s.referred_type,s.registration_stage].map(cell).join(','))).join('\r\n');
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['\ufeff'+csv],{type:'text/csv'})); a.download = 'referred_students.csv'; a.click();
+}
 async function loadRows(){
-  const rows = await api('GET','/api/referred-students');
+  _rcRows = await api('GET','/api/referred-students') || [];
+  const sel = document.getElementById('rc-stage'), cur = sel.value;
+  sel.innerHTML = '<option value="">All stages</option>' + Array.from(new Set(_rcRows.map(s=>s.registration_stage).filter(Boolean))).sort().map(x=>'<option>'+esc(x)+'</option>').join('');
+  sel.value = cur;
+  renderRows();
+}
+function renderRows(){
+  const rows = rcFiltered();
   const tbody = document.getElementById('rows');
   tbody.innerHTML = '';
   document.getElementById('empty').classList.toggle('hidden', rows.length>0);
   rows.forEach(s=>{
     const tr = document.createElement('tr');
     const badgeClass = s.referred_type==='associate' ? 'b-associate' : (s.referred_type==='reference' ? 'b-reference' : 'b-unassigned');
-    tr.innerHTML = `<td>${s.name||''}</td><td>${s.mobile||''}</td><td>${s.email||''}</td>
-      <td><span class="badge ${badgeClass}">${s.referred_type||'—'}</span></td>
-      <td>${s.registration_stage||''}</td>
+    tr.innerHTML = `<td>${esc(s.name)}</td><td>${esc(s.mobile)}</td><td>${esc(s.email)}</td>
+      <td><span class="badge ${badgeClass}">${esc(s.referred_type||'—')}</span></td>
+      <td>${esc(s.registration_stage)}</td>
       <td>
-        <button class="btn" onclick='openStages(${s.id}, ${JSON.stringify(s.name)})'>PhD Stages</button>
-        <button class="btn primary" onclick='openFee(${s.id}, ${JSON.stringify(s.name)})'>Fee Entry</button>
+        <button class="btn" data-act="stages">PhD Stages</button>
+        <button class="btn primary" data-act="fee">Fee Entry</button>
       </td>`;
+    tr.querySelector('[data-act="stages"]').addEventListener('click', ()=>openStages(s.id, s.name||''));
+    tr.querySelector('[data-act="fee"]').addEventListener('click', ()=>openFee(s.id, s.name||''));
     tbody.appendChild(tr);
   });
 }
@@ -177,10 +203,10 @@ async function loadUnassigned(){
     document.getElementById('unassignedCard').style.display = '';
     const tbody = document.getElementById('unassignedRows');
     tbody.innerHTML = '';
-    const tenantOptions = allTenants.map(t=>`<option value="${t.id}">${t.name||('Tenant #'+t.id)}</option>`).join('');
+    const tenantOptions = allTenants.map(t=>`<option value="${esc(t.id)}">${esc(t.name||('Tenant #'+t.id))}</option>`).join('');
     rows.forEach(s=>{
       const tr = document.createElement('tr');
-      tr.innerHTML = `<td>${s.name||''}</td><td>${s.mobile||''}</td><td>${s.ref_email||''}</td>
+      tr.innerHTML = `<td>${esc(s.name)}</td><td>${esc(s.mobile)}</td><td>${esc(s.ref_email)}</td>
         <td>
           <select id="assign-tenant-${s.id}" onchange="loadCandidatesForRow(${s.id})">${tenantOptions}</select>
         </td>
@@ -208,8 +234,8 @@ async function loadCandidatesForRow(sid){
     const data = await api('GET', `/api/unassigned-students/candidates?tenant_id=${tid}`);
     const list = rtype === 'associate' ? data.associates : data.references;
     idSel.innerHTML = list.length
-      ? list.map(x=>`<option value="${x.id}">${x.name||('#'+x.id)}${x.phone?' — '+x.phone:''}</option>`).join('')
-      : '<option value="">Is institute mein koi nahi mila</option>';
+      ? list.map(x=>`<option value="${esc(x.id)}">${esc(x.name||('#'+x.id))}${x.phone?' — '+esc(x.phone):''}</option>`).join('')
+      : '<option value="">No associates or references in this institute</option>';
   }catch(e){
     idSel.innerHTML = '<option value="">Load fail</option>';
   }
@@ -218,7 +244,7 @@ async function assignStudent(sid){
   const rtype = document.getElementById('assign-type-'+sid).value;
   const rid = document.getElementById('assign-id-'+sid).value;
   const tid = document.getElementById('assign-tenant-'+sid).value;
-  if(!rid){ alert('Pehle Associate/Reference select karein'); return; }
+  if(!rid){ alert('Select an associate or reference first'); return; }
   try{
     await api('POST', `/api/unassigned-students/${sid}/assign`, {referred_type: rtype, referred_id: parseInt(rid), tenant_id: parseInt(tid)});
     await loadUnassigned(); await loadRows();
@@ -235,7 +261,7 @@ async function openStages(sid, name){
   box.innerHTML = '';
   stages.forEach(st=>{
     const row = document.createElement('div'); row.className='stage-row';
-    row.innerHTML = `<div style="flex:1;font-weight:700;font-size:13px">${st.stage_order}. ${st.stage_name}</div>
+    row.innerHTML = `<div style="flex:1;font-weight:700;font-size:13px">${esc(st.stage_order)}. ${esc(st.stage_name)}</div>
       <select id="stage-status-${st.id}">
         <option ${st.status==='Pending'?'selected':''}>Pending</option>
         <option ${st.status==='In Progress'?'selected':''}>In Progress</option>
@@ -268,7 +294,7 @@ async function loadProgressReports(sid){
     box.innerHTML = '';
     reports.forEach(r=>{
       const row = document.createElement('div'); row.className='stage-row';
-      row.innerHTML = `<div style="flex:1;font-weight:700;font-size:13px">Progress Report ${r.report_no}</div>
+      row.innerHTML = `<div style="flex:1;font-weight:700;font-size:13px">Progress Report ${esc(r.report_no)}</div>
         <select id="report-status-${r.id}">
           <option ${r.status==='Pending'?'selected':''}>Pending</option>
           <option ${r.status==='In Progress'?'selected':''}>In Progress</option>
@@ -277,9 +303,9 @@ async function loadProgressReports(sid){
         <button class="btn" onclick="saveReport(${sid}, ${r.id})">Save</button>`;
       box.appendChild(row);
     });
-    if(!reports.length){ box.innerHTML = '<div class="sub" style="margin:0">Koi progress report record nahi mila.</div>'; }
+    if(!reports.length){ box.innerHTML = '<div class="sub" style="margin:0">No progress reports found.</div>'; }
   }catch(e){
-    box.innerHTML = '<div class="sub" style="margin:0">Progress reports load nahi ho paye: '+e.message+'</div>';
+    box.innerHTML = '<div class="sub" style="margin:0">Could not load progress reports: '+esc(e.message)+'</div>';
   }
 }
 async function saveReport(sid, reportId){
@@ -307,25 +333,27 @@ async function loadExtension(sid){
     }
     let details = '';
     if(status !== 'Not Requested'){
-      details += s.extension_duration_months ? '<div class="sub" style="margin:4px 0 0"><b>Duration requested:</b> '+s.extension_duration_months+' month(s)</div>' : '';
-      details += s.extension_reason ? '<div class="sub" style="margin:4px 0 0"><b>Reason:</b> '+s.extension_reason+'</div>' : '';
-      details += s.extension_document_path ? '<div style="margin:6px 0 0"><a class="btn" style="display:inline-block" href="/api/student/extension-document/'+sid+'" target="_blank">Download supporting document'+(s.extension_document_name ? ' — '+s.extension_document_name : '')+'</a></div>' : '<div class="sub" style="margin:4px 0 0">Koi document attach nahi ki gayi.</div>';
+      details += s.extension_duration_months ? '<div class="sub" style="margin:4px 0 0"><b>Duration requested:</b> '+esc(s.extension_duration_months)+' month(s)</div>' : '';
+      details += s.extension_reason ? '<div class="sub" style="margin:4px 0 0"><b>Reason:</b> '+esc(s.extension_reason)+'</div>' : '';
+      details += s.extension_document_path ? '<div style="margin:6px 0 0"><a class="btn" style="display:inline-block" href="/api/student/extension-document/'+esc(sid)+'" target="_blank">Download supporting document'+(s.extension_document_name ? ' — '+esc(s.extension_document_name) : '')+'</a></div>' : '<div class="sub" style="margin:4px 0 0">No document attached.</div>';
     }
     box.innerHTML = `<div class="ext-box">
-      <div class="ext-status">${status}</div>
+      <div class="ext-status">${esc(status)}</div>
       ${details}
-      ${s.extension_remarks ? '<div class="sub" style="margin:6px 0 0">'+s.extension_remarks+'</div>' : ''}
+      ${s.extension_remarks ? '<div class="sub" style="margin:6px 0 0">'+esc(s.extension_remarks)+'</div>' : ''}
       ${actions}
     </div>`;
   }catch(e){
-    box.innerHTML = '<div class="sub" style="margin:0">Extension status load nahi ho paya: '+e.message+'</div>';
+    box.innerHTML = '<div class="sub" style="margin:0">Could not load extension status: '+esc(e.message)+'</div>';
   }
 }
 async function decideExtension(sid, decision){
   try{
-    await api('PUT', `/api/students/${sid}/extension`, {status: decision});
+    let remarks = '';
+    if(decision === 'Rejected'){ remarks = prompt('Reason for rejection (shown to the student):', ''); if(remarks === null) return; }
+    await api('PUT', `/api/students/${sid}/extension`, {status: decision, remarks});
     document.getElementById('sm-msg').className='msg ok';
-    document.getElementById('sm-msg').textContent = 'Extension ' + decision.toLowerCase() + ' kar di gayi!';
+    document.getElementById('sm-msg').textContent = 'Extension ' + decision.toLowerCase() + '.';
     await loadExtension(sid);
     await loadRows();
   }catch(e){
@@ -351,8 +379,8 @@ async function saveFee(){
       pay_date: document.getElementById('fm-date').value || null,
       remarks: document.getElementById('fm-remarks').value,
     };
-    await api('POST', `/api/students/${currentStudentId}/referral-fee`, payload);
-    document.getElementById('fm-msg').className='msg ok'; document.getElementById('fm-msg').textContent='Fee saved!';
+    const res = await api('POST', `/api/students/${currentStudentId}/referral-fee`, payload);
+    document.getElementById('fm-msg').className='msg ok'; document.getElementById('fm-msg').textContent='Fee saved!' + (res.receipt_no ? ' Receipt No: '+res.receipt_no : '');
     await loadRows();
   }catch(e){
     document.getElementById('fm-msg').className='msg err'; document.getElementById('fm-msg').textContent=e.message;
@@ -370,6 +398,10 @@ async function saveFee(){
   }
   await loadUnassigned();
 })();
+
+document.getElementById('rc-q').addEventListener('input', renderRows);
+document.getElementById('rc-stage').addEventListener('change', renderRows);
+document.getElementById('rc-csv').addEventListener('click', rcExport);
 </script>
 </body>
 </html>
