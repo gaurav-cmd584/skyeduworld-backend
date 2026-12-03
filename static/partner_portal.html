@@ -88,10 +88,11 @@ table{width:100%;border-collapse:collapse;font-size:13px}th{text-align:left;font
       </div>
     </div>
     <div class="card">
-      <div class="tabs"><div class="tab on" data-t="students" onclick="showTab('students')">Students</div><div class="tab" data-t="commission" onclick="showTab('commission')">Commission</div><div class="tab" data-t="payouts" onclick="showTab('payouts')">Payouts</div></div>
+      <div class="tabs"><div class="tab on" data-t="students" onclick="showTab('students')">Students</div><div class="tab" data-t="commission" onclick="showTab('commission')">Commission</div><div class="tab" data-t="payouts" onclick="showTab('payouts')">Payouts</div><div class="tab hidden" data-t="khata" id="tab-btn-khata" onclick="showTab('khata')">Account Statement</div></div>
       <div class="tw" id="tab-students"></div>
       <div class="tw hidden" id="tab-commission"></div>
       <div class="tw hidden" id="tab-payouts"></div>
+      <div class="tw hidden" id="tab-khata"></div>
     </div>
   </div>
 </div>
@@ -135,9 +136,19 @@ async function load(){
   var q=document.getElementById('qr');if(typeof qrcode==='function'){var qq=qrcode(0,'M');qq.addData(ME.link);qq.make();q.innerHTML=qq.createSvgTag({cellSize:4,margin:2,scalable:true});}
   document.getElementById('tab-students').innerHTML=ME.students.length?'<table><tr><th>Student</th><th>Course</th><th>University</th><th>Status</th><th>Registered</th></tr>'+ME.students.map(function(r){var st=r.status==='Draft'?'Registered':(r.status||'—');return '<tr><td><b>'+esc(r.name)+'</b></td><td>'+esc(r.course||'—')+'</td><td>'+esc(r.university||'—')+'</td><td><span class="pill '+(st==='Active'?'ok':'')+'">'+esc(st)+'</span></td><td>'+fdate(r.created_at)+'</td></tr>';}).join('')+'</table>':'<div class="empty">No students yet. Share your referral link to get started.</div>';
   document.getElementById('tab-commission').innerHTML=ME.commission.length?'<table><tr><th>Student</th><th>Details</th><th>Date</th><th class="num">Commission</th><th class="num">Received</th><th class="num">Pending</th><th>Status</th></tr>'+ME.commission.map(function(r){var p=Math.max(Number(r.amount||0)-Number(r.paid_amount||0),0);return '<tr><td>'+esc(r.student||'—')+'</td><td>'+esc(r.detail||'')+'</td><td>'+fdate(r.pay_date)+'</td><td class="num">'+inr(r.amount)+'</td><td class="num">'+inr(r.paid_amount)+'</td><td class="num">'+inr(p)+'</td><td><span class="pill '+(p>0?'warn':'ok')+'">'+(p>0?'Pending':'Paid')+'</span></td></tr>';}).join('')+'</table>':'<div class="empty">No commission entries yet.</div>';
+  renderKhata(ME.khata);
   document.getElementById('tab-payouts').innerHTML=ME.payouts.length?'<table><tr><th>Date</th><th>Mode</th><th>Remarks</th><th class="num">Amount</th></tr>'+ME.payouts.map(function(r){return '<tr><td>'+fdate(r.pay_date)+'</td><td>'+esc(r.pay_mode||'—')+'</td><td>'+esc(r.remarks||'')+'</td><td class="num">'+inr(r.amount)+'</td></tr>';}).join('')+'</table>':'<div class="empty">No payouts recorded yet.</div>';
 }
-function showTab(t){document.querySelectorAll('.tab').forEach(function(x){x.classList.toggle('on',x.dataset.t===t);});['students','commission','payouts'].forEach(function(k){document.getElementById('tab-'+k).classList.toggle('hidden',k!==t);});}
+function renderKhata(k){
+  var btn=document.getElementById('tab-btn-khata');if(!k){btn.classList.add('hidden');return;}btn.classList.remove('hidden');
+  var sm=k.summary||{},bal=Number(sm.balance||0);
+  var h='<div style="display:flex;gap:10px;flex-wrap:wrap;margin:4px 0 12px">'+[['Commission',inr(sm.commission)],['Paid to you',inr(sm.paid)],['Advance',inr(sm.advance)],[bal>=0?'Balance due to you':'Advance with you',inr(Math.abs(bal))]].map(function(x){return '<div class="stat"><div class="l">'+x[0]+'</div><div class="v" style="font-size:16px">'+x[1]+'</div></div>';}).join('')+'</div>';
+  h+=(k.lines||[]).length?'<table><tr><th>Date</th><th>Type</th><th>Particulars</th><th class="num">Commission</th><th class="num">Paid</th><th class="num">Balance</th></tr>'+k.lines.map(function(l){return '<tr><td>'+fdate(l.date)+'</td><td>'+esc(l.type)+'</td><td>'+esc(l.particulars||'')+(l.ref?' <span style="color:var(--slate)">('+esc(l.ref)+')</span>':'')+'</td><td class="num">'+(Number(l.debit)?inr(l.debit):'')+'</td><td class="num">'+(Number(l.credit)?inr(l.credit):'')+'</td><td class="num"><b>'+inr(l.balance)+'</b></td></tr>';}).join('')+'</table>':'<div class="empty">No entries yet.</div>';
+  if((k.university_paid||[]).length)h+='<h4 style="margin:18px 0 6px">University fees paid through you</h4><table><tr><th>Date</th><th>Student</th><th>Details</th><th class="num">Amount</th></tr>'+k.university_paid.map(function(r){return '<tr><td>'+fdate(r.date)+'</td><td>'+esc(r.student||'')+'</td><td>'+esc(r.detail||'')+'</td><td class="num">'+inr(r.amount)+'</td></tr>';}).join('')+'</table>';
+  if((k.open_university||[]).length)h+='<h4 style="margin:18px 0 6px">University fees still to be paid</h4><table><tr><th>Student</th><th>Fee</th><th>Due</th><th class="num">Balance</th></tr>'+k.open_university.map(function(r){return '<tr><td>'+esc(r.student||'')+'</td><td>'+esc((r.university||'')+' - '+(r.fee_type||''))+'</td><td>'+fdate(r.due_date)+'</td><td class="num">'+inr(r.balance)+'</td></tr>';}).join('')+'</table>';
+  document.getElementById('tab-khata').innerHTML=h;
+}
+function showTab(t){document.querySelectorAll('.tab').forEach(function(x){x.classList.toggle('on',x.dataset.t===t);});['students','commission','payouts','khata'].forEach(function(k){document.getElementById('tab-'+k).classList.toggle('hidden',k!==t);});}
 function copyLink(){var i=document.getElementById('ref-link');i.select();try{navigator.clipboard.writeText(i.value);}catch(e){document.execCommand('copy');}var b=event.target;b.textContent='Copied';setTimeout(function(){b.textContent='Copy';},1500);}
 function downloadQr(){
   var svg=document.querySelector('#qr svg');if(!svg)return;var xml=new XMLSerializer().serializeToString(svg);var img=new Image();

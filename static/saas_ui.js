@@ -1,0 +1,482 @@
+/* saas_ui.js - subscription, branding, security, calendar, duplicate alert and balance fixes.
+   Loaded after the main script in index.html; it extends existing functions by wrapping them. */
+(function(){
+'use strict';
+var $=function(id){return document.getElementById(id);};
+var MOD_NAV={leads:['leads'],accounts:['accounts','expenses','wallets'],khata:['khata'],commission:['associates','references'],partner_portal:['partners'],
+  upi:['payverify'],reminders:['reminders'],documents:['docs-issued','docs-uploaded'],phd:['guides','phdext'],reports:['reports'],calendar:['calendar']};
+function hasMod(m){var u=currentUser||{};return !u.modules||u.modules.indexOf(m)!==-1;}
+function isOwner(){return isSA()&&!(currentUser&&currentUser.impersonating);}
+function inr(n){return '₹'+(Number(n)||0).toLocaleString('en-IN',{maximumFractionDigits:2});}
+function d10(x){return String(x||'').slice(0,10);}
+function el(html){var t=document.createElement('div');t.innerHTML=html.trim();return t.firstChild;}
+function modal(id,title,body,footer,width){
+  var m=$(id);if(m)m.remove();
+  m=el('<div class="modal-bg" id="'+id+'"><div class="modal" style="max-width:'+(width||620)+'px"><div class="modal-hd"><div class="modal-title">'+title+'</div><button class="mcls" onclick="closeM(\''+id+'\')">&#10005;</button></div><div class="sx-body">'+body+'</div>'+(footer?'<div class="form-footer">'+footer+'</div>':'')+'</div></div>');
+  document.body.appendChild(m);openM(id);return m;
+}
+
+/* ------------------------------------------------------------------ styles */
+document.head.appendChild(el('<style>'+
+'.sx-body{padding:16px 18px;max-height:72vh;overflow:auto}'+
+'.sx-banner{display:flex;gap:10px;align-items:center;padding:10px 14px;border-radius:10px;margin-bottom:14px;font-size:13px;font-weight:600}'+
+'.sx-banner .btn{margin-left:auto}.sx-red{background:#FFF1F2;color:#9F1239;border:1px solid #FECDD3}.sx-gold{background:#FFFBEB;color:#92400E;border:1px solid #FDE68A}.sx-blue{background:#EFF6FF;color:#1E40AF;border:1px solid #BFDBFE}'+
+'.sx-meter{height:7px;background:var(--slate-lt,#F1F5F9);border-radius:99px;overflow:hidden;margin-top:4px}.sx-meter>div{height:100%;background:var(--sky);border-radius:99px}'+
+'.sx-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}.sx-k{font-size:11px;color:var(--slate);text-transform:uppercase;letter-spacing:.03em}.sx-v{font-size:15px;font-weight:700;color:var(--ink)}'+
+'.sx-chips{display:flex;flex-wrap:wrap;gap:6px}.sx-chip{font-size:11.5px;padding:3px 9px;border-radius:99px;background:var(--slate-lt,#F1F5F9);color:var(--slate)}.sx-chip.on{background:#ECFDF5;color:#047857}'+
+'.sx-mods{display:grid;grid-template-columns:1fr 1fr;gap:6px;font-size:12.5px}.sx-step{display:flex;gap:10px;align-items:center;padding:10px 12px;border:1px solid var(--bd);border-radius:10px;margin-bottom:8px}'+
+'.sx-step .ok{width:22px;height:22px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:12px;background:var(--slate-lt,#F1F5F9);color:var(--slate)}.sx-step.done .ok{background:#10B981;color:#fff}'+
+'.sx-step .btn{margin-left:auto}.sx-dup{margin:0 0 12px;padding:10px 14px;border-radius:10px;background:#FFFBEB;border:1px solid #FDE68A;font-size:12.5px;color:#92400E}'+
+'.sx-dup a{color:var(--sky);font-weight:700;cursor:pointer}.sx-otp{letter-spacing:8px;font-size:22px;text-align:center;font-weight:700}'+
+'.cal-hd{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid var(--bd)}.cal-hd .cal-m{font-size:16px;font-weight:700;min-width:160px}'+
+'.cal-grid{display:grid;grid-template-columns:repeat(7,1fr);border-left:1px solid var(--bd)}.cal-dow{font-size:11px;font-weight:700;color:var(--slate);padding:6px 8px;border-right:1px solid var(--bd);border-bottom:1px solid var(--bd);background:var(--slate-lt,#F8FAFC)}'+
+'.cal-day{min-height:104px;border-right:1px solid var(--bd);border-bottom:1px solid var(--bd);padding:4px 5px;cursor:pointer;overflow:hidden}.cal-day:hover{background:#F8FAFC}.cal-day.out{background:#FAFAFA;color:#CBD5E1}.cal-day.today .cal-n{background:var(--sky);color:#fff}'+
+'.cal-day.sel{outline:2px solid var(--sky);outline-offset:-2px}.cal-n{display:inline-block;font-size:11.5px;font-weight:700;min-width:22px;text-align:center;border-radius:99px;padding:1px 4px}'+
+'.cal-ev{font-size:10.5px;padding:2px 5px;border-radius:4px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border-left:3px solid}'+
+'.cal-followup{background:#EFF6FF;border-color:#3B82F6;color:#1E3A8A}.cal-lead{background:#F5F3FF;border-color:#8B5CF6;color:#4C1D95}.cal-fee{background:#ECFDF5;border-color:#10B981;color:#064E3B}.cal-university{background:#FFF7ED;border-color:#F97316;color:#7C2D12}'+
+'.cal-more{font-size:10.5px;color:var(--slate);margin-top:2px}.cal-list .cal-ev{font-size:12.5px;padding:8px 10px;white-space:normal;margin:0 0 6px;cursor:pointer}'+
+'.cal-legend{display:flex;gap:10px;flex-wrap:wrap;font-size:12px}.cal-legend label{display:flex;gap:5px;align-items:center;cursor:pointer}'+
+'@media(max-width:700px){.cal-day{min-height:62px}.cal-ev{display:none}.cal-day.has::after{content:"";display:block;width:6px;height:6px;border-radius:50%;background:var(--sky);margin:4px auto}}'+
+'</style>'));
+
+/* ------------------------------------------------------------------ skip background calls to modules outside the plan */
+var MOD_API={leads:['/leads','/analytics/funnel'],accounts:['/accounts','/expenses','/health','/wallets','/balance'],khata:['/parties','/party-payments','/universities/bulk-payment','/universities/open-fees'],
+  commission:['/associates','/references'],partner_portal:['/partners'],upi:['/payment-requests'],reminders:['/reminders','/email-log'],reports:['/reports'],calendar:['/calendar']};
+function blockedMod(path){if(!currentUser||!currentUser.modules||isSA())return null;var p=String(path||'').split('?')[0];
+  for(var m in MOD_API){if(MOD_API[m].some(function(x){return p===x||p.indexOf(x+'/')===0||p.indexOf(x+'?')===0;}))return hasMod(m)?null:m;}return null;}
+var _apiS=api;
+api=async function(method,path){if(method==='GET'&&blockedMod(path))return /count|overview|summary|pnl|check/.test(path)?{}:[];return _apiS.apply(this,arguments);};
+
+/* ------------------------------------------------------------------ friendlier messages */
+var _toast=toast,_lastPlanMsg=0;
+toast=function(msg,type){
+  msg=String(msg||'');
+  if(/not included in your plan/.test(msg)){if(Date.now()-_lastPlanMsg<8000)return;_lastPlanMsg=Date.now();}
+  msg=msg.replace('Please contact Sky Eduworld to renew.','Renew it from Settings › My Subscription.');
+  return _toast.call(this,msg,type);
+};
+
+/* ------------------------------------------------------------------ login: client code + two-step code */
+var _loginWired=false;
+function wireLogin(){
+  if(_loginWired||!$('l-user'))return;_loginWired=true;
+  var params=new URLSearchParams(location.search),code=params.get('c')||'';
+  try{if(!code)code=localStorage.getItem('sx_client_code')||'';}catch(e){}
+  var lbl=$('l-user').previousElementSibling;if(lbl)lbl.textContent='Username';
+  $('l-user').setAttribute('placeholder','Username');
+  var wrap=el('<div><label class="lbl">Client Code <span class="tip" data-tip="Your institute code, given by your software provider. Leave blank for the main account.">i</span></label><input class="inp" type="text" id="l-code" autocomplete="organization" style="text-transform:uppercase"></div>');
+  lbl.parentNode.insertBefore(wrap,lbl);
+  $('l-code').value=code;
+  $('l-code').addEventListener('keydown',function(e){if(e.key==='Enter')$('l-user').focus();});
+  var otp=el('<div id="l-otp-wrap" style="display:none"><label class="lbl">Sign-in code <span class="cm" id="l-otp-to" style="font-weight:400"></span></label><input class="inp sx-otp" id="l-otp" inputmode="numeric" maxlength="6" autocomplete="one-time-code"><button class="btn-login" id="l-otp-btn" onclick="verifyLoginOtp()">Verify &#8594;</button><p style="text-align:center;margin-top:8px;font-size:12px"><a href="#" onclick="cancelLoginOtp();return false" style="color:#1A6CF6">Back to sign in</a></p></div>');
+  $('l-btn').parentNode.insertBefore(otp,$('l-btn').nextSibling);
+  $('l-otp').addEventListener('keydown',function(e){if(e.key==='Enter')verifyLoginOtp();});
+  if(code)loadLoginBrand(code);
+}
+async function loadLoginBrand(code){
+  try{var r=await fetch('/api/public/branding?c='+encodeURIComponent(code));var b=await r.json();if(!b||!b.name)return;
+    var h=document.querySelector('.l-logo h1');if(h)h.textContent=b.name;document.title=b.name;
+    if(b.logo_url){var ic=document.querySelector('.l-icon');if(ic)ic.innerHTML='<img src="'+escH(b.logo_url)+'" style="width:100%;height:100%;object-fit:contain;border-radius:inherit" alt="">';}
+    if(b.brand_color)setBrandColor(b.brand_color);
+  }catch(e){}
+}
+var _otpToken=null;
+function loginView(step){
+  ['l-code','l-user','l-pass'].forEach(function(id){var x=$(id);if(x){x.style.display=step==='otp'?'none':'';var l=x.previousElementSibling;if(l&&l.classList.contains('lbl'))l.style.display=step==='otp'?'none':'';}});
+  var lc=$('l-code');if(lc&&lc.parentNode)lc.parentNode.style.display=step==='otp'?'none':'';
+  $('l-btn').style.display=step==='otp'?'none':'';$('l-otp-wrap').style.display=step==='otp'?'':'none';
+}
+window.cancelLoginOtp=function(){_otpToken=null;loginView('pass');};
+async function finishLogin(data){
+  currentUser=data.user;csrfToken=data.csrf_token||null;
+  Object.keys(localStorage).filter(function(k){return k.startsWith('user_perms_');}).forEach(function(k){localStorage.removeItem(k);});
+  $('sb-av').textContent=ini(currentUser.full_name);$('sb-name').textContent=currentUser.full_name;$('sb-role').textContent=currentUser.role;
+  var cpw=$('cp-whoami');if(cpw)cpw.textContent='Signed in as '+currentUser.full_name+' ('+currentUser.role+', username: '+currentUser.username+')';
+  applyTenantBrand();showSubscriptionNotice();applyPermsPhase2();
+  $('login-screen').style.display='none';$('app').style.display='block';
+  if($('l-otp'))$('l-otp').value='';loginView('pass');
+  await initApp();await preloadPeopleForReports();
+}
+doLogin=async function(){
+  var code=($('l-code')&&$('l-code').value||'').trim(),u=$('l-user').value.trim(),p=$('l-pass').value;
+  var err=$('l-err');err.style.display='none';
+  var btn=$('l-btn');btn.disabled=true;btn.textContent='Signing in…';
+  var r,data={};
+  try{r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client_code:code,username:u,password:p})});data=await r.json().catch(function(){return {};});}
+  catch(e){r={ok:false};data={error:'Could not reach the server. Check your internet connection.'};}
+  btn.disabled=false;btn.textContent='Login to Console →';
+  if(!r.ok){err.textContent=data.error||'Incorrect username or password';err.style.display='block';return;}
+  try{localStorage.setItem('sx_client_code',code);}catch(e){}
+  if(data.otp_required){_otpToken=data.otp_token;$('l-otp-to').textContent=data.sent_to?'(sent to '+data.sent_to+')':'';loginView('otp');setTimeout(function(){$('l-otp').focus();},50);return;}
+  await finishLogin(data);
+};
+window.verifyLoginOtp=async function(){
+  var err=$('l-err');err.style.display='none';var b=$('l-otp-btn');b.disabled=true;
+  var r=await fetch('/api/login/verify-otp',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({otp_token:_otpToken,code:$('l-otp').value})});
+  var data=await r.json().catch(function(){return {};});b.disabled=false;
+  if(!r.ok){err.textContent=data.error||'Incorrect code';err.style.display='block';if(r.status!==401||/expired|again/.test(data.error||''))cancelLoginOtp();return;}
+  await finishLogin(data);
+};
+var _logout=doLogout;doLogout=async function(){await _logout.apply(this,arguments);removeBanners();_afterDone=null;setBrandColor(null);};
+
+/* ------------------------------------------------------------------ branding, modules, banners */
+var _origSky=null;
+function setBrandColor(c){
+  var root=document.documentElement;
+  if(_origSky===null)_origSky=getComputedStyle(root).getPropertyValue('--sky');
+  if(!c){root.style.removeProperty('--sky');root.style.removeProperty('--sky-dk');return;}
+  root.style.setProperty('--sky',c);root.style.setProperty('--sky-dk',c);
+}
+function applyModules(){
+  if(!currentUser)return;
+  Object.keys(MOD_NAV).forEach(function(m){
+    var on=hasMod(m);
+    MOD_NAV[m].forEach(function(view){
+      document.querySelectorAll('.nv[onclick*="nav(\''+view+'\'"]').forEach(function(b){if(!on){b.style.display='none';b.dataset.modOff='1';}else if(b.dataset.modOff){b.style.display='';delete b.dataset.modOff;}});
+    });
+  });
+  var ft=$('nav-feetypes');
+}
+function removeBanners(){var b=$('sx-banners');if(b)b.innerHTML='';}
+function renderBanners(){
+  var host=$('sx-banners');
+  if(!host){var main=$('view-dashboard');if(!main)return;host=el('<div id="sx-banners"></div>');main.parentNode.insertBefore(host,main.parentNode.firstChild);}
+  var u=currentUser||{},h='';
+  if(!isOwner()&&u.expired)h+='<div class="sx-banner sx-red">Your subscription has expired. You can view your data, but changes are paused until you renew.<button class="btn btn-p btn-sm" onclick="openMySubscription()">Renew now</button></div>';
+  else if(!isOwner()&&u.trial_days_left!==null&&u.trial_days_left!==undefined)h+='<div class="sx-banner sx-gold">Free trial: '+Math.max(u.trial_days_left,0)+' day(s) left.<button class="btn btn-g btn-sm" onclick="openMySubscription()">View plans</button></div>';
+  else if(!isOwner()&&u.unpaid_invoices&&isAdm())h+='<div class="sx-banner sx-blue">You have '+u.unpaid_invoices+' unpaid subscription invoice(s).<button class="btn btn-g btn-sm" onclick="openMySubscription()">Open</button></div>';
+  host.innerHTML=h;
+}
+showSubscriptionNotice=function(){
+  if(!currentUser||isSA())return;var d=currentUser.subscription_days_left;
+  if(d!==null&&d!==undefined&&d>=0&&d<=7&&!currentUser.expired)toast('Your subscription ends in '+d+' day(s). Renew it from Settings › My Subscription.','er');
+};
+var _brand=applyTenantBrand;
+applyTenantBrand=function(){
+  _brand.apply(this,arguments);
+  var u=currentUser||{};
+  setBrandColor(u.brand_color||null);
+  var logo=u.tenant&&u.tenant.logo_url,ic=document.querySelector('.sb-icon');
+  if(ic){if(!ic.dataset.orig)ic.dataset.orig=ic.innerHTML;ic.innerHTML=logo?'<img src="'+escH(logo)+'" alt="" style="width:100%;height:100%;object-fit:contain;border-radius:inherit">':ic.dataset.orig;}
+  document.title=(tenantName()||'Management System')+' · Management System';
+  applyModules();renderBanners();afterLogin();
+};
+var _ap=applyPermsPhase2;applyPermsPhase2=function(){_ap.apply(this,arguments);applyModules();};
+
+var _afterDone=null,_idleTimer=null;
+function afterLogin(){
+  var u=currentUser;if(!u||_afterDone===u.id+'|'+u.tenant_id)return;_afterDone=u.id+'|'+u.tenant_id;
+  setTimeout(function(){
+    if(u.terms_required)showTerms();
+    else if(u.needs_onboarding&&!u.impersonating)openOnboarding();
+  },600);
+  setupIdle(u.idle_timeout_min||0);
+  try{if(sessionStorage.getItem('sx_daily')!==new Date().toDateString()){sessionStorage.setItem('sx_daily',new Date().toDateString());api('POST','/subscription/daily',{});}}catch(e){}
+}
+function setupIdle(mins){
+  ['mousemove','keydown','click','touchstart','scroll'].forEach(function(ev){document.removeEventListener(ev,bump,true);});
+  if(_idleTimer){clearTimeout(_idleTimer);_idleTimer=null;}
+  if(!mins||isSA())return;
+  function bump(){if(_idleTimer)clearTimeout(_idleTimer);_idleTimer=setTimeout(async function(){await doLogout();var e=$('l-err');if(e){e.textContent='You were signed out after '+mins+' minutes of inactivity.';e.style.display='block';}},mins*60000);}
+  window._sxBump=bump;
+  ['mousemove','keydown','click','touchstart','scroll'].forEach(function(ev){document.addEventListener(ev,bump,true);});bump();
+}
+function bump(){if(window._sxBump)window._sxBump();}
+
+/* ------------------------------------------------------------------ terms + onboarding */
+async function showTerms(){
+  var t=await api('GET','/terms');if(!t||!t.text)return;
+  var m=modal('m-terms','Terms of Service','<div class="cm" style="margin-bottom:8px">From '+escH(t.by||'your software provider')+'</div><div style="white-space:pre-wrap;font-size:13px;line-height:1.6;border:1px solid var(--bd);border-radius:10px;padding:14px;max-height:50vh;overflow:auto">'+escH(t.text)+'</div><label class="chk" style="margin-top:12px"><input type="checkbox" id="terms-ok"> I have read and accept these terms</label>',
+    '<button class="btn btn-g" onclick="doLogout()">Sign out</button><button class="btn btn-p" onclick="acceptTerms()">Accept and continue</button>',640);
+  m.querySelector('.mcls').style.display='none';
+}
+window.acceptTerms=async function(){if(!$('terms-ok').checked){toast('Tick the box to accept the terms','er');return;}
+  var r=await api('POST','/terms',{});if(r&&r.success){currentUser.terms_required=false;closeM('m-terms');if(currentUser.needs_onboarding)openOnboarding();}};
+var STEP_GO={profile:function(){nav('settings',navBtn('settings'));},universities:function(){nav('universities',navBtn('universities'));},masters:function(){nav('masters',navBtn('masters'));},
+  staff:function(){nav('settings',navBtn('settings'));setTimeout(function(){openM('m-user');},300);},students:function(){nav('addstudent',navBtn('addstudent'));},payments:function(){nav('settings',navBtn('settings'));}};
+function navBtn(v){return document.querySelector('.nv[onclick*="nav(\''+v+'\'"]');}
+window.openOnboarding=async function(){
+  var s=await api('GET','/onboarding');if(!s)return;
+  var body='<p style="margin:0 0 12px;font-size:13.5px">Welcome! Complete these steps to set up your account. You can come back to this list from Settings.</p>'+
+    '<div class="sx-meter" style="margin-bottom:14px"><div style="width:'+Math.round(s.done*100/s.total)+'%"></div></div>'+
+    s.steps.map(function(x){return '<div class="sx-step'+(x.done?' done':'')+'"><span class="ok">'+(x.done?'&#10003;':'')+'</span><span>'+escH(x.title)+'</span><button class="btn btn-g btn-sm" onclick="closeM(\'m-onb\');onbGo(\''+x.key+'\')">'+(x.done?'Review':'Open')+'</button></div>';}).join('');
+  modal('m-onb','Set up your account ('+s.done+'/'+s.total+')',body,'<button class="btn btn-g" onclick="closeM(\'m-onb\')">Later</button><button class="btn btn-p" onclick="finishOnboarding()">Finish setup</button>',560);
+};
+window.onbGo=function(k){(STEP_GO[k]||function(){})();};
+window.finishOnboarding=async function(){var r=await api('POST','/onboarding',{});if(r&&r.success){currentUser.needs_onboarding=false;closeM('m-onb');toast('Setup complete','ok');}};
+
+/* ------------------------------------------------------------------ calendar */
+var CAL={y:0,m:0,sel:null,events:[],types:{followup:true,lead:true,fee:true,university:true}};
+var CAL_LBL={followup:'Follow-ups',lead:'Lead call-backs',fee:'Fee instalments due',university:'University fees to pay'};
+function iso(d){return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');}
+function buildCalendar(){
+  if($('view-calendar'))return;
+  var anchor=$('view-settings');if(!anchor)return;
+  var v=el('<div class="view" id="view-calendar"><div class="card"><div class="cal-hd"><button class="btn btn-g btn-sm" onclick="calMove(-1)" aria-label="Previous month">&#8249;</button><div class="cal-m" id="cal-title"></div><button class="btn btn-g btn-sm" onclick="calMove(1)" aria-label="Next month">&#8250;</button><button class="btn btn-g btn-sm" onclick="calMove(0)">Today</button><div class="cal-legend" id="cal-legend" style="margin-left:auto"></div></div><div class="cal-grid" id="cal-grid"></div></div><div class="card" style="margin-top:14px"><div class="card-hd"><div><div class="card-title" id="cal-day-title">Selected day</div><div class="card-sub">Click an entry to open it</div></div></div><div class="cal-list" id="cal-list" style="padding:14px 16px"></div></div></div>');
+  anchor.parentNode.insertBefore(v,anchor);
+  var fb=navBtn('followups');
+  if(fb&&!navBtn('calendar')){var b=el('<button class="nv" onclick="nav(\'calendar\',this)"><span class="ni"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/><path d="M8 14h.01M12 14h.01M16 14h.01M8 18h.01M12 18h.01"/></svg></span>Calendar</button>');fb.parentNode.insertBefore(b,fb);}
+  $('cal-legend').innerHTML=Object.keys(CAL_LBL).map(function(k){return '<label><input type="checkbox" '+(CAL.types[k]?'checked':'')+' onchange="calToggle(\''+k+'\',this.checked)"><span class="cal-ev cal-'+k+'" style="margin:0">'+CAL_LBL[k]+'</span></label>';}).join('');
+}
+window.calToggle=function(k,on){CAL.types[k]=on;renderCal();};
+window.calMove=function(n){if(!n){var t=new Date();CAL.y=t.getFullYear();CAL.m=t.getMonth();CAL.sel=iso(t);}else{CAL.m+=n;if(CAL.m<0){CAL.m=11;CAL.y--;}if(CAL.m>11){CAL.m=0;CAL.y++;}}loadCal();};
+async function loadCal(){
+  if(!CAL.y){var t=new Date();CAL.y=t.getFullYear();CAL.m=t.getMonth();CAL.sel=iso(t);}
+  var first=new Date(CAL.y,CAL.m,1),start=new Date(first);start.setDate(1-((first.getDay()+6)%7));
+  var end=new Date(start);end.setDate(start.getDate()+41);
+  $('cal-title').textContent=first.toLocaleDateString('en-IN',{month:'long',year:'numeric'});
+  $('cal-grid').innerHTML='<div style="grid-column:1/8;padding:30px;text-align:center" class="cm">Loading…</div>';
+  var r=await api('GET','/calendar?from='+iso(start)+'&to='+iso(end));
+  CAL.events=(r&&r.events)||[];CAL.start=start;renderCal();
+}
+function renderCal(){
+  var by={};CAL.events.forEach(function(e,i){e._i=i;if(!CAL.types[e.type])return;(by[e.date]=by[e.date]||[]).push(e);});
+  var h=['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map(function(d){return '<div class="cal-dow">'+d+'</div>';}).join(''),today=iso(new Date());
+  for(var i=0;i<42;i++){var d=new Date(CAL.start);d.setDate(CAL.start.getDate()+i);var k=iso(d),list=by[k]||[];
+    h+='<div class="cal-day'+(d.getMonth()!==CAL.m?' out':'')+(k===today?' today':'')+(k===CAL.sel?' sel':'')+(list.length?' has':'')+'" onclick="calSelect(\''+k+'\')"><span class="cal-n">'+d.getDate()+'</span>'+
+      list.slice(0,3).map(function(e){return '<div class="cal-ev cal-'+e.type+'" title="'+escH(e.title+' - '+e.detail)+'">'+escH(e.title)+'</div>';}).join('')+(list.length>3?'<div class="cal-more">+'+(list.length-3)+' more</div>':'')+'</div>';}
+  $('cal-grid').innerHTML=h;renderCalDay(by);
+}
+window.calSelect=function(k){CAL.sel=k;renderCal();};
+function renderCalDay(by){
+  var list=(by[CAL.sel]||[]);$('cal-day-title').textContent=CAL.sel?fmtDay(CAL.sel)+' · '+list.length+' item(s)':'Selected day';
+  $('cal-list').innerHTML=list.length?list.map(function(e){return '<div class="cal-ev cal-'+e.type+'" onclick="calOpen('+e._i+')"><b>'+escH(e.title)+'</b> <span style="opacity:.75">· '+escH(CAL_LBL[e.type])+'</span><br>'+escH(e.detail||'')+'</div>';}).join(''):'<div class="cm">Nothing scheduled.</div>';
+}
+window.calOpen=function(i){var e=CAL.events[i];if(!e)return;
+  if(e.student_id&&e.type!=='university'){showStudentDetail(e.student_id);return;}
+  if(e.type==='lead'||e.lead_id){nav('leads',navBtn('leads'));return;}
+  if(e.type==='university'){nav('accounts',navBtn('accounts'));return;}};
+
+/* ------------------------------------------------------------------ nav hook */
+var _navS=nav;
+nav=function(id,btn){
+  if(id==='calendar'){
+    if(!hasMod('calendar')){toast('Calendar is not included in your plan.','er');return;}
+    _navS('dashboard',null);document.querySelectorAll('.view').forEach(function(x){x.classList.remove('active');});$('view-calendar').classList.add('active');
+    document.querySelectorAll('.nv').forEach(function(n){n.classList.remove('active');});if(btn)btn.classList.add('active');
+    $('pg-title').textContent='Calendar';$('pg-bc').innerHTML='<span class="pg-bc-home" onclick="nav(\'dashboard\',null)">'+escH(tenantName())+'</span> › Calendar';
+    loadCal();return;}
+  var r=_navS.apply(this,arguments);
+  if(id==='tenants'&&isOwner())setTimeout(loadOwnerOverview,50);
+  return r;
+};
+
+/* ------------------------------------------------------------------ settings cards */
+function card(id,title,sub,body,acts){return '<div class="card" id="'+id+'"><div class="card-hd"><div><div class="card-title">'+title+'</div>'+(sub?'<div class="card-sub">'+sub+'</div>':'')+'</div>'+(acts||'')+'</div>'+body+'</div>';}
+function buildSettingsCards(){
+  var anchor=$('company-card');if(!anchor||$('sx-sub-card'))return;
+  var host=anchor.parentNode;
+  var html=card('sx-sub-card','My Subscription','Plan, validity, usage and invoices','<div id="sx-sub-body" style="padding:16px 18px"></div>')+
+    card('sx-brand-card','Branding & Billing Details','Shown on your portals and on subscription invoices','<div class="form-grid"><div class="fg"><label class="fl">Brand Colour</label><input class="fi" type="color" id="sx-color" style="height:38px;padding:3px"></div><div class="fg"><label class="fl">Logo URL <span class="tip" data-tip="A public image link (https://...). Shown in the sidebar, Student Portal and Partner Portal.">i</span></label><input class="fi" id="sx-logo"></div><div class="fg full"><label class="fl">Billing Address</label><textarea class="ft" id="sx-baddr" style="min-height:52px"></textarea></div><div class="fg"><label class="fl">Billing Email</label><input class="fi" id="sx-bemail" type="email"></div><div class="fg"><label class="fl">GSTIN (optional)</label><input class="fi" id="sx-gstin" maxlength="15" style="text-transform:uppercase"></div></div><div class="form-footer"><button class="btn btn-g" onclick="openOnboarding()">Setup checklist</button><button class="btn btn-p" onclick="saveBrand()">Save</button></div>')+
+    card('sx-sec-card','Security','Sign-in protection for this account','<div style="padding:14px 18px"><div id="sx-sec-warn"></div><label class="chk"><input type="checkbox" id="sx-2fa"> Admins must enter an email code at every sign-in <span class="tip" data-tip="A 6-digit code is emailed to the admin. Each admin needs an email address below, and email sending must be set up.">i</span></label><div class="form-grid" style="padding:10px 0 0"><div class="fg"><label class="fl">Minimum password length</label><input class="fi" type="number" id="sx-pwlen" min="6" max="32"></div><div class="fg"><label class="fl">Sign out after inactivity (minutes) <span class="tip" data-tip="0 keeps users signed in. 30 is a good value for shared office computers.">i</span></label><input class="fi" type="number" id="sx-idle" min="0" max="720"></div></div><div style="font-size:12px;font-weight:700;margin:12px 0 6px">Staff emails for sign-in codes</div><div class="tw"><table><thead><tr><th>User</th><th>Role</th><th>Email</th><th>Email code</th><th></th></tr></thead><tbody id="sx-uemail"></tbody></table></div></div><div class="form-footer"><button class="btn btn-p" onclick="saveSecurity()">Save Security</button></div>')+
+    card('sx-myacc-card','My Sign-in','Your email and two-step sign-in','<div class="form-grid"><div class="fg full"><label class="fl">My Email</label><input class="fi" id="sx-myemail" type="email"></div><div class="fg full"><label class="chk"><input type="checkbox" id="sx-my2fa"> Ask me for an email code when I sign in</label></div></div><div class="form-footer"><button class="btn btn-p" onclick="saveMyEmail()">Save</button></div>')+
+    card('sx-plat-card','Platform Settings (Owner)','Your business details for subscription invoices, GST and Terms','<div class="form-grid"><div class="fg"><label class="fl">Business Name</label><input class="fi" id="ps-biz_name"></div><div class="fg"><label class="fl">Phone</label><input class="fi" id="ps-biz_phone"></div><div class="fg"><label class="fl">Email</label><input class="fi" id="ps-biz_email"></div><div class="fg"><label class="fl">Invoice Prefix</label><input class="fi" id="ps-invoice_prefix"></div><div class="fg full"><label class="fl">Address</label><textarea class="ft" id="ps-biz_address" style="min-height:50px"></textarea></div><div class="fg full"><label class="chk"><input type="checkbox" id="ps-gst_enabled" onchange="gstUI()"> Charge GST on subscription invoices <span class="tip" data-tip="Keep this off until you have GST registration. Turning it on adds GST to new invoices only.">i</span></label></div><div class="fg sx-gst"><label class="fl">Your GSTIN</label><input class="fi" id="ps-gstin" maxlength="15" style="text-transform:uppercase"></div><div class="fg sx-gst"><label class="fl">GST Rate (%)</label><input class="fi" type="number" id="ps-gst_rate"></div><div class="fg"><label class="fl">UPI ID (clients pay here)</label><input class="fi" id="ps-upi_id"></div><div class="fg"><label class="fl">UPI Payee Name</label><input class="fi" id="ps-upi_name"></div><div class="fg full"><label class="fl">Bank Details (printed on invoices)</label><textarea class="ft" id="ps-bank_details" style="min-height:50px"></textarea></div><div class="fg"><label class="fl">Free Trial Days</label><input class="fi" type="number" id="ps-trial_days"></div><div class="fg"><label class="fl">Auto renewal invoice (days before expiry)</label><input class="fi" type="number" id="ps-renewal_invoice_days"></div><div class="fg full"><label class="fl">Terms of Service <span class="tip" data-tip="When you change this text every client user is asked to accept it again at next sign-in. Leave blank to skip.">i</span></label><textarea class="ft" id="ps-terms_text" style="min-height:90px"></textarea></div></div><div class="form-footer"><button class="btn btn-p" onclick="savePlatform()">Save Platform Settings</button></div>')+
+    card('sx-plans-card','Subscription Plans (Owner)','Limits and modules for each plan','<div class="tw"><table><thead><tr><th>Plan</th><th>Monthly</th><th>Yearly</th><th>Students</th><th>Users</th><th>Storage</th><th>Modules</th><th>Clients</th><th></th></tr></thead><tbody id="sx-plans"></tbody></table></div>','<button class="btn btn-p btn-sm" onclick="editPlan()">+ Plan</button>');
+  var tmp=document.createElement('div');tmp.innerHTML=html;
+  while(tmp.firstChild)host.insertBefore(tmp.firstChild,anchor);
+}
+var _ls=loadSettings;
+loadSettings=async function(){
+  var r=await _ls.apply(this,arguments);buildSettingsCards();
+  var adm=isAdm(),own=isOwner();
+  $('sx-sub-card').style.display=(!own&&adm)?'':'none';
+  $('sx-brand-card').style.display=adm?'':'none';$('sx-sec-card').style.display=adm?'':'none';
+  $('sx-plat-card').style.display=own?'':'none';$('sx-plans-card').style.display=own?'':'none';
+  if(!own&&adm)loadMySub();
+  if(adm){loadBrand();loadSecurity();}
+  loadMyEmail();
+  if(own){loadPlatform();loadPlans();}
+  return r;
+};
+window.openMySubscription=function(){nav('settings',navBtn('settings'));setTimeout(function(){var c=$('sx-sub-card');if(c)c.scrollIntoView({behavior:'smooth'});},400);};
+
+/* My Subscription */
+var _sub=null;
+async function loadMySub(){
+  var s=await api('GET','/subscription');if(!s)return;_sub=s;
+  var lim=s.limits||{},us=s.usage||{};
+  function meter(lbl,used,max,unit){var pct=max?Math.min(100,Math.round(used*100/max)):0;return '<div><div class="sx-k">'+lbl+'</div><div class="sx-v">'+used+(unit||'')+' <span class="cm" style="font-weight:400">/ '+(max?max+(unit||''):'Unlimited')+'</span></div>'+(max?'<div class="sx-meter"><div style="width:'+pct+'%;'+(pct>=90?'background:var(--rose)':'')+'"></div></div>':'')+'</div>';}
+  var stTag={Active:'tgr',Trial:'tg',Expired:'tr'}[s.status]||'tsl';
+  var invRows=(s.invoices||[]).map(function(i){return '<tr><td>'+escH(i.invoice_no)+'</td><td>'+fmtDay(d10(i.invoice_date))+'</td><td class="cm">'+fmtDay(d10(i.period_from))+' – '+fmtDay(d10(i.period_to))+'</td><td class="cmo">'+inr(i.total)+'</td><td><span class="tag '+(i.status==='Paid'?'tgr':'tg')+'">'+escH(i.status)+'</span></td><td style="white-space:nowrap"><a class="btn btn-g btn-sm" target="_blank" href="/api/subscription/invoices/'+i.id+'/print">Print</a>'+(i.status==='Unpaid'?' <button class="btn btn-p btn-sm" onclick="paySubInvoice('+i.id+')">Pay</button>':'')+'</td></tr>';}).join('')||'<tr><td colspan="6" class="cm" style="text-align:center;padding:14px">No invoices yet</td></tr>';
+  var payRows=(s.payments||[]).map(function(p){return '<tr><td>'+fmtDay(d10(p.pay_date))+'</td><td>'+escH(p.utr)+'</td><td class="cmo">'+inr(p.amount)+'</td><td><span class="tag '+({Approved:'tgr',Rejected:'tr'}[p.status]||'tg')+'">'+escH(p.status)+'</span>'+(p.remarks?'<div class="cm">'+escH(p.remarks)+'</div>':'')+'</td></tr>';}).join('');
+  $('sx-sub-body').innerHTML='<div class="sx-grid" style="margin-bottom:14px"><div><div class="sx-k">Plan</div><div class="sx-v">'+escH(s.plan||'Custom')+'</div></div><div><div class="sx-k">Status</div><div class="sx-v"><span class="tag '+stTag+'">'+escH(s.status)+'</span></div></div><div><div class="sx-k">Valid till</div><div class="sx-v">'+(s.subscription_end?fmtDay(d10(s.subscription_end)):'—')+'</div>'+(s.days_left!==null&&s.days_left!==undefined?'<div class="cm">'+(s.days_left>=0?s.days_left+' day(s) left':'Ended '+(-s.days_left)+' day(s) ago')+'</div>':'')+'</div><div><div class="sx-k">Client Code</div><div class="sx-v">'+escH(s.client_code||'—')+'</div></div></div>'+
+    '<div class="sx-grid" style="margin-bottom:14px">'+meter('Students',us.students||0,lim.students)+meter('Users',us.users||0,lim.users)+meter('Storage',us.storage_mb||0,lim.storage_mb,' MB')+'</div>'+
+    '<div class="sx-k" style="margin-bottom:6px">Modules</div><div class="sx-chips" style="margin-bottom:16px">'+Object.keys(s.all_modules||{}).map(function(k){var on=(s.modules||[]).indexOf(k)!==-1;return '<span class="sx-chip'+(on?' on':'')+'" title="'+(on?'Included':'Not in your plan')+'">'+(on?'&#10003; ':'')+escH(s.all_modules[k])+'</span>';}).join('')+'</div>'+
+    '<div class="sx-k" style="margin-bottom:6px">Invoices</div><div class="tw" style="margin-bottom:14px"><table><thead><tr><th>No.</th><th>Date</th><th>Period</th><th>Amount</th><th>Status</th><th></th></tr></thead><tbody>'+invRows+'</tbody></table></div>'+
+    (payRows?'<div class="sx-k" style="margin-bottom:6px">Payments submitted</div><div class="tw" style="margin-bottom:14px"><table><thead><tr><th>Paid on</th><th>UTR</th><th>Amount</th><th>Status</th></tr></thead><tbody>'+payRows+'</tbody></table></div>':'')+
+    '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;border-top:1px solid var(--bd);padding-top:12px"><span class="cm">'+(s.closure_requested_at?'Account closure requested on '+fmtDay(d10(s.closure_requested_at))+'. Your provider will contact you.':'Need to stop using the software? Download your backup first, then request closure.')+'</span>'+(s.closure_requested_at?'':'<button class="btn btn-r btn-sm" onclick="requestClosure()">Request account closure</button>')+'</div>';
+}
+window.paySubInvoice=function(id){
+  var s=_sub||{},inv=(s.invoices||[]).find(function(i){return i.id===id;})||{},pt=s.pay_to||{};
+  var upi=pt.upi_id?'upi://pay?pa='+encodeURIComponent(pt.upi_id)+'&pn='+encodeURIComponent(pt.upi_name||'')+'&am='+Number(inv.total||0).toFixed(2)+'&cu=INR&tn='+encodeURIComponent(inv.invoice_no||''):'';
+  var qr='';if(upi&&window.qrcode){try{var q=qrcode(0,'M');q.addData(upi);q.make();qr=q.createSvgTag({cellSize:4,margin:2});}catch(e){}}
+  modal('m-subpay','Pay invoice '+escH(inv.invoice_no||''),
+    '<div style="display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start"><div style="text-align:center">'+(qr||'<div class="cm" style="padding:20px;border:1px dashed var(--bd);border-radius:10px;width:180px">UPI details not available. Use the bank details.</div>')+'</div><div style="flex:1;min-width:200px"><div class="sx-k">Amount</div><div class="sx-v" style="font-size:20px">'+inr(inv.total)+'</div>'+(pt.upi_id?'<div class="cm" style="margin-top:6px">UPI ID: <b>'+escH(pt.upi_id)+'</b></div>':'')+(pt.bank_details?'<div class="cm" style="white-space:pre-wrap;margin-top:6px">'+escH(pt.bank_details)+'</div>':'')+'</div></div>'+
+    '<div class="form-grid" style="padding:14px 0 0"><div class="fg"><label class="fl">UTR / Transaction ID *</label><input class="fi" id="sp-utr"></div><div class="fg"><label class="fl">Paid On</label><input class="fi" type="date" id="sp-date" value="'+iso(new Date())+'"></div><div class="fg full"><label class="fl">Note</label><input class="fi" id="sp-note"></div></div>',
+    '<button class="btn btn-g" onclick="closeM(\'m-subpay\')">Cancel</button><button class="btn btn-p" onclick="submitSubPay('+id+')">Submit for verification</button>',520);
+};
+window.submitSubPay=async function(id){var r=await api('POST','/subscription/payments',{invoice_id:id,utr:v('sp-utr'),pay_date:v('sp-date'),note:v('sp-note')});
+  if(r&&r.success){closeM('m-subpay');toast('Payment submitted. You will be notified once it is verified.','ok');loadMySub();}};
+window.requestClosure=async function(){var reason=prompt('Tell us why you want to close the account (optional):');if(reason===null)return;
+  if(!confirm('Request closure of this account? Your provider will confirm before any data is deleted.'))return;
+  var r=await api('POST','/subscription/close-request',{reason:reason});if(r&&r.success){toast('Closure request sent','ok');loadMySub();}};
+
+/* branding */
+async function loadBrand(){var b=await api('GET','/company-profile');if(!b)return;$('sx-color').value=b.brand_color||'#1A6CF6';$('sx-logo').value=b.logo_url||'';$('sx-baddr').value=b.billing_address||'';$('sx-bemail').value=b.billing_email||'';$('sx-gstin').value=b.gstin||'';window._sxProfile=b;}
+window.saveBrand=async function(){var b=window._sxProfile||{};
+  var r=await api('PUT','/company-profile',{brand_color:v('sx-color'),logo_url:v('sx-logo').trim(),letterhead_text:b.letterhead_text||'',billing_address:v('sx-baddr'),billing_email:v('sx-bemail'),gstin:v('sx-gstin')});
+  if(r&&!r.error){toast('Saved','ok');currentUser.brand_color=r.brand_color;if(currentUser.tenant)currentUser.tenant.logo_url=r.logo_url;applyTenantBrand();if($('cs-logo'))$('cs-logo').value=r.logo_url||'';}};
+
+/* security */
+async function loadSecurity(){
+  var s=await api('GET','/security-settings');if(!s)return;
+  $('sx-2fa').checked=!!s.require_2fa;$('sx-pwlen').value=s.password_min_len||8;$('sx-idle').value=s.idle_timeout_min||0;
+  var w=[];if(!s.email_ready)w.push('Email sending is not set up yet (Settings › Payments & Email), so sign-in codes cannot be sent.');
+  if(s.admins_without_email)w.push(s.admins_without_email+' admin(s) have no email address. They will sign in without a code until you add one.');
+  $('sx-sec-warn').innerHTML=w.map(function(x){return '<div class="sx-banner sx-gold" style="font-weight:500">'+escH(x)+'</div>';}).join('');
+  var users=await api('GET','/users')||[];
+  $('sx-uemail').innerHTML=users.filter(function(u){return u.tenant_id===currentUser.tenant_id;}).map(function(u){return '<tr><td>'+escH(u.full_name)+'<div class="cm">'+escH(u.username)+'</div></td><td>'+escH(u.role)+'</td><td><input class="fi" id="ue-'+u.id+'" type="email" value="'+escH(u.email||'')+'" style="min-width:180px"></td><td><input type="checkbox" id="ue2-'+u.id+'" '+(u.twofa_enabled?'checked':'')+'></td><td><button class="btn btn-g btn-sm" onclick="saveUserEmail('+u.id+')">Save</button></td></tr>';}).join('');
+}
+window.saveUserEmail=async function(id){var r=await api('PUT','/users/'+id+'/email',{email:v('ue-'+id),twofa_enabled:$('ue2-'+id).checked});if(r&&r.success)toast('Saved','ok');};
+window.saveSecurity=async function(){var r=await api('PUT','/security-settings',{require_2fa:$('sx-2fa').checked,password_min_len:+v('sx-pwlen')||8,idle_timeout_min:+v('sx-idle')||0});
+  if(r&&!r.error){toast('Security settings saved','ok');currentUser.idle_timeout_min=r.idle_timeout_min;setupIdle(r.idle_timeout_min);loadSecurity();}};
+async function loadMyEmail(){var u=currentUser||{};$('sx-myemail').value=u.user_email||'';$('sx-my2fa').checked=!!u.twofa_enabled;}
+window.saveMyEmail=async function(){var r=await api('PUT','/users/'+currentUser.id+'/email',{email:v('sx-myemail'),twofa_enabled:$('sx-my2fa').checked});
+  if(r&&r.success){currentUser.user_email=v('sx-myemail');currentUser.twofa_enabled=$('sx-my2fa').checked&&!!v('sx-myemail');toast('Saved','ok');}};
+
+/* owner: platform settings + plans */
+var PS_KEYS=['biz_name','biz_phone','biz_email','invoice_prefix','biz_address','gstin','gst_rate','upi_id','upi_name','bank_details','trial_days','renewal_invoice_days','terms_text'];
+async function loadPlatform(){var s=await api('GET','/platform-settings');if(!s)return;PS_KEYS.forEach(function(k){var x=$('ps-'+k);if(x)x.value=s[k]||'';});$('ps-gst_enabled').checked=s.gst_enabled==='1';gstUI();}
+window.gstUI=function(){var on=$('ps-gst_enabled').checked;document.querySelectorAll('.sx-gst').forEach(function(x){x.style.display=on?'':'none';});};
+window.savePlatform=async function(){var b={gst_enabled:$('ps-gst_enabled').checked};PS_KEYS.forEach(function(k){b[k]=v('ps-'+k);});
+  var r=await api('PUT','/platform-settings',b);if(r&&!r.error){toast('Platform settings saved','ok');loadPlatform();}};
+var _plans=[],_modNames={};
+async function loadPlans(){var r=await api('GET','/plans');if(!r)return;_plans=r.plans;_modNames=r.modules;
+  if(!$('sx-plans'))return;
+  $('sx-plans').innerHTML=_plans.map(function(p){return '<tr'+(p.is_active===false?' style="opacity:.55"':'')+'><td class="cp">'+escH(p.name)+'</td><td class="cmo">'+inr(p.price_monthly)+'</td><td class="cmo">'+inr(p.price_yearly)+'</td><td>'+(p.max_students||'∞')+'</td><td>'+(p.max_users||'∞')+'</td><td>'+(p.storage_limit_mb?p.storage_limit_mb+' MB':'∞')+'</td><td class="cm">'+p.modules.length+' of '+Object.keys(_modNames).length+'</td><td>'+(p.clients||0)+'</td><td><button class="btn btn-g btn-sm" onclick="editPlan('+p.id+')">Edit</button></td></tr>';}).join('');}
+function modChecks(prefix,selected){return '<div class="sx-mods">'+Object.keys(_modNames).map(function(k){return '<label><input type="checkbox" class="'+prefix+'" value="'+k+'" '+(selected.indexOf(k)!==-1?'checked':'')+'> '+escH(_modNames[k])+'</label>';}).join('')+'</div><div class="cm" style="margin-top:6px">Students, fees, receipts, universities, masters, users and backup are always included.</div>';}
+window.editPlan=async function(id){
+  if(!Object.keys(_modNames).length)await loadPlans();
+  var p=_plans.find(function(x){return x.id===id;})||{name:'',modules:Object.keys(_modNames),is_active:true};
+  modal('m-plan',id?'Edit Plan':'New Plan','<div class="form-grid" style="padding:0"><div class="fg"><label class="fl">Plan Name *</label><input class="fi" id="pl-name" value="'+escH(p.name)+'"></div><div class="fg"><label class="fl">Sort Order</label><input class="fi" type="number" id="pl-sort" value="'+(p.sort_order||0)+'"></div><div class="fg"><label class="fl">Price / month (₹)</label><input class="fi" type="number" id="pl-pm" value="'+(p.price_monthly||0)+'"></div><div class="fg"><label class="fl">Price / year (₹)</label><input class="fi" type="number" id="pl-py" value="'+(p.price_yearly||0)+'"></div><div class="fg"><label class="fl">Max Students</label><input class="fi" type="number" id="pl-ms" value="'+(p.max_students||'')+'" title="Blank = unlimited"></div><div class="fg"><label class="fl">Max Users</label><input class="fi" type="number" id="pl-mu" value="'+(p.max_users||'')+'" title="Blank = unlimited"></div><div class="fg"><label class="fl">Storage (MB)</label><input class="fi" type="number" id="pl-st" value="'+(p.storage_limit_mb||'')+'" title="Blank = unlimited"></div><div class="fg"><label class="chk" style="margin-top:24px"><input type="checkbox" id="pl-active" '+(p.is_active!==false?'checked':'')+'> Active</label></div><div class="fg full"><label class="fl">Description</label><input class="fi" id="pl-desc" value="'+escH(p.description||'')+'"></div><div class="fg full"><label class="fl">Modules</label>'+modChecks('pl-mod',p.modules)+'</div>'+(id?'<div class="fg full"><label class="chk"><input type="checkbox" id="pl-apply"> Also update student / user / storage limits of clients on this plan</label></div>':'')+'</div>',
+    (id?'<button class="btn btn-r" style="margin-right:auto" onclick="deletePlan('+id+')">Delete</button>':'')+'<button class="btn btn-g" onclick="closeM(\'m-plan\')">Cancel</button><button class="btn btn-p" onclick="savePlan('+(id||0)+')">Save Plan</button>',640);
+};
+window.savePlan=async function(id){var b={name:v('pl-name'),sort_order:+v('pl-sort')||0,price_monthly:v('pl-pm'),price_yearly:v('pl-py'),max_students:v('pl-ms')||null,max_users:v('pl-mu')||null,storage_limit_mb:v('pl-st')||null,
+  is_active:$('pl-active').checked,description:v('pl-desc'),modules:[].map.call(document.querySelectorAll('.pl-mod:checked'),function(x){return x.value;}),apply_limits:!!($('pl-apply')&&$('pl-apply').checked)};
+  var r=await api(id?'PUT':'POST',id?'/plans/'+id:'/plans',b);if(r&&r.success){closeM('m-plan');toast('Plan saved','ok');loadPlans();}};
+window.deletePlan=async function(id){if(!confirm('Delete this plan?'))return;var r=await api('DELETE','/plans/'+id);if(r&&r.success){closeM('m-plan');loadPlans();}};
+
+/* ------------------------------------------------------------------ owner: tenant management additions */
+async function loadOwnerOverview(){
+  var view=$('view-tenants');if(!view)return;
+  var box=$('sx-owner');if(!box){box=el('<div id="sx-owner"></div>');view.insertBefore(box,view.firstChild);}
+  var o=await api('GET','/saas/overview');if(!o)return;
+  var pays=await api('GET','/saas/payments?status=Pending')||[];
+  var h='<div class="stats-row" style="grid-template-columns:repeat(5,1fr)"><div class="sc blue"><div class="sc-lbl">Monthly recurring</div><div class="sc-val">'+inr(o.mrr)+'</div></div><div class="sc green"><div class="sc-lbl">Active / Trial</div><div class="sc-val">'+o.active+' / '+o.trial+'</div></div><div class="sc rose"><div class="sc-lbl">Expired</div><div class="sc-val">'+o.expired+'</div></div><div class="sc gold"><div class="sc-lbl">Unpaid invoices</div><div class="sc-val">'+inr(o.unpaid_total)+'</div></div><div class="sc"><div class="sc-lbl">Payments to verify</div><div class="sc-val">'+o.pending_payments+'</div></div></div>';
+  var notes=[];
+  if(o.expiring_30.length)notes.push('<b>Renewing within 30 days:</b> '+o.expiring_30.map(function(t){return escH(t.name)+' ('+fmtDay(t.end)+')';}).join(', '));
+  if(o.inactive_15.length)notes.push('<b>No sign-in for 15+ days:</b> '+o.inactive_15.map(function(t){return escH(t.name);}).join(', '));
+  if(o.closure_requests.length)notes.push('<b>Closure requested:</b> '+o.closure_requests.map(function(t){return escH(t.name)+' ('+t.at+(t.reason?': '+escH(t.reason):'')+')';}).join(', '));
+  if(notes.length)h+='<div class="sx-banner sx-blue" style="display:block;font-weight:500;line-height:1.7">'+notes.join('<br>')+'</div>';
+  if(pays.length)h+=card('sx-pays','Subscription Payments to Verify','Check the amount in your bank / UPI app, then approve','<div class="tw"><table><thead><tr><th>Client</th><th>Invoice</th><th>Amount</th><th>UTR</th><th>Paid On</th><th>Note</th><th></th></tr></thead><tbody>'+pays.map(function(p){return '<tr><td class="cp">'+escH(p.tenant_name)+'<div class="cm">'+escH(p.client_code||'')+'</div></td><td>'+escH(p.invoice_no||'')+'<div class="cm">'+inr(p.invoice_total)+'</div></td><td class="cmo">'+inr(p.amount)+'</td><td>'+escH(p.utr)+'</td><td>'+fmtDay(d10(p.pay_date))+'</td><td class="cm">'+escH(p.note||'')+'</td><td style="white-space:nowrap"><button class="btn btn-p btn-sm" onclick="decideSubPay('+p.id+',\'approve\')">Approve</button> <button class="btn btn-r btn-sm" onclick="decideSubPay('+p.id+',\'reject\')">Reject</button></td></tr>';}).join('')+'</tbody></table></div>');
+  box.innerHTML=h;
+}
+window.decideSubPay=async function(id,action){var b={action:action};
+  if(action==='reject'){b.remarks=prompt('Reason for rejecting (shown to the client):');if(!b.remarks)return;}
+  else if(!confirm('Approve this payment? The invoice will be marked paid and the subscription extended.'))return;
+  var r=await api('POST','/saas/payments/'+id,b);if(r&&r.success){toast(action==='approve'?'Approved':'Rejected','ok');loadOwnerOverview();if(typeof loadTenants==='function')loadTenants();}};
+var _rt=renderTenants;
+renderTenants=function(){_rt.apply(this,arguments);if(!isOwner())return;
+  document.querySelectorAll('#tenant-table button[onclick^="editTenant("]').forEach(function(b){if(b.nextSibling&&b.nextSibling.dataset&&b.nextSibling.dataset.sx)return;var id=(b.getAttribute('onclick').match(/\d+/)||[])[0];
+    var nb=el('<button class="btn btn-p btn-sm" data-sx="1" onclick="openTenantSaas('+id+')">Subscription</button>');b.parentNode.insertBefore(nb,b.nextSibling);});
+};
+var _ts=null;
+window.openTenantSaas=async function(tid){
+  if(!_plans.length)await loadPlans();
+  var t=await api('GET','/saas/tenants/'+tid);if(!t||t.error)return;_ts={id:tid,t:t};
+  var inv=await api('GET','/saas/tenants/'+tid+'/invoices')||{invoices:[],suggested:{}};_ts.inv=inv;
+  var custom=!!t.modules_override,mods=t.modules_override||t.modules||[];
+  var planOpts='<option value="">No plan (all modules)</option>'+_plans.map(function(p){return '<option value="'+p.id+'" '+(p.id===t.plan_id?'selected':'')+'>'+escH(p.name)+(p.is_active===false?' (inactive)':'')+'</option>';}).join('');
+  var us=t.usage||{};
+  var body='<div class="sx-grid" style="margin-bottom:12px"><div><div class="sx-k">Status</div><div class="sx-v">'+escH(t.status||'Active')+'</div></div><div><div class="sx-k">Valid till</div><div class="sx-v">'+(t.subscription_end?fmtDay(d10(t.subscription_end)):'—')+'</div></div><div><div class="sx-k">Usage</div><div class="sx-v" style="font-size:13px">'+(us.students||0)+' students · '+(us.users||0)+' users · '+(us.storage_mb||0)+' MB</div></div></div>'+
+    (t.closure_requested_at?'<div class="sx-banner sx-red" style="display:block">Closure requested on '+fmtDay(d10(t.closure_requested_at))+(t.closure_reason?': '+escH(t.closure_reason):'')+'</div>':'')+
+    '<div class="form-grid" style="padding:0"><div class="fg"><label class="fl">Plan</label><select class="fs" id="ts-plan">'+planOpts+'</select></div><div class="fg"><label class="chk" style="margin-top:24px"><input type="checkbox" id="ts-apply" checked> Copy plan limits to this client</label></div>'+
+    '<div class="fg"><label class="fl">Billing Cycle</label><select class="fs" id="ts-cycle">'+['monthly','quarterly','half-yearly','yearly'].map(function(c){return '<option '+(c===(t.billing_cycle||'yearly')?'selected':'')+'>'+c+'</option>';}).join('')+'</select></div><div class="fg"><label class="fl">Special Price (₹) <span class="tip" data-tip="Leave blank to use the plan price for the chosen billing cycle.">i</span></label><input class="fi" type="number" id="ts-amt" value="'+(t.billing_amount||'')+'"></div>'+
+    '<div class="fg"><label class="fl">Billing Email</label><input class="fi" id="ts-bemail" value="'+escH(t.billing_email||'')+'"></div><div class="fg"><label class="fl">Client GSTIN</label><input class="fi" id="ts-gstin" value="'+escH(t.gstin||'')+'"></div><div class="fg full"><label class="fl">Billing Address</label><textarea class="ft" id="ts-baddr" style="min-height:48px">'+escH(t.billing_address||'')+'</textarea></div>'+
+    '<div class="fg"><label class="fl">Trial ends</label><input class="fi" type="date" id="ts-trial" value="'+d10(t.trial_end)+'"></div><div class="fg"><label class="chk" style="margin-top:24px"><input type="checkbox" id="ts-starttrial"> Start a free trial now</label></div>'+
+    '<div class="fg full"><label class="chk"><input type="checkbox" id="ts-custom" '+(custom?'checked':'')+' onchange="document.getElementById(\'ts-modbox\').style.display=this.checked?\'\':\'none\'"> Custom modules for this client</label><div id="ts-modbox" style="'+(custom?'':'display:none;')+'margin-top:8px">'+modChecks('ts-mod',mods)+'</div></div></div>'+
+    '<div style="display:flex;justify-content:flex-end;margin:10px 0 18px"><button class="btn btn-p" onclick="saveTenantSaas()">Save Subscription Settings</button></div>'+
+    '<div class="sx-k" style="margin-bottom:6px">Invoices</div><div class="tw"><table><thead><tr><th>No.</th><th>Period</th><th>Total</th><th>Status</th><th></th></tr></thead><tbody>'+((inv.invoices||[]).map(function(i){return '<tr><td>'+escH(i.invoice_no)+'<div class="cm">'+fmtDay(d10(i.invoice_date))+'</div></td><td class="cm">'+fmtDay(d10(i.period_from))+' – '+fmtDay(d10(i.period_to))+'</td><td class="cmo">'+inr(i.total)+(Number(i.gst_amount)?'<div class="cm">incl. GST '+inr(i.gst_amount)+'</div>':'')+'</td><td><span class="tag '+({Paid:'tgr',Cancelled:'tsl'}[i.status]||'tg')+'">'+escH(i.status)+'</span></td><td style="white-space:nowrap"><a class="btn btn-g btn-sm" target="_blank" href="/api/subscription/invoices/'+i.id+'/print">Print</a>'+(i.status==='Unpaid'?' <button class="btn btn-p btn-sm" onclick="invPaid('+i.id+')">Mark Paid</button> <button class="btn btn-g btn-sm" onclick="invCancel('+i.id+')">Cancel</button>':'')+'</td></tr>';}).join('')||'<tr><td colspan="5" class="cm" style="text-align:center;padding:12px">No invoices</td></tr>')+'</tbody></table></div>'+
+    '<div style="border:1px solid var(--bd);border-radius:10px;padding:12px;margin-top:10px"><div style="font-weight:700;font-size:13px;margin-bottom:8px">New invoice'+(inv.gst_enabled?' <span class="cm" style="font-weight:400">(GST '+inv.gst_rate+'% will be added)</span>':' <span class="cm" style="font-weight:400">(GST is off)</span>')+'</div><div class="form-grid" style="padding:0"><div class="fg"><label class="fl">Amount (₹)</label><input class="fi" type="number" id="ni-amt" value="'+(inv.suggested.amount||0)+'"></div><div class="fg"><label class="fl">Discount (₹)</label><input class="fi" type="number" id="ni-disc" value="0"></div><div class="fg"><label class="fl">Period From</label><input class="fi" type="date" id="ni-from" value="'+(inv.suggested.period_from||'')+'"></div><div class="fg"><label class="fl">Period To</label><input class="fi" type="date" id="ni-to" value="'+(inv.suggested.period_to||'')+'"></div><div class="fg full"><label class="fl">Notes</label><input class="fi" id="ni-notes"></div></div><div style="display:flex;justify-content:flex-end;margin-top:8px"><button class="btn btn-p btn-sm" onclick="createInvoice()">Create Invoice</button></div></div>'+
+    '<div style="border:1px solid #FECDD3;border-radius:10px;padding:12px;margin-top:14px;background:#FFF1F2"><div style="font-weight:700;font-size:13px;color:#9F1239;margin-bottom:4px">Delete all client data</div><div class="cm" style="margin-bottom:8px">Permanently removes every student, payment, document and user of this client. Take their backup first. Billing history is kept.</div><button class="btn btn-r btn-sm" onclick="purgeTenant()">Delete client data…</button></div>';
+  modal('m-tsaas','Subscription · '+escH(t.name),body,'<button class="btn btn-g" onclick="closeM(\'m-tsaas\')">Close</button>',760);
+};
+window.saveTenantSaas=async function(){var b={plan_id:+v('ts-plan')||null,apply_plan_limits:$('ts-apply').checked,billing_cycle:v('ts-cycle'),billing_amount:v('ts-amt'),billing_email:v('ts-bemail'),gstin:v('ts-gstin'),billing_address:v('ts-baddr'),trial_end:v('ts-trial')||null,start_trial:$('ts-starttrial').checked,
+  modules_override:$('ts-custom').checked?[].map.call(document.querySelectorAll('.ts-mod:checked'),function(x){return x.value;}):null};
+  var r=await api('PUT','/saas/tenants/'+_ts.id,b);if(r&&!r.error){toast('Saved','ok');openTenantSaas(_ts.id);if(typeof loadTenants==='function')loadTenants();}};
+window.createInvoice=async function(){var r=await api('POST','/saas/tenants/'+_ts.id+'/invoices',{amount:v('ni-amt'),discount:v('ni-disc'),period_from:v('ni-from'),period_to:v('ni-to'),notes:v('ni-notes')});
+  if(r&&r.id){toast('Invoice '+r.invoice_no+' created','ok');openTenantSaas(_ts.id);}};
+window.invPaid=async function(id){var mode=prompt('Payment mode (UPI / Bank Transfer / Cash / Cheque):','UPI');if(mode===null)return;var ref=prompt('Reference / UTR (optional):','')||'';
+  var r=await api('PUT','/saas/invoices/'+id,{action:'paid',pay_mode:mode,ref_no:ref});if(r&&r.success){toast('Marked paid, validity extended','ok');openTenantSaas(_ts.id);if(typeof loadTenants==='function')loadTenants();}};
+window.invCancel=async function(id){if(!confirm('Cancel this invoice?'))return;var r=await api('PUT','/saas/invoices/'+id,{action:'cancel'});if(r&&r.success)openTenantSaas(_ts.id);};
+window.purgeTenant=async function(){var t=(allTenants||[]).find(function(x){return x.id===_ts.id;})||{};var code=t.client_code||_ts.t.name;
+  var typed=prompt('This cannot be undone. Type the client code "'+code+'" to delete all data of '+_ts.t.name+':');if(typed===null)return;
+  var r=await api('POST','/saas/tenants/'+_ts.id+'/purge',{confirm:typed.trim()});
+  if(r&&r.success){var n=Object.values(r.deleted||{}).reduce(function(a,b){return a+b;},0);toast('Deleted '+n+' records','ok');closeM('m-tsaas');if(typeof loadTenants==='function')loadTenants();}};
+
+/* ------------------------------------------------------------------ role templates */
+(function(){var s=$('nu-template');if(s&&!s.querySelector('option[value="manager"]')){s.insertAdjacentHTML('beforeend','<option value="manager">Manager</option><option value="viewer">Viewer (read only)</option>');}
+  var _rt2=applyRoleTemplate;applyRoleTemplate=function(type){
+    var sets={manager:['p-add','p-edit','p-vall','p-vpay','p-apay','p-vassoc','p-massoc','p-vref','p-mref','p-vdoc','p-udoc','p-issue','p-vfeetypes','p-vacct','p-macct','p-profit','p-vrep','p-muniv','p-leads','p-audit','p-partial'],viewer:['p-vall','p-vpay','p-vassoc','p-vref','p-vdoc','p-vfeetypes','p-vacct','p-vrep']};
+    _rt2.call(this,sets[type]?'':type);
+    if(sets[type]){sets[type].forEach(function(id){var x=$(id);if(x)x.checked=true;});$('nu-r').value='Staff';}
+  };})();
+
+/* ------------------------------------------------------------------ duplicate student alert */
+var _dupT=null,_dupKey='';
+function dupBox(){var b=$('sx-dupbox');if(b)return b;var anchor=$('f-mobile');if(!anchor)return null;var grid=anchor.closest('.form-grid');if(!grid)return null;
+  b=el('<div class="sx-dup" id="sx-dupbox" style="display:none"></div>');grid.parentNode.insertBefore(b,grid);return b;}
+async function runDupCheck(){
+  var name=v('f-name').trim(),mobile=v('f-mobile').trim(),email=v('f-email').trim(),father=v('f-father').trim(),aadhar=v('f-aadhar').trim();
+  var digits=mobile.replace(/\D/g,''),ad=aadhar.replace(/\D/g,'');
+  var box=dupBox();if(!box)return;
+  if(digits.length<10&&!/@/.test(email)&&ad.length!==12&&!(name&&father)){box.style.display='none';return;}
+  var key=[name,digits,email,father,ad,editingId||''].join('|');if(key===_dupKey)return;_dupKey=key;
+  var rows=await api('GET','/duplicates?name='+encodeURIComponent(name)+'&mobile='+encodeURIComponent(mobile)+'&father='+encodeURIComponent(father)+'&email='+encodeURIComponent(email)+'&aadhar='+encodeURIComponent(aadhar)+(editingId?'&student_id='+encodeURIComponent(editingId):''))||[];
+  if(!Array.isArray(rows)||!rows.length){box.style.display='none';return;}
+  box.innerHTML='<b>&#9888; Possible duplicate student'+(rows.length>1?'s':'')+'</b><div style="margin-top:6px">'+rows.slice(0,5).map(function(r){return '<div style="margin-top:3px">'+escH(r.student_code||('#'+r.id))+' · <b>'+escH(r.name)+'</b>'+(r.father?' s/o '+escH(r.father):'')+' · '+escH(r.mobile||'')+' · '+escH(r.university||'')+' <span class="sx-chip">'+escH(r.reason||'match')+'</span> <a onclick="showStudentDetail('+r.id+')">Open</a></div>';}).join('')+'</div>';
+  box.style.display='';
+}
+function wireDup(){['f-mobile','f-aadhar','f-email','f-father','f-name'].forEach(function(id){var x=$(id);if(!x||x.dataset.sxDup)return;x.dataset.sxDup='1';
+  x.addEventListener('blur',function(){clearTimeout(_dupT);_dupT=setTimeout(runDupCheck,150);});
+  x.addEventListener('input',function(){var d=v('f-mobile').replace(/\D/g,'');if(id==='f-mobile'&&d.length===10||id==='f-aadhar'&&v('f-aadhar').replace(/\D/g,'').length===12){clearTimeout(_dupT);_dupT=setTimeout(runDupCheck,400);}});});}
+checkDuplicateStudent=async function(name,mobile,father,email,excludeId){
+  var aadhar=v('f-aadhar');var key=[name,mobile,father,email,aadhar,excludeId||''].join('|');if(window._lastDupKey===key)return false;
+  var rows=await api('GET','/duplicates?name='+encodeURIComponent(name||'')+'&mobile='+encodeURIComponent(mobile||'')+'&father='+encodeURIComponent(father||'')+'&email='+encodeURIComponent(email||'')+'&aadhar='+encodeURIComponent(aadhar||'')+(excludeId?'&student_id='+encodeURIComponent(excludeId):''))||[];
+  if(Array.isArray(rows)&&rows.length){var msg='Possible duplicate found:\n'+rows.map(function(r){return (r.student_code||r.id)+' - '+r.name+' - '+(r.mobile||'')+' ('+(r.reason||'match')+')';}).join('\n')+'\n\nSave anyway?';if(!confirm(msg))return true;window._lastDupKey=key;}
+  return false;
+};
+
+/* ------------------------------------------------------------------ balance due in the edit form */
+function paidField(edit,paid){
+  var f=$('f-paid');if(!f)return;var lbl=f.previousElementSibling;
+  if(edit){f.readOnly=true;f.style.background='var(--slate-lt)';f.value=paid;if(lbl)lbl.innerHTML='Paid So Far (&#8377;) <span class="tip" data-tip="Total of all payments received. Use Receive Fee to add a payment.">i</span>';}
+  else{f.readOnly=false;f.style.background='';if(lbl)lbl.innerHTML='Initial Payment (&#8377;)';}
+}
+var _es=editStudent;
+editStudent=async function(id){
+  var r=await _es.apply(this,arguments);
+  try{var d=await api('GET','/students/'+id);if(d&&!d.error){var pays=d.payments||(d.student&&d.student.payments)||[];
+    var paid=pays.filter(function(p){return (p.cheque_status||'')!=='Bounced';}).reduce(function(a,p){return a+(Number(p.amount)||0);},0);
+    if(!pays.length&&d.paid!==undefined)paid=Number(d.paid)||0;
+    paidField(true,paid);calcBal();}}catch(e){}
+  _dupKey='';var b=$('sx-dupbox');if(b)b.style.display='none';
+  return r;
+};
+var _rf=resetForm;resetForm=function(){var r=_rf.apply(this,arguments);paidField(false);_dupKey='';var b=$('sx-dupbox');if(b)b.style.display='none';return r;};
+calcBal=function(){var t=parseFloat(v('f-total'))||0,p=parseFloat(v('f-paid'))||0,b=$('f-bal');if(!b)return;var bal=t-p;b.value=bal<0?'Advance ₹ '+Math.abs(bal).toLocaleString('en-IN'):'₹ '+bal.toLocaleString('en-IN');b.style.color=bal>0?'var(--rose)':'var(--em)';};
+
+/* ------------------------------------------------------------------ start */
+function start(){wireLogin();buildCalendar();wireDup();var b=document.querySelector('.l-logo h1');}
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start);else start();
+})();

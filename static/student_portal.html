@@ -858,6 +858,10 @@ var REF_CODE=null;
 (function(){
   var qs=new URLSearchParams(location.search);var ref=qs.get('ref'),c=qs.get('c');
   if(c){document.getElementById('r-code').value=c;document.getElementById('l-code').value=c;}
+  if(c){fetch('/api/public/branding?c='+encodeURIComponent(c)).then(function(r){return r.ok?r.json():null;}).then(function(b){if(!b||!b.name)return;
+    var h=document.querySelector('.auth-hd h1');if(h)h.textContent=b.name+' · Student Portal';document.title=b.name+' · Student Portal';
+    if(b.logo_url){var em=document.querySelector('.auth-hd .em');if(em){em.textContent='';var im=document.createElement('img');im.src=b.logo_url;im.alt='';im.style.cssText='width:56px;height:56px;object-fit:contain';em.appendChild(im);}}
+    if(b.brand_color)document.documentElement.style.setProperty('--sky',b.brand_color);}).catch(function(){});}
   if(ref){fetch('/api/public/ref/'+encodeURIComponent(ref)+'?hit=1',{credentials:'same-origin'}).then(function(r){return r.ok?r.json():null;}).then(function(d){
     if(!d)return;REF_CODE=ref;var b=document.getElementById('ref-banner');b.textContent='Referred by '+d.name+' \u00b7 '+d.institute;b.classList.remove('hidden');
     document.getElementById('r-ref-wrap').classList.add('hidden');document.getElementById('r-code-wrap').classList.add('hidden');}).catch(function(){});}
