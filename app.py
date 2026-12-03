@@ -3833,25 +3833,26 @@ def money_movements_sql():
     return """
     SELECT COALESCE(fp.pay_date, fp.created_at::date) AS d, 'Student Fee' AS kind, 'in' AS direction,
            COALESCE(s.name,'') || ' - ' || COALESCE(fp.fee_type,'Fee') AS particulars,
-           COALESCE(NULLIF(fp.receipt_no,''), fp.ref_no) AS ref, fp.pay_mode AS mode, fp.amount AS amount, fp.id AS rid
+           COALESCE(NULLIF(fp.receipt_no,''), fp.ref_no) AS ref, fp.pay_mode AS mode, fp.amount AS amount, fp.id AS rid,
+           fp.student_id AS link_id, COALESCE(s.name,'') AS link_name
       FROM fee_payments fp LEFT JOIN students s ON s.id=fp.student_id WHERE fp.tenant_id=%(tid)s AND COALESCE(fp.cheque_status,'')<>'Bounced'
     UNION ALL
     SELECT COALESCE(e.expense_date, e.created_at::date), 'Expense', 'out',
-           COALESCE(e.category,'Expense') || ' - ' || COALESCE(e.paid_to,''), NULL, e.pay_mode, e.amount, e.id
+           COALESCE(e.category,'Expense') || ' - ' || COALESCE(e.paid_to,''), NULL, e.pay_mode, e.amount, e.id, e.id, COALESCE(e.paid_to,'')
       FROM expenses e WHERE e.tenant_id=%(tid)s
     UNION ALL
     SELECT COALESCE(pe.pay_date, pe.created_at::date), 'University', 'out',
            COALESCE(up.university,'University') || ' - ' || COALESCE(up.student,'') || ' (' || COALESCE(up.fee_type,'') || ')',
-           pe.ref_no, pe.pay_mode, pe.amount, pe.id
+           pe.ref_no, pe.pay_mode, pe.amount, pe.id, pe.payable_id, COALESCE(up.student,'')
       FROM university_payment_entries pe JOIN university_payables up ON up.id=pe.payable_id WHERE pe.tenant_id=%(tid)s
     UNION ALL
     SELECT COALESCE(a.pay_date, a.created_at::date), 'Associate', 'out',
-           COALESCE(a.name,'') || ' - ' || COALESCE(a.student,''), a.utr, a.pay_mode, a.paid_amount, a.id
+           COALESCE(a.name,'') || ' - ' || COALESCE(a.student,''), a.utr, a.pay_mode, a.paid_amount, a.id, COALESCE(a.parent_id, a.id), COALESCE(a.student,'')
       FROM associates a WHERE a.tenant_id=%(tid)s AND COALESCE(a.paid_amount,0)>0
        AND (a.parent_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM associates c WHERE c.parent_id=a.id))
     UNION ALL
     SELECT COALESCE(r.pay_date, r.created_at::date), 'Reference', 'out',
-           COALESCE(r.name,'') || ' - ' || COALESCE(r.student,''), r.utr, r.pay_mode, r.paid_amount, r.id
+           COALESCE(r.name,'') || ' - ' || COALESCE(r.student,''), r.utr, r.pay_mode, r.paid_amount, r.id, COALESCE(r.parent_id, r.id), COALESCE(r.student,'')
       FROM references_ r WHERE r.tenant_id=%(tid)s AND COALESCE(r.paid_amount,0)>0
        AND (r.parent_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM references_ c WHERE c.parent_id=r.id))
     """
@@ -3939,9 +3940,89 @@ def accounts_daybook():
         if r['direction'] == 'in': bal += amt; tin += amt
         else: bal -= amt; tout += amt
         out.append({'date': r['d'].isoformat() if r['d'] else None, 'kind': r['kind'], 'particulars': r['particulars'], 'ref': r['ref'],
+                    'rid': r['rid'], 'link_id': r['link_id'], 'link_name': r['link_name'],
                     'mode': r['mode'] or 'Cash', 'in': amt if r['direction'] == 'in' else 0, 'out': amt if r['direction'] == 'out' else 0, 'balance': round(bal, 2)})
     return jsonify({'opening': round(opening, 2), 'closing': round(bal, 2), 'total_in': tin, 'total_out': tout, 'rows': out,
                     'opening_date': ob_date.isoformat() if ob_date else None})
+
+@app.route('/api/accounts/daybook/delete', methods=['POST'])
+@login_required
+@require_perm('can_manage_accounts')
+def accounts_daybook_delete():
+    """Delete several Day Book entries at once. Each entry is removed from its own section:
+    Student Fee -> fee payment (student paid recalculated), University -> payment entry (payable recalculated),
+    Expense -> expense, Associate/Reference -> part payout deleted, or for a record without part payouts
+    the paid amount is cleared (the commission record itself is kept)."""
+    d = request.json or {}
+    if d.get('confirm') != 'DELETE':
+        return jsonify({'error': 'Type DELETE to confirm'}), 400
+    items = d.get('items') or []
+    if not isinstance(items, list) or not items:
+        return jsonify({'error': 'Select at least one entry'}), 400
+    tid = current_tenant_id(); uid = session['user_id']; perms = {} if is_super_admin() else get_user_perms(uid)
+    can = lambda p: is_super_admin() or bool(perms.get(p))
+    done, skipped, touched_students, touched_payables = 0, [], set(), set()
+    for it in items[:1000]:
+        kind = (it or {}).get('kind'); 
+        try: rid = int((it or {}).get('rid'))
+        except (TypeError, ValueError): continue
+        try:
+            if kind == 'Student Fee':
+                if not can('can_add_payment'): skipped.append({'kind': kind, 'rid': rid, 'reason': 'No permission to delete fee payments'}); continue
+                fp = q("SELECT * FROM fee_payments WHERE id=%s AND tenant_id=%s", (rid, tid), one=True)
+                if not fp: skipped.append({'kind': kind, 'rid': rid, 'reason': 'Not found'}); continue
+                q("DELETE FROM fee_payments WHERE id=%s", (rid,), commit=True)
+                if fp.get('installment_id'):
+                    iid = fp['installment_id']
+                    q("""UPDATE fee_installments SET status=CASE WHEN COALESCE((SELECT SUM(amount) FROM fee_payments WHERE installment_id=%s),0) >= amount THEN 'Paid' ELSE 'Pending' END,
+                         paid_date=CASE WHEN COALESCE((SELECT SUM(amount) FROM fee_payments WHERE installment_id=%s),0) >= amount THEN paid_date ELSE NULL END WHERE id=%s""", (iid, iid, iid), commit=True)
+                touched_students.add(fp['student_id'])
+                log_action('Delete', 'Payment', fp['student_id'], f"Day Book bulk delete {fp.get('receipt_no') or '#'+str(rid)} Rs{fp.get('amount')}")
+            elif kind == 'University':
+                e = q("SELECT * FROM university_payment_entries WHERE id=%s AND tenant_id=%s", (rid, tid), one=True)
+                if not e: skipped.append({'kind': kind, 'rid': rid, 'reason': 'Not found'}); continue
+                q("DELETE FROM university_payment_entries WHERE id=%s", (rid,), commit=True)
+                touched_payables.add(e['payable_id'])
+                log_action('Delete', 'University Payment', e['payable_id'], f"Day Book bulk delete Rs{e.get('amount')}")
+            elif kind == 'Expense':
+                ex = q("SELECT * FROM expenses WHERE id=%s AND tenant_id=%s", (rid, tid), one=True)
+                if not ex: skipped.append({'kind': kind, 'rid': rid, 'reason': 'Not found'}); continue
+                q("UPDATE expenses SET recurring_parent_id=NULL WHERE recurring_parent_id=%s", (rid,), commit=True)
+                q("DELETE FROM expenses WHERE id=%s", (rid,), commit=True)
+                if ex.get('bill_path'): delete_upload(ex['bill_path'])
+                log_action('Delete', 'Expense', rid, f"Day Book bulk delete {ex.get('category')} Rs{ex.get('amount')}")
+            elif kind in ('Associate', 'Reference'):
+                table = 'associates' if kind == 'Associate' else 'references_'
+                if not can('can_manage_associates' if kind == 'Associate' else 'can_manage_references'):
+                    skipped.append({'kind': kind, 'rid': rid, 'reason': f'No permission to manage {table.rstrip("_")}'}); continue
+                row = q(f"SELECT * FROM {table} WHERE id=%s AND tenant_id=%s", (rid, tid), one=True)
+                if not row: skipped.append({'kind': kind, 'rid': rid, 'reason': 'Not found'}); continue
+                if row.get('parent_id'):
+                    q(f"DELETE FROM {table} WHERE id=%s", (rid,), commit=True)
+                    par = q(f"SELECT * FROM {table} WHERE id=%s", (row['parent_id'],), one=True)
+                    if par:
+                        tot = float(q(f"SELECT COALESCE(SUM(paid_amount),0) AS t FROM {table} WHERE parent_id=%s", (par['id'],), one=True)['t'] or 0)
+                        st = 'Paid' if tot >= float(par.get('amount') or 0) > 0 else ('Partial' if tot > 0 else 'Pending')
+                        q(f"UPDATE {table} SET paid_amount=%s, status=%s WHERE id=%s", (tot, st, par['id']), commit=True)
+                else:
+                    q(f"UPDATE {table} SET paid_amount=0, status='Pending' WHERE id=%s", (rid,), commit=True)
+                log_action('Delete', kind, rid, f"Day Book bulk delete payout {row.get('name')} Rs{row.get('paid_amount')}")
+            else:
+                skipped.append({'kind': kind, 'rid': rid, 'reason': 'Unknown entry type'}); continue
+            done += 1
+        except Exception as ex:
+            try: get_db().rollback()
+            except Exception: pass
+            skipped.append({'kind': kind, 'rid': rid, 'reason': str(ex)[:120]})
+    for sid in touched_students:
+        q("UPDATE students SET paid="+PAID_SUM_SQL+" WHERE id=%s", (sid, sid), commit=True)
+    for pid in touched_payables:
+        recompute_univ_payable(pid)
+        pr = q("SELECT student_id FROM university_payables WHERE id=%s", (pid,), one=True)
+        if pr and pr.get('student_id'):
+            try: refresh_student_univ_fee(pr['student_id'])
+            except Exception: pass
+    return jsonify({'success': True, 'deleted': done, 'skipped': skipped})
 
 @app.route('/api/accounts/pnl')
 @login_required
