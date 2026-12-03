@@ -949,7 +949,32 @@ def partner_me():
                   'decided': decided, 'paid': paid, 'pending': max(decided - paid, 0)},
         'students': [serialize(s) for s in studs],
         'commission': [serialize(r) for r in rows], 'payouts': [serialize(r) for r in parts],
+        'khata': _safe_khata(p),
     })
+
+
+def _safe_khata(p):
+    kh = sys.modules.get('khata')
+    if not kh:
+        return None
+    try:
+        return serialize_deep(kh.partner_khata(p))
+    except Exception as ex:
+        core.get_db().rollback()
+        print('partner khata failed:', ex)
+        return None
+
+
+def serialize_deep(v):
+    if isinstance(v, dict):
+        return {k: serialize_deep(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [serialize_deep(x) for x in v]
+    if hasattr(v, 'isoformat'):
+        return v.isoformat()
+    if v.__class__.__name__ == 'Decimal':
+        return float(v)
+    return v
 
 
 @extras_bp.route('/api/partner/change-password', methods=['POST'])

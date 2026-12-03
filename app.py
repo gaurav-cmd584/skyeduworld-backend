@@ -585,8 +585,13 @@ def enforce_read_only_tenant():
         return None
     if is_super_admin() or not session.get('user_id'):
         return None
+    if request.path.startswith(('/api/subscription', '/api/terms', '/api/change-password', '/api/notifications', '/api/login')):
+        return None
     tenant = q("SELECT status FROM tenants WHERE id=%s", (current_tenant_id(),), one=True) if current_tenant_id() else None
-    if tenant and (tenant.get('status') or '').lower() in ('read only','readonly','suspended'):
+    st = (tenant.get('status') or '').lower() if tenant else ''
+    if st == 'expired':
+        return jsonify({'error':'Your subscription has expired. Renew it from Settings › My Subscription to continue adding or editing data.', 'expired': True}), 403
+    if st in ('read only','readonly','suspended'):
         return jsonify({'error':'This account is in read-only mode. You can view data but cannot add, edit or delete.'}), 403
     return None
 
@@ -631,23 +636,24 @@ def user_payload(user):
         'id':user['id'],'username':user['username'],'full_name':user['full_name'],'role':user['role'],
         'tenant_id':user.get('tenant_id'),'permissions':perms,'assigned_universities':univs,
         'active_session':serialize(active_sess) if active_sess else None,
-        'impersonating': bool(session.get('owner_user_id'))}
+        'impersonating': bool(session.get('owner_user_id')),
+        **(sys.modules['saas'].saas_payload(user) if sys.modules.get('saas') else {})}
 
 def subscription_block(user):
     if not user or user.get('role') == 'Super Admin': return None
     tenant = q("SELECT id,status,subscription_end,grace_days FROM tenants WHERE id=%s", (user.get('tenant_id'),), one=True) if user.get('tenant_id') else None
     if not tenant: return None
     status = (tenant.get('status') or 'Active').lower()
-    if status in ('inactive','expired','blocked'):
-        return 'Your subscription is inactive or expired. Please contact Sky Eduworld.'
+    if status in ('inactive','blocked','closed'):
+        return 'This account is not active. Please contact your software provider.'
     end_date = _date_value(tenant.get('subscription_end'))
     if end_date:
         days = (date.today() - end_date).days
         grace = int(tenant.get('grace_days') or 0)
-        if days > grace:
+        if days > grace and status != 'expired':
+            # Expired accounts can still sign in (read-only) so they can see their data and renew.
             try: q("UPDATE tenants SET status='Expired' WHERE id=%s", (tenant.get('id'),), commit=True)
             except Exception: pass
-            return 'Your subscription has expired. Please contact Sky Eduworld.'
     return None
 
 def tenant_limit(tid, field):
@@ -712,20 +718,32 @@ def next_receipt_no(payment_id=None, tenant_id=None):
             n = int(datetime.now().timestamp())
     return f"{prefix}/{year}/{str(n).zfill(5)}"
 
-def duplicate_candidates(name=None, mobile=None, email=None, father=None, tenant_id=None, exclude_student_id=None):
+def duplicate_candidates(name=None, mobile=None, email=None, father=None, tenant_id=None, exclude_student_id=None, aadhar=None):
+    """Students of the same client that look like the same person (mobile / email / Aadhaar / name + father)."""
     tenant_id = tenant_id or current_tenant_id()
     params = [tenant_id]
-    sql = "SELECT id,student_code,name,father,mobile,email,course,university,'student' AS type FROM students WHERE tenant_id=%s"
+    sql = """SELECT id,student_code,name,father,mobile,email,course,university,status,'student' AS type,
+                    CASE WHEN %s<>'' AND RIGHT(regexp_replace(COALESCE(mobile,''),'\\D','','g'),10)=%s THEN 'Same mobile'
+                         WHEN %s<>'' AND LOWER(COALESCE(email,''))=LOWER(%s) THEN 'Same email'
+                         WHEN %s<>'' AND regexp_replace(COALESCE(aadhar,''),'\\D','','g')=%s THEN 'Same Aadhaar'
+                         ELSE 'Same name and father' END AS reason
+             FROM students WHERE tenant_id=%s"""
+    mob = re.sub(r'\D', '', mobile or '')[-10:]
+    em = (email or '').strip()
+    ad = re.sub(r'\D', '', aadhar or '')
+    params = [mob, mob, em, em, ad, ad, tenant_id]
     clauses = []
-    if mobile: clauses.append("mobile=%s"); params.append(mobile)
-    if email: clauses.append("LOWER(email)=LOWER(%s)"); params.append(email)
-    if name and father:
+    if len(mob) == 10: clauses.append("RIGHT(regexp_replace(COALESCE(mobile,''),'\\D','','g'),10)=%s"); params.append(mob)
+    if em: clauses.append("LOWER(email)=LOWER(%s)"); params.append(em)
+    if len(ad) == 12: clauses.append("regexp_replace(COALESCE(aadhar,''),'\\D','','g')=%s"); params.append(ad)
+    if name and father and name.strip() and father.strip():
         clauses.append("(LOWER(TRIM(name))=LOWER(TRIM(%s)) AND LOWER(TRIM(COALESCE(father,'')))=LOWER(TRIM(%s)))")
         params += [name, father]
-    if exclude_student_id:
-        clauses.append("id<>%s"); params.append(int(exclude_student_id))
     if not clauses: return []
-    rows = q(sql + " AND (" + " OR ".join(clauses) + ") ORDER BY id DESC LIMIT 8", params)
+    sql += " AND (" + " OR ".join(clauses) + ")"
+    if exclude_student_id:
+        sql += " AND id<>%s"; params.append(int(exclude_student_id))
+    rows = q(sql + " ORDER BY id DESC LIMIT 8", params)
     return [serialize(r) for r in rows]
 
 # Every university payable's paid_amount must equal the sum of its dated payment
@@ -1082,6 +1100,12 @@ try:
 except Exception as _sp_ex:
     print('student_portal blueprint not loaded:', _sp_ex)
 try:
+    from saas import saas_bp
+    app.register_blueprint(saas_bp)
+except Exception as _sa_ex:
+    import traceback; traceback.print_exc()
+    print('saas blueprint not loaded:', _sa_ex)
+try:
     from khata import khata_bp
     app.register_blueprint(khata_bp)
 except Exception as _kh_ex:
@@ -1241,6 +1265,15 @@ def login():
     blocked = subscription_block(user)
     if blocked:
         return jsonify({'error': blocked}), 403
+    sa = sys.modules.get('saas')
+    if sa:
+        second = sa.login_second_factor(user)
+        if second is not None:
+            return second
+    return complete_login(user, ip)
+
+def complete_login(user, ip):
+    """Create the staff session (after password, and OTP when two-step verification is on)."""
     token = str(uuid.uuid4())
     csrf_token = secrets.token_hex(16)
     q("UPDATE users SET session_token=%s, failed_logins=0, locked_until=NULL, last_login=NOW() WHERE id=%s", (token, user['id']), commit=True)
@@ -1433,7 +1466,7 @@ def smart_search():
 @app.route('/api/duplicates')
 @login_required
 def duplicate_check():
-    rows = duplicate_candidates(request.args.get('name'), request.args.get('mobile'), request.args.get('email'), request.args.get('father'), current_tenant_id(), request.args.get('student_id'))
+    rows = duplicate_candidates(request.args.get('name'), request.args.get('mobile'), request.args.get('email'), request.args.get('father'), current_tenant_id(), request.args.get('student_id'), request.args.get('aadhar'))
     return jsonify(rows)
 
 @app.route('/api/students/<int:sid>/timeline')
@@ -2485,7 +2518,9 @@ def add_lead_followup(lid):
 @require_perm('can_manage_leads')
 def delete_lead(lid):
     tf,tp = tenant_filter('', include_super=True)
-    q("DELETE FROM leads WHERE id=%s"+tf, (lid,*tp), commit=True); return jsonify({'success':True})
+    row = q_ret("DELETE FROM leads WHERE id=%s"+tf+" RETURNING id", (lid,*tp))
+    if not row: return jsonify({'error':'Lead not found'}), 404
+    return jsonify({'success':True})
 
 # ASSOCIATES
 @app.route('/api/associates', methods=['GET'])
@@ -2803,7 +2838,9 @@ def university_mou(uid_):
 @require_perm('can_manage_universities')
 def delete_university(uid_):
     tf,tp = tenant_filter('', include_super=True)
-    q("DELETE FROM universities WHERE id=%s"+tf, (uid_,*tp), commit=True); return jsonify({'success':True})
+    row = q_ret("DELETE FROM universities WHERE id=%s"+tf+" RETURNING id", (uid_,*tp))
+    if not row: return jsonify({'error':'University not found'}), 404
+    return jsonify({'success':True})
 
 @app.route('/api/universities/<int:uid_>/guides', methods=['POST'])
 @login_required
@@ -3360,7 +3397,7 @@ def get_users():
         tenant_id = current_tenant_id()
     if not is_super_admin() and tenant_id != current_tenant_id():
         return jsonify({'error':'Tenant access denied'}), 403
-    rows = q("SELECT u.id,u.tenant_id,t.name AS tenant_name,u.username,u.full_name,u.role,u.is_active,u.last_login,u.created_at FROM users u LEFT JOIN tenants t ON t.id=u.tenant_id WHERE u.tenant_id=%s ORDER BY u.id", (tenant_id,))
+    rows = q("SELECT u.id,u.tenant_id,t.name AS tenant_name,u.username,u.full_name,u.role,u.is_active,u.last_login,u.created_at,u.email,u.twofa_enabled FROM users u LEFT JOIN tenants t ON t.id=u.tenant_id WHERE u.tenant_id=%s ORDER BY u.id", (tenant_id,))
     result = []
     for r in rows:
         sr = serialize(r); sr['permissions'] = get_user_perms(r['id'])
@@ -3392,6 +3429,9 @@ def add_user():
         tenant_id = current_tenant_id()
     limit_error = check_tenant_limit(tenant_id, 'users')
     if limit_error: return jsonify({'error':limit_error}), 403
+    if sys.modules.get('saas'):
+        pe = sys.modules['saas'].password_policy_error(tenant_id, d.get('password',''))
+        if pe: return jsonify({'error':pe}), 400
     try:
         new_user = q_ret("INSERT INTO users (tenant_id,username,password,full_name,role) VALUES (%s,%s,%s,%s,%s) RETURNING id",
                          (tenant_id,d.get('username'), hash_pw(d.get('password','')), d.get('full_name'), d.get('role','Staff')))
@@ -3423,7 +3463,7 @@ def add_user():
     for univ_id in d.get('assigned_university_ids',[]):
         try: q_ret("INSERT INTO user_universities (user_id,university_id) VALUES (%s,%s) RETURNING id", (uid,univ_id))
         except Exception: get_db().rollback()
-    notify_user(uid,'Welcome!',f"Welcome to Sky Eduworld, {d.get('full_name')}!",'success')
+    notify_user(uid,'Welcome!',f"Welcome, {d.get('full_name')}!",'success')
     log_action('Add','User',uid,d.get('full_name'))
     return jsonify({'success':True,'id':uid}), 201
 
@@ -3439,7 +3479,10 @@ def update_user(uid):
     if d.get('full_name') or d.get('role'):
         q("UPDATE users SET full_name=%s,role=%s WHERE id=%s", (d.get('full_name'),d.get('role'),uid), commit=True)
     if d.get('new_password'):
-        if len(d['new_password']) < 6: return jsonify({'error':'Min 6 chars'}), 400
+        if len(d['new_password']) < 6: return jsonify({'error':'Password must be at least 6 characters'}), 400
+        if sys.modules.get('saas'):
+            pe = sys.modules['saas'].password_policy_error(target.get('tenant_id'), d['new_password'])
+            if pe: return jsonify({'error':pe}), 400
         q("UPDATE users SET password=%s WHERE id=%s", (hash_pw(d['new_password']),uid), commit=True)
     if 'permissions' in d:
         perms = d['permissions']
@@ -3630,7 +3673,10 @@ def change_password():
     if not user: return jsonify({'error':'Account not found'}), 404
     if not verify_pw(user.get('password'), d.get('old_password','')): return jsonify({'error':'Current password is wrong'}), 400
     new_pw = d.get('new_password','')
-    if len(new_pw) < 6: return jsonify({'error':'Min 6 characters'}), 400
+    if len(new_pw) < 6: return jsonify({'error':'Password must be at least 6 characters'}), 400
+    if sys.modules.get('saas'):
+        pe = sys.modules['saas'].password_policy_error(user.get('tenant_id'), new_pw)
+        if pe: return jsonify({'error':pe}), 400
 
     # Rotate the session token on password change so every OTHER device/browser
     # this account is currently logged in on gets signed out immediately. Only

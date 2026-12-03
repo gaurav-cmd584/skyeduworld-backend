@@ -13,7 +13,7 @@ A payment to a party (or a lump-sum payment straight to a university) is stored 
 Whatever is not allocated stays as an advance with the party and can be allocated later.
 """
 import sys, re
-from datetime import date
+from datetime import date, timedelta
 from flask import Blueprint, request, jsonify, session
 
 core = sys.modules.get('app')
@@ -314,6 +314,11 @@ def party_statement(pid):
         return jsonify({'error': 'Party not found'}), 404
     if not (can(KIND_PERM[p['kind']][0]) or can(KIND_PERM[p['kind']][1])):
         return jsonify({'error': 'You do not have permission for this action.'}), 403
+    return jsonify(build_statement(p))
+
+
+def build_statement(p):
+    pid = p['id']
     table = KIND_TABLE[p['kind']]
     comm = commission_rows(p)
     lines = []
@@ -357,8 +362,27 @@ def party_statement(pid):
         bal += num(l['debit']) - num(l['credit'])
         l['balance'] = round(bal, 2)
     univ_items = university_open_items(party_universities(p), p['tenant_id']) if p['kind'] == 'Mediator' else []
-    return jsonify({'party': serialize(p), 'summary': party_summary(p), 'lines': lines, 'commission': comm,
-                    'open_commission': [r for r in comm if r['balance'] > 0], 'open_university': univ_items, 'payments': payments})
+    return {'party': serialize(p), 'summary': party_summary(p), 'lines': lines, 'commission': comm,
+            'open_commission': [r for r in comm if r['balance'] > 0], 'open_university': univ_items, 'payments': payments}
+
+
+def partner_khata(partner):
+    """Read-only khata for the Partner Portal: the party with the same name or email."""
+    kind = 'Mediator' if partner['kind'] == 'associate' else 'Provider'
+    p = q("""SELECT * FROM parties WHERE tenant_id=%s AND kind=%s AND (LOWER(name)=LOWER(%s)
+             OR (COALESCE(email,'')<>'' AND LOWER(email)=LOWER(COALESCE(%s,'')))) ORDER BY (LOWER(name)=LOWER(%s)) DESC, id LIMIT 1""",
+          (partner['tenant_id'], kind, partner['name'], partner.get('email'), partner['name']), one=True)
+    if not p:
+        return None
+    st = build_statement(p)
+    univ_paid = []
+    for x in st['payments']:
+        for a in x['allocations']:
+            if a['type'] == 'university':
+                univ_paid.append({'date': x.get('pay_date'), 'student': a.get('student'), 'detail': a.get('detail'), 'amount': a['amount'], 'payment_id': x['id']})
+    keep = ('date', 'type', 'particulars', 'ref', 'mode', 'debit', 'credit', 'balance')
+    return {'summary': st['summary'], 'lines': [{k: l.get(k) for k in keep} for l in st['lines']], 'university_paid': univ_paid,
+            'open_university': [{k: r.get(k) for k in ('student', 'university', 'fee_type', 'amount', 'paid_amount', 'balance', 'due_date')} for r in st['open_university']]}
 
 
 def allocations_of(pp_id):
@@ -901,3 +925,42 @@ def health_fix():
             n += 1
     core.log_action('Fix', 'Data Check', None, f"{key} {action} ({n})")
     return jsonify({'success': True, 'fixed': n})
+
+
+# --------------------------------------------------------------------------- calendar
+@khata_bp.route('/api/calendar')
+@core.login_required
+def calendar_events():
+    """Everything with a date in one place: follow-ups, lead call-backs, fee instalments due, university fees due."""
+    t_id = tid()
+    d_from = core.parse_date_value(request.args.get('from')) or date.today().replace(day=1).isoformat()
+    d_to = core.parse_date_value(request.args.get('to')) or (date.fromisoformat(str(d_from)) + timedelta(days=42)).isoformat()
+    uid = session['user_id']
+    fs, fp = core.student_filter(uid, 's')
+    ev = []
+    for r in q(f"""SELECT f.id, f.next_date AS d, f.note, f.follow_type, f.student_id, f.lead_id, s.name AS sname, l.name AS lname
+                   FROM follow_ups f LEFT JOIN students s ON s.id=f.student_id LEFT JOIN leads l ON l.id=f.lead_id
+                   WHERE f.tenant_id=%s AND f.next_date BETWEEN %s AND %s AND COALESCE(f.status,'Pending')<>'Done'
+                   AND (f.created_by=%s OR %s)""", (t_id, d_from, d_to, uid, core.is_admin())):
+        ev.append({'date': str(r['d']), 'type': 'followup', 'title': (r['sname'] or r['lname'] or 'Follow-up'),
+                   'detail': f"{r.get('follow_type') or 'Call'}: {r.get('note') or ''}", 'student_id': r['student_id'], 'lead_id': r['lead_id']})
+    if core.has_any_perm('can_manage_leads', 'can_view_all_students') or core.is_admin():
+        try:
+            for r in q("""SELECT id, name, mobile, status, follow_up_date AS d FROM leads WHERE tenant_id=%s AND follow_up_date BETWEEN %s AND %s
+                          AND COALESCE(status,'') NOT IN ('Converted','Lost')""", (t_id, d_from, d_to)):
+                ev.append({'date': str(r['d']), 'type': 'lead', 'title': r['name'], 'detail': f"Lead call-back ({r.get('status') or 'New'}) {r.get('mobile') or ''}", 'lead_id': r['id']})
+        except Exception:
+            core.get_db().rollback()
+    if core.has_any_perm('can_view_payments', 'can_add_payment', 'can_view_all_students') or core.is_admin():
+        for r in q(f"""SELECT i.id, i.due_date AS d, i.amount, i.fee_type, s.id AS sid, s.name, s.mobile FROM fee_installments i JOIN students s ON s.id=i.student_id
+                       WHERE i.tenant_id=%s AND i.due_date BETWEEN %s AND %s AND COALESCE(i.status,'Pending')<>'Paid' {fs}""", [t_id, d_from, d_to] + fp):
+            ev.append({'date': str(r['d']), 'type': 'fee', 'title': r['name'], 'detail': f"{r.get('fee_type') or 'Fee'} due Rs. {num(r['amount']):,.0f}",
+                       'amount': num(r['amount']), 'student_id': r['sid']})
+    if core.has_any_perm('can_view_accounts', 'can_manage_accounts') or core.is_admin():
+        for r in q("""SELECT id, due_date AS d, university, student, student_id, fee_type, amount, paid_amount FROM university_payables
+                      WHERE tenant_id=%s AND due_date BETWEEN %s AND %s AND COALESCE(amount,0) > COALESCE(paid_amount,0)""", (t_id, d_from, d_to)):
+            ev.append({'date': str(r['d']), 'type': 'university', 'title': r['university'] or 'University',
+                       'detail': f"{r.get('student') or ''} - {r.get('fee_type') or 'Fee'} Rs. {num(r['amount']) - num(r['paid_amount']):,.0f} to pay",
+                       'amount': round(num(r['amount']) - num(r['paid_amount']), 2), 'student_id': r['student_id'], 'payable_id': r['id']})
+    ev.sort(key=lambda e: (e['date'], e['type']))
+    return jsonify({'from': str(d_from), 'to': str(d_to), 'events': ev})
