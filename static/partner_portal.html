@@ -54,7 +54,7 @@ table{width:100%;border-collapse:collapse;font-size:13px}th{text-align:left;font
   <div class="auth-box">
     <div class="logo">&#129309;</div>
     <h1>Partner Portal</h1>
-    <div class="sub">For associates and references</div>
+    <div class="sub">For university mediators and admission providers</div>
     <label>Email</label><input id="l-email" type="email" autocomplete="username">
     <label>Password</label><input id="l-pass" type="password" autocomplete="current-password">
     <div id="l-code-wrap" class="hidden"><label>Institute Code</label><input id="l-code"></div>
@@ -125,7 +125,7 @@ async function load(){
   ME=await api('GET','/api/partner/me');
   document.getElementById('auth').classList.add('hidden');document.getElementById('app').classList.remove('hidden');
   document.getElementById('t-inst').textContent=ME.institute||'';document.title='Partner Portal - '+(ME.institute||'');
-  document.getElementById('t-who').textContent=ME.name+' · '+(ME.kind==='associate'?'Associate':'Reference')+' · Code '+ME.ref_code;
+  document.getElementById('t-who').textContent=ME.name+' · '+(ME.kind==='associate'?'University Mediator':'Admission Provider')+' · Code '+ME.ref_code;
   var lg=document.getElementById('t-logo');if(ME.logo_url){lg.src=ME.logo_url;lg.classList.remove('hidden');}
   var s=ME.stats;
   document.getElementById('stats').innerHTML=[['Students referred',s.students,''],['Admitted',s.admitted,'g'],['Commission',inr(s.decided),''],['Received',inr(s.paid),'g'],['Pending',inr(s.pending),s.pending>0?'a':'g']].map(function(x){return '<div class="stat '+x[2]+'"><div class="l">'+x[0]+'</div><div class="v">'+x[1]+'</div></div>';}).join('');
