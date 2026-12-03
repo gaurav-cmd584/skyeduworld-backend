@@ -263,6 +263,9 @@ tr.s-row:hover{background:var(--sky-lt)}
 .cred-box{background:#F8FAFC;border:1px solid var(--bd);border-radius:10px;padding:12px}.cred-box pre{white-space:pre-wrap;font-size:12px;margin:0;font-family:'Courier New',monospace}
 #uq-qr svg,#pl-qr svg,#pe-qr svg{width:100%;height:auto}
 @media(max-width:700px){.tpl-row{grid-template-columns:1fr}}
+
+#daybook-table tr.db-row{cursor:pointer}#daybook-table tr.db-row:hover td{background:var(--sky-lt)}.db-open{font-size:11px;font-weight:700;color:var(--sky);white-space:nowrap;opacity:0}#daybook-table tr.db-row:hover .db-open{opacity:1}
+@keyframes rowflash{0%,60%{background:#FEF3C7}100%{background:transparent}}tr.row-flash td{animation:rowflash 2.2s ease-out}
 </style>
 </head><body>
 <div id="login-screen">
@@ -411,7 +414,7 @@ tr.s-row:hover{background:var(--sky-lt)}
           <div class="card"><div class="card-hd"><div><div class="card-title">University Payable Accounts</div><div class="card-sub">Payable, part payments and balance per component <span class="tip" data-tip="Use the Payments button to record each payment with its date.">i</span></div></div><button class="btn btn-p btn-sm" onclick="addUniversityPayPrompt()">+ University Payable</button></div><div class="tw"><table><thead><tr><th>Student</th><th>University</th><th>Fee Type</th><th>Due Date</th><th>Payable</th><th>Paid</th><th>Balance</th><th>Last Paid</th><th>Status</th><th>Remarks</th><th>Actions</th></tr><tr class="filter-row"><th><input class="fi" id="uf-student" oninput="renderAccountRows()" placeholder="Student"></th><th><input class="fi" id="uf-univ" oninput="renderAccountRows()" placeholder="University"></th><th><input class="fi" id="uf-type" oninput="renderAccountRows()" placeholder="Type"></th><th><select class="fi" id="uf-due" onchange="renderAccountRows()"><option value="">All</option><option value="overdue">Overdue</option><option value="upcoming">Upcoming</option><option value="none">No due date</option></select></th><th></th><th></th><th><select class="fi" id="uf-bal" onchange="renderAccountRows()"><option value="">All</option><option value="due">Balance</option><option value="clear">Clear</option><option value="overpaid">Overpaid</option></select></th><th></th><th><input class="fi" id="uf-status" oninput="renderAccountRows()" placeholder="Status"></th><th><input class="fi" id="uf-rem" oninput="renderAccountRows()" placeholder="Remarks"></th><th></th></tr></thead><tbody id="upay-table"><tr><td colspan="99" style="text-align:center;color:var(--slate);padding:22px">Loading&#8230;</td></tr></tbody></table></div></div>
         </div>
         <div class="acct-pane" id="acct-pane-daybook">
-          <div class="card"><div class="card-hd"><div><div class="card-title">Day Book / Cash Book</div><div class="card-sub" id="db-sub"></div></div><div class="card-acts"><select class="fi" id="db-mode" style="width:auto;padding:5px 8px;font-size:11px" onchange="loadDaybook()"><option value="all">Cash + Bank</option><option value="cash">Cash book only</option><option value="bank">Bank / online only</option></select></div></div><div class="db-summary" id="db-summary"></div><div class="tw"><table><thead><tr><th>Date</th><th>Type</th><th>Particulars</th><th>Ref / Receipt</th><th>Mode</th><th>In</th><th>Out</th><th>Balance</th></tr></thead><tbody id="daybook-table"></tbody></table></div></div>
+          <div class="card"><div class="card-hd"><div><div class="card-title">Day Book / Cash Book <span class="tip" data-tip="Click any entry to open it in its own section (student ledger, university payments, expense or associate/reference record).">i</span></div><div class="card-sub" id="db-sub"></div></div><div class="card-acts"><select class="fi" id="db-kind" style="width:auto;padding:5px 8px;font-size:11px" onchange="renderDaybook()"><option value="">All types</option><option>Student Fee</option><option>University</option><option>Expense</option><option>Associate</option><option>Reference</option></select><select class="fi" id="db-mode" style="width:auto;padding:5px 8px;font-size:11px" onchange="loadDaybook()"><option value="all">Cash + Bank</option><option value="cash">Cash book only</option><option value="bank">Bank / online only</option></select><button class="btn btn-r btn-sm" id="db-del" style="display:none" onclick="deleteDaybookSelected()">Delete selected (0)</button></div></div><div class="db-summary" id="db-summary"></div><div class="tw"><table><thead><tr><th class="db-chk"><input type="checkbox" id="db-all" onchange="dbToggleAll(this)"></th><th>Date</th><th>Type</th><th>Particulars</th><th>Ref / Receipt</th><th>Mode</th><th>In</th><th>Out</th><th>Balance</th><th></th></tr></thead><tbody id="daybook-table"></tbody></table></div></div>
         </div>
         <div class="acct-pane" id="acct-pane-pnl">
           <div class="card"><div class="card-hd"><div><div class="card-title">Profit &amp; Loss (Month-wise)</div><div class="card-sub">Cash basis: money actually received and paid</div></div><div class="card-acts"><button class="btn btn-g btn-sm" onclick="exportPnl('excel')">Excel</button><button class="btn btn-g btn-sm" onclick="exportPnl('pdf')">PDF</button></div></div><div class="tw"><table><thead><tr><th>Month</th><th>Fee Received</th><th>University Paid</th><th>Associate Paid</th><th>Reference Paid</th><th>Expenses</th><th>Total Out</th><th>Net Profit</th></tr></thead><tbody id="pnl-table"></tbody><tfoot id="pnl-foot"></tfoot></table></div></div>
@@ -2291,11 +2294,64 @@ async function saveUpayPayment(){
 }
 async function deleteUpayPayment(eid){if(!confirm('Delete this payment entry?'))return;var r=await api('DELETE','/accounts/university-payment-entries/'+eid);if(r&&!r.error){toast('Payment deleted','ok');await openUpayPayments(_upayPayId);loadAccounts();}}
 // ---- day book / P&L / staff / opening balance
+var _dbData={rows:[]},_dbSel=new Set();
 async function loadDaybook(){
   var mode=document.getElementById('db-mode').value,d=await api('GET','/accounts/daybook'+acctQS()+'&mode='+mode)||{};
   var r=acctRange();document.getElementById('db-sub').textContent='Period: '+r.label+(d.opening_date?' · Opening balance date: '+fmtDay(d.opening_date):'');
-  document.getElementById('db-summary').innerHTML='<div><span class="cm">Opening Balance</span><b>'+rs(d.opening)+'</b></div><div><span class="cm">Total In</span><b style="color:var(--em)">'+rs(d.total_in)+'</b></div><div><span class="cm">Total Out</span><b style="color:var(--rose)">'+rs(d.total_out)+'</b></div><div><span class="cm">Closing Balance</span><b>'+rs(d.closing)+'</b></div>';
-  document.getElementById('daybook-table').innerHTML=(d.rows||[]).map(function(x){return '<tr><td>'+escH(x.date||'')+'</td><td><span class="tag '+(x.in?'tgr':'tr')+'">'+escH(x.kind)+'</span></td><td>'+escH(x.particulars||'')+'</td><td class="cm">'+escH(x.ref||'')+'</td><td class="cm">'+escH(x.mode||'')+'</td><td style="color:var(--em)">'+(x.in?rs(x.in):'')+'</td><td style="color:var(--rose)">'+(x.out?rs(x.out):'')+'</td><td style="font-weight:700">'+rs(x.balance)+'</td></tr>';}).join('')||'<tr><td colspan="8" style="text-align:center;padding:18px;color:var(--slate)">No entries in this period</td></tr>';
+  _dbData=d;_dbData.rows=(d.rows||[]).map(function(x){x.key=x.kind+':'+x.rid;return x;});_dbSel.clear();renderDaybook();
+}
+function renderDaybook(){
+  var d=_dbData,kind=v('db-kind'),rows=kind?d.rows.filter(function(x){return x.kind===kind;}):d.rows;
+  var tin=rows.reduce(function(s,x){return s+Number(x.in||0);},0),tout=rows.reduce(function(s,x){return s+Number(x.out||0);},0);
+  document.getElementById('db-summary').innerHTML=kind
+    ?'<div><span class="cm">Type</span><b>'+escH(kind)+'</b></div><div><span class="cm">Entries</span><b>'+rows.length+'</b></div><div><span class="cm">Total In</span><b style="color:var(--em)">'+rs(tin)+'</b></div><div><span class="cm">Total Out</span><b style="color:var(--rose)">'+rs(tout)+'</b></div>'
+    :'<div><span class="cm">Opening Balance</span><b>'+rs(d.opening)+'</b></div><div><span class="cm">Total In</span><b style="color:var(--em)">'+rs(d.total_in)+'</b></div><div><span class="cm">Total Out</span><b style="color:var(--rose)">'+rs(d.total_out)+'</b></div><div><span class="cm">Closing Balance</span><b>'+rs(d.closing)+'</b></div>';
+  var canDel=canManageAccounts();
+  document.querySelectorAll('.db-chk').forEach(function(e){e.style.display=canDel?'':'none';});
+  var idx={};d.rows.forEach(function(x,i){idx[x.key]=i;});
+  document.getElementById('daybook-table').innerHTML=rows.map(function(x){var i=idx[x.key];
+    return '<tr class="db-row" onclick="openDaybookSource('+i+')" title="Open in '+escH(dbSectionName(x.kind))+'">'+(canDel?'<td onclick="event.stopPropagation()"><input type="checkbox" '+(_dbSel.has(x.key)?'checked':'')+' onchange="dbToggle('+i+',this.checked)"></td>':'<td style="display:none"></td>')
+      +'<td>'+escH(x.date||'')+'</td><td><span class="tag '+(x.in?'tgr':'tr')+'">'+escH(x.kind)+'</span></td><td>'+escH(x.particulars||'')+'</td><td class="cm">'+escH(x.ref||'')+'</td><td class="cm">'+escH(x.mode||'')+'</td><td style="color:var(--em)">'+(x.in?rs(x.in):'')+'</td><td style="color:var(--rose)">'+(x.out?rs(x.out):'')+'</td><td style="font-weight:700">'+(kind?'<span class="cm">—</span>':rs(x.balance))+'</td><td><span class="db-open">Open &rsaquo;</span></td></tr>';
+  }).join('')||'<tr><td colspan="10" style="text-align:center;padding:18px;color:var(--slate)">No entries in this period</td></tr>';
+  dbSelUI();
+}
+function dbSectionName(k){return {'Student Fee':'Fee Ledger','University':'University Payables','Expense':'Expenses','Associate':'Associates','Reference':'References'}[k]||'section';}
+function dbToggle(i,on){var x=_dbData.rows[i];if(!x)return;if(on)_dbSel.add(x.key);else _dbSel.delete(x.key);dbSelUI();}
+function dbToggleAll(el){[].forEach.call(document.querySelectorAll('#daybook-table tr.db-row'),function(tr){if(tr.style.display==='none')return;var c=tr.querySelector('input[type=checkbox]');if(!c)return;c.checked=el.checked;c.onchange();});dbSelUI();}
+function dbSelUI(){var b=document.getElementById('db-del');if(!b)return;b.style.display=_dbSel.size&&canManageAccounts()?'inline-flex':'none';b.textContent='Delete selected ('+_dbSel.size+')';var all=document.getElementById('db-all');if(all&&!_dbSel.size)all.checked=false;}
+async function deleteDaybookSelected(){
+  var items=_dbData.rows.filter(function(x){return _dbSel.has(x.key);});if(!items.length)return;
+  var tot=items.reduce(function(s,x){return s+Number(x.in||0)+Number(x.out||0);},0),kinds={};items.forEach(function(x){kinds[x.kind]=(kinds[x.kind]||0)+1;});
+  var msg=items.length+' entries ('+rs(tot).replace(/&nbsp;/g,' ')+') will be deleted from their sections:\n\n'+Object.keys(kinds).map(function(k){return '• '+k+': '+kinds[k];}).join('\n')
+    +'\n\nStudent fee payments are removed and student balances recalculated. University payments are removed from the payable. Associate/Reference payouts are cleared (the commission record is kept).\n\nThis cannot be undone. Type DELETE to confirm.';
+  var c=prompt(msg,'');if(c!=='DELETE'){if(c!==null)toast('Not deleted. Type DELETE exactly to confirm.','er');return;}
+  var r=await api('POST','/accounts/daybook/delete',{confirm:'DELETE',items:items.map(function(x){return {kind:x.kind,rid:x.rid};})});
+  if(r&&!r.error){toast(r.deleted+' entries deleted'+(r.skipped.length?', '+r.skipped.length+' skipped ('+r.skipped[0].reason+')':''),r.skipped.length?'er':'ok');allStudents=await api('GET','/students')||allStudents;loadAccounts();}
+}
+async function waitFor(fn,ms){var t=0;while(t<(ms||4000)){try{var r=fn();if(r)return r;}catch(e){}await new Promise(function(res){setTimeout(res,150);});t+=150;}return null;}
+function tkSearch(tbodyId,text){var tb=document.getElementById(tbodyId),card=tb&&tb.closest('.card'),q=card&&card.querySelector('.tk-q');if(q){q.value=text||'';q.dispatchEvent(new Event('input',{bubbles:true}));}}
+function flashRows(tbodyId){setTimeout(function(){[].forEach.call(document.querySelectorAll('#'+tbodyId+' tr'),function(tr){if(tr.style.display!=='none'){tr.classList.add('row-flash');setTimeout(function(){tr.classList.remove('row-flash');},2200);}});},250);}
+async function openDaybookSource(i){
+  var x=_dbData.rows[i];if(!x)return;var name=x.link_name||'';
+  if(x.kind==='Student Fee'){
+    nav('fees',document.querySelector('.nv[onclick*="\'fees\'"]'));
+    await waitFor(function(){return (window._feeStudents||[]).length;});tkSearch('fee-table',name);flashRows('fee-table');
+    if(!(window._feeStudents||[]).some(function(s){return s.id===x.link_id;}))window._feeStudents=(window._feeStudents||[]).concat((allStudents||[]).filter(function(s){return s.id===x.link_id;}));
+    await openStudentLedger(x.link_id);
+    setTimeout(function(){[].forEach.call(document.querySelectorAll('#ledger-table tr'),function(tr){if(x.ref&&tr.textContent.indexOf(x.ref)>-1){tr.classList.add('row-flash');tr.scrollIntoView({block:'center'});}});},300);
+  }else if(x.kind==='University'){
+    acctTab('upay');await waitFor(function(){return document.querySelectorAll('#upay-table tr').length>0;});tkSearch('upay-table',name);flashRows('upay-table');openUpayPayments(x.link_id);
+  }else if(x.kind==='Expense'){
+    nav('expenses',document.querySelector('.nv[onclick*="\'expenses\'"]'));
+    var ok=await waitFor(function(){return (window._expenseRows||[]).some(function(e){return e.id===x.rid;});});
+    tkSearch('exp-table',name);flashRows('exp-table');if(ok)editExpense(x.rid);
+  }else{
+    var kind=x.kind==='Associate'?'associate':'reference';
+    nav(kind==='associate'?'associates':'references',document.querySelector('.nv[onclick*="\''+(kind==='associate'?'associates':'references')+'\'"]'));
+    await waitFor(function(){return (window._incRows||[]).some(function(r){return r.id===x.link_id;});});
+    tkSearch('inc-table',name);flashRows('inc-table');
+    if(x.link_id!==x.rid)openIncParts(kind,x.link_id);else editIncRow(kind,x.link_id);
+  }
 }
 async function loadPnl(){
   var d=await api('GET','/accounts/pnl'+acctQS())||{},T=d.totals||{};
@@ -3375,7 +3431,7 @@ const TK_TABLES=[
   {id:'staffbiz-table',title:'Staff Business',sum:[1,2,3,4,5]},
   {id:'exp-table',title:'Expenses',dateCol:0,sum:[4],skip:[6,8],onApply:'renderExpenseSummary'},
   {id:'wallet-table',title:'Wallet Entries',dateCol:0,skip:[9]},
-  {id:'daybook-table',title:'Day Book',sum:[5,6]},
+  {id:'daybook-table',title:'Day Book',sum:[6,7],skip:[0,9]},
   {id:'guide-table',title:'Guides',skip:[5,6]},
   {id:'phdext-table',title:'PhD Extension Requests',dateCol:6,skip:[5,7]},
   {id:'doc-table',title:'Documents',dateCol:3,skip:[6,7]},
