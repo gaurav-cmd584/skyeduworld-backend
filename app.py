@@ -3,7 +3,7 @@ Sky Eduworld — Management System (PHASE 2 UPGRADE)
 Backend: Flask + PostgreSQL
 """
 
-import os, csv, io, hashlib, uuid, json, re, secrets, time
+import os, sys, csv, io, hashlib, uuid, json, re, secrets, time
 from datetime import datetime, timedelta, date
 from decimal import Decimal
 from functools import wraps
@@ -1082,6 +1082,12 @@ try:
 except Exception as _sp_ex:
     print('student_portal blueprint not loaded:', _sp_ex)
 try:
+    from khata import khata_bp
+    app.register_blueprint(khata_bp)
+except Exception as _kh_ex:
+    import traceback; traceback.print_exc()
+    print('khata blueprint not loaded:', _kh_ex)
+try:
     from extras import extras_bp
     app.register_blueprint(extras_bp)
 except Exception as _ex_ex:
@@ -1803,6 +1809,8 @@ def add_student():
         warnings += sync_university_structure(row['id'], tid, uid, d['univ_components'])
     elif row and float(d.get('univ_fee',0) or 0) > 0:
         q_ret("INSERT INTO university_payables (tenant_id,student_id,created_by,university,student,amount,fee_type,status,remarks) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id", (tid,row['id'],uid,d.get('university'),d.get('name'),d.get('univ_fee',0),'Tuition','Pending','Auto from student admission'))
+    if row and isinstance(d.get('commissions'), dict):
+        warnings += _sync_commissions(row['id'], d['commissions'])
     if row and d.get('guide_id'):
         try:
             assign_student_to_guide(row['id'], d.get('guide_id'))
@@ -1901,6 +1909,8 @@ def update_student(sid):
         warnings += sync_university_structure(sid, stid, uid, d['univ_components'])
     elif q("SELECT 1 FROM university_payables WHERE student_id=%s LIMIT 1", (sid,), one=True):
         refresh_student_univ_fee(sid)
+    if isinstance(d.get('commissions'), dict):
+        warnings += _sync_commissions(sid, d['commissions'])
     row = q('SELECT * FROM students WHERE id=%s', (sid,), one=True)
     log_action('Edit','Student',sid,row.get('name'), diff_rows(existing, row, ['name','father','mother','dob','gender','mobile','email','aadhar','address','state','district','pincode','course','branch','subject','university','batch','enroll_no','roll_no','adm_date','status','total_fee','univ_fee','apaar_id','remarks']))
     out = serialize(row); out['warnings'] = warnings
@@ -2041,8 +2051,15 @@ def add_payment(sid):
         return jsonify({'error':'Selected fee component not found'}), 404
     res = create_fee_payment(student, uid, amount, d.get('fee_type','Tuition Fee'), d.get('pay_mode','Cash'), d.get('ref_no',''),
                              d.get('pay_date') or date.today().isoformat(), d.get('remarks',''), installment_id, d.get('cheque_status'))
+    kh = sys.modules.get('khata'); extra = {}
+    if kh and (d.get('direct_to_university') or d.get('collected_by_party_id')):
+        try: extra = kh.after_fee_payment(student, res['payment_id'], d) or {}
+        except Exception as ex:
+            try: get_db().rollback()
+            except Exception: pass
+            extra = {'warning': f'Payment saved, but the provider/university part failed: {ex}'}
     updated = q("SELECT * FROM students WHERE id=%s", (sid,), one=True)
-    return jsonify({'success':True,'new_paid':res['new_paid'],'payment_id':res['payment_id'],'receipt_no':res['receipt_no'],
+    return jsonify({'success':True,**extra,'new_paid':res['new_paid'],'payment_id':res['payment_id'],'receipt_no':res['receipt_no'],
                     'pay_date':d.get('pay_date') or date.today().isoformat(),'student':serialize(updated)})
 
 def create_fee_payment(student, uid, amount, fee_type, pay_mode, ref_no, pay_date, remarks, installment_id=None, cheque_status=None):
@@ -2079,6 +2096,8 @@ def payment_item(sid, pid):
     old=q("SELECT * FROM fee_payments WHERE id=%s AND student_id=%s", (pid,sid), one=True)
     if not old: return jsonify({'error':'Payment not found'}), 404
     if request.method == 'DELETE':
+        kh = sys.modules.get('khata')
+        if kh: kh.before_fee_payment_delete(pid)
         q("DELETE FROM fee_payments WHERE id=%s AND tenant_id=%s", (pid,student.get('tenant_id')), commit=True)
     else:
         d=request.json or {}; amount=float(d.get('amount',0) or 0)
@@ -2132,6 +2151,15 @@ def refresh_student_fee_total(sid):
     total = q("SELECT COALESCE(SUM(amount),0) AS total FROM fee_installments WHERE student_id=%s", (sid,), one=True)['total']
     q("UPDATE students SET total_fee=%s WHERE id=%s", (total, sid), commit=True)
     return total
+
+def _sync_commissions(sid, data):
+    kh = sys.modules.get('khata')
+    if not kh: return []
+    try: return kh.sync_student_commissions(sid, data) or []
+    except Exception as ex:
+        try: get_db().rollback()
+        except Exception: pass
+        return [f'Commission not saved: {ex}']
 
 def refresh_student_univ_fee(sid):
     # University fee = sum of the university payable components of this student
@@ -2476,6 +2504,7 @@ def add_associate():
     d = request.json or {}
     row = q_ret("INSERT INTO associates (tenant_id,created_by,name,phone,email,student,work_done,amount,paid_amount,pay_date,pay_mode,utr,status,notes) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
                 (current_tenant_id(),session['user_id'],d.get('name'),d.get('phone'),(d.get('email') or '').strip().lower() or None,d.get('student'),d.get('work_done'),d.get('amount',0),d.get('paid_amount',d.get('amount',0)),d.get('pay_date') or None,d.get('pay_mode','Cash'),d.get('utr'),d.get('status','Paid'),d.get('notes')))
+    if sys.modules.get('khata'): sys.modules['khata'].link_records(); row = q("SELECT * FROM "+('associates' if 'associates' in request.path else 'references_')+" WHERE id=%s", (row['id'],), one=True) if row else row
     return jsonify(serialize(row)), 201
 
 @app.route('/api/associates/<int:aid>', methods=['PUT','DELETE'])
@@ -2489,8 +2518,11 @@ def delete_associate(aid):
         tf,tp = tenant_filter('', include_super=True)
         row = q_ret("UPDATE associates SET name=%s,phone=%s,email=%s,student=%s,work_done=%s,amount=%s,paid_amount=%s,pay_date=%s,pay_mode=%s,utr=%s,status=%s,notes=%s WHERE id=%s"+tf+" RETURNING *",
                     (d.get('name'),d.get('phone'),(d.get('email') or '').strip().lower() or None,d.get('student'),d.get('work_done'),d.get('amount',0),d.get('paid_amount',0),d.get('pay_date') or None,d.get('pay_mode','Cash'),d.get('utr'),d.get('status','Pending'),d.get('notes'),aid,*tp))
+        if sys.modules.get('khata'): sys.modules['khata'].link_records(); row = q("SELECT * FROM "+('associates' if 'associates' in request.path else 'references_')+" WHERE id=%s", (row['id'],), one=True) if row else row
         return jsonify(serialize(row))
     tf,tp = tenant_filter('', include_super=True)
+    # part payouts go with their main record (parent_id has no foreign key on older databases)
+    if q("SELECT 1 FROM associates WHERE id=%s"+tf, (aid,*tp), one=True): q("DELETE FROM associates WHERE parent_id=%s", (aid,), commit=True)
     q("DELETE FROM associates WHERE id=%s"+tf, (aid,*tp), commit=True); return jsonify({'success':True})
 
 @app.route('/api/associates/bulk-delete', methods=['POST'])
@@ -2501,8 +2533,10 @@ def bulk_delete_associates():
     ids = [int(x) for x in (d.get('ids') or []) if str(x).isdigit()]
     if not ids or d.get('confirm') != 'DELETE': return jsonify({'error':'Confirm DELETE and select records'}), 400
     if is_super_admin():
+        q("DELETE FROM associates WHERE parent_id = ANY(%s)", (ids,), commit=True)
         deleted = q("DELETE FROM associates WHERE id = ANY(%s)", (ids,), commit=True)
     else:
+        q("DELETE FROM associates WHERE parent_id = ANY(%s) AND tenant_id=%s", (ids,current_tenant_id()), commit=True)
         deleted = q("DELETE FROM associates WHERE id = ANY(%s) AND tenant_id=%s", (ids,current_tenant_id()), commit=True)
     return jsonify({'success':True,'deleted':deleted})
 
@@ -2523,6 +2557,7 @@ def add_reference():
     d = request.json or {}
     row = q_ret("INSERT INTO references_ (tenant_id,created_by,name,phone,email,student,university,amount,paid_amount,pay_date,pay_mode,utr,status,notes) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
                 (current_tenant_id(),session['user_id'],d.get('name'),d.get('phone'),(d.get('email') or '').strip().lower() or None,d.get('student'),d.get('university'),d.get('amount',0),d.get('paid_amount',d.get('amount',0)),d.get('pay_date') or None,d.get('pay_mode','Cash'),d.get('utr'),d.get('status','Paid'),d.get('notes')))
+    if sys.modules.get('khata'): sys.modules['khata'].link_records(); row = q("SELECT * FROM "+('associates' if 'associates' in request.path else 'references_')+" WHERE id=%s", (row['id'],), one=True) if row else row
     return jsonify(serialize(row)), 201
 
 @app.route('/api/references/<int:rid>', methods=['PUT','DELETE'])
@@ -2536,8 +2571,11 @@ def delete_reference(rid):
         tf,tp = tenant_filter('', include_super=True)
         row = q_ret("UPDATE references_ SET name=%s,phone=%s,email=%s,student=%s,university=%s,amount=%s,paid_amount=%s,pay_date=%s,pay_mode=%s,utr=%s,status=%s,notes=%s WHERE id=%s"+tf+" RETURNING *",
                     (d.get('name'),d.get('phone'),(d.get('email') or '').strip().lower() or None,d.get('student'),d.get('university'),d.get('amount',0),d.get('paid_amount',0),d.get('pay_date') or None,d.get('pay_mode','Cash'),d.get('utr'),d.get('status','Pending'),d.get('notes'),rid,*tp))
+        if sys.modules.get('khata'): sys.modules['khata'].link_records(); row = q("SELECT * FROM "+('associates' if 'associates' in request.path else 'references_')+" WHERE id=%s", (row['id'],), one=True) if row else row
         return jsonify(serialize(row))
     tf,tp = tenant_filter('', include_super=True)
+    # part payouts go with their main record (parent_id has no foreign key on older databases)
+    if q("SELECT 1 FROM references_ WHERE id=%s"+tf, (rid,*tp), one=True): q("DELETE FROM references_ WHERE parent_id=%s", (rid,), commit=True)
     q("DELETE FROM references_ WHERE id=%s"+tf, (rid,*tp), commit=True); return jsonify({'success':True})
 
 @app.route('/api/references/bulk-delete', methods=['POST'])
@@ -2548,8 +2586,10 @@ def bulk_delete_references():
     ids = [int(x) for x in (d.get('ids') or []) if str(x).isdigit()]
     if not ids or d.get('confirm') != 'DELETE': return jsonify({'error':'Confirm DELETE and select records'}), 400
     if is_super_admin():
+        q("DELETE FROM references_ WHERE parent_id = ANY(%s)", (ids,), commit=True)
         deleted = q("DELETE FROM references_ WHERE id = ANY(%s)", (ids,), commit=True)
     else:
+        q("DELETE FROM references_ WHERE parent_id = ANY(%s) AND tenant_id=%s", (ids,current_tenant_id()), commit=True)
         deleted = q("DELETE FROM references_ WHERE id = ANY(%s) AND tenant_id=%s", (ids,current_tenant_id()), commit=True)
     return jsonify({'success':True,'deleted':deleted})
 
@@ -2563,6 +2603,7 @@ def add_associate_part(aid):
     if request.method == 'GET': return jsonify([serialize(r) for r in q("SELECT * FROM associates WHERE parent_id=%s AND tenant_id=%s ORDER BY pay_date,id", (aid,parent.get('tenant_id')))])
     d=request.json or {}; amt=float(d.get('amount',0) or 0)
     if amt<=0: return jsonify({'error':'Valid amount required'}), 400
+    if sys.modules.get('khata'): sys.modules['khata'].ensure_parts('associates', aid)
     row=q_ret("INSERT INTO associates (tenant_id,created_by,parent_id,name,phone,student,work_done,amount,paid_amount,pay_date,pay_mode,utr,status,notes) VALUES (%s,%s,%s,%s,%s,%s,%s,0,%s,%s,%s,%s,%s,%s) RETURNING *", (parent.get('tenant_id'),uid,aid,parent['name'],parent.get('phone'),parent.get('student'),parent.get('work_done'),amt,d.get('pay_date') or date.today().isoformat(),d.get('pay_mode','Cash'),d.get('utr'),d.get('status','Paid'),d.get('notes')))
     total=q("SELECT COALESCE(SUM(paid_amount),0) AS t FROM associates WHERE parent_id=%s AND tenant_id=%s", (aid,parent.get('tenant_id')), one=True)['t']
     q("UPDATE associates SET paid_amount=%s,status=%s WHERE id=%s AND tenant_id=%s", (total,'Paid' if float(total)>=float(parent.get('amount') or 0) else 'Partial',aid,parent.get('tenant_id')), commit=True)
@@ -2577,6 +2618,7 @@ def add_reference_part(rid):
     if request.method == 'GET': return jsonify([serialize(r) for r in q("SELECT * FROM references_ WHERE parent_id=%s AND tenant_id=%s ORDER BY pay_date,id", (rid,parent.get('tenant_id')))])
     d=request.json or {}; amt=float(d.get('amount',0) or 0)
     if amt<=0: return jsonify({'error':'Valid amount required'}), 400
+    if sys.modules.get('khata'): sys.modules['khata'].ensure_parts('references_', rid)
     row=q_ret("INSERT INTO references_ (tenant_id,created_by,parent_id,name,phone,student,university,amount,paid_amount,pay_date,pay_mode,utr,status,notes) VALUES (%s,%s,%s,%s,%s,%s,%s,0,%s,%s,%s,%s,%s,%s) RETURNING *", (parent.get('tenant_id'),uid,rid,parent['name'],parent.get('phone'),parent.get('student'),parent.get('university'),amt,d.get('pay_date') or date.today().isoformat(),d.get('pay_mode','Cash'),d.get('utr'),d.get('status','Paid'),d.get('notes')))
     total=q("SELECT COALESCE(SUM(paid_amount),0) AS t FROM references_ WHERE parent_id=%s AND tenant_id=%s", (rid,parent.get('tenant_id')), one=True)['t']
     q("UPDATE references_ SET paid_amount=%s,status=%s WHERE id=%s AND tenant_id=%s", (total,'Paid' if float(total)>=float(parent.get('amount') or 0) else 'Partial',rid,parent.get('tenant_id')), commit=True)
@@ -3832,29 +3874,48 @@ def money_movements_sql():
     paid_amount stored on the main record."""
     return """
     SELECT COALESCE(fp.pay_date, fp.created_at::date) AS d, 'Student Fee' AS kind, 'in' AS direction,
-           COALESCE(s.name,'') || ' - ' || COALESCE(fp.fee_type,'Fee') AS particulars,
-           COALESCE(NULLIF(fp.receipt_no,''), fp.ref_no) AS ref, fp.pay_mode AS mode, fp.amount AS amount, fp.id AS rid,
-           fp.student_id AS link_id, COALESCE(s.name,'') AS link_name
+           COALESCE(s.name,'') || ' - ' || COALESCE(fp.fee_type,'Fee')
+             || CASE WHEN COALESCE(fp.kept_commission,0)>0 THEN ' (via provider, commission kept ' || TRIM(TO_CHAR(fp.kept_commission,'FM99999999.00')) || ')' WHEN fp.collected_by_party_id IS NOT NULL THEN ' (via provider)' ELSE '' END AS particulars,
+           COALESCE(NULLIF(fp.receipt_no,''), fp.ref_no) AS ref, fp.pay_mode AS mode, fp.amount - COALESCE(fp.kept_commission,0) AS amount, fp.id AS rid,
+           fp.student_id AS link_id, COALESCE(s.name,'') AS link_name, 'fp' AS src, NULL::integer AS bulk_id, (s.id IS NULL) AS orphan
       FROM fee_payments fp LEFT JOIN students s ON s.id=fp.student_id WHERE fp.tenant_id=%(tid)s AND COALESCE(fp.cheque_status,'')<>'Bounced'
+       AND NOT COALESCE(fp.direct_to_university,FALSE) AND fp.amount - COALESCE(fp.kept_commission,0) > 0
     UNION ALL
     SELECT COALESCE(e.expense_date, e.created_at::date), 'Expense', 'out',
-           COALESCE(e.category,'Expense') || ' - ' || COALESCE(e.paid_to,''), NULL, e.pay_mode, e.amount, e.id, e.id, COALESCE(e.paid_to,'')
+           COALESCE(e.category,'Expense') || ' - ' || COALESCE(e.paid_to,''), NULL, e.pay_mode, e.amount, e.id, e.id, COALESCE(e.paid_to,''), 'exp', NULL, FALSE
       FROM expenses e WHERE e.tenant_id=%(tid)s
     UNION ALL
     SELECT COALESCE(pe.pay_date, pe.created_at::date), 'University', 'out',
-           COALESCE(up.university,'University') || ' - ' || COALESCE(up.student,'') || ' (' || COALESCE(up.fee_type,'') || ')',
-           pe.ref_no, pe.pay_mode, pe.amount, pe.id, pe.payable_id, COALESCE(up.student,'')
-      FROM university_payment_entries pe JOIN university_payables up ON up.id=pe.payable_id WHERE pe.tenant_id=%(tid)s
+           COALESCE(up.university,'University') || ' - ' || COALESCE(up.student,'') || ' (' || COALESCE(up.fee_type,'') || ')'
+             || CASE WHEN pe.party_payment_id IS NOT NULL THEN ' · Bulk #' || pe.party_payment_id ELSE '' END,
+           pe.ref_no, pe.pay_mode, pe.amount, pe.id, pe.payable_id, COALESCE(up.student,''), 'upe', pe.party_payment_id, FALSE
+      FROM university_payment_entries pe JOIN university_payables up ON up.id=pe.payable_id WHERE pe.tenant_id=%(tid)s AND pe.fee_payment_id IS NULL
     UNION ALL
-    SELECT COALESCE(a.pay_date, a.created_at::date), 'Associate', 'out',
-           COALESCE(a.name,'') || ' - ' || COALESCE(a.student,''), a.utr, a.pay_mode, a.paid_amount, a.id, COALESCE(a.parent_id, a.id), COALESCE(a.student,'')
-      FROM associates a WHERE a.tenant_id=%(tid)s AND COALESCE(a.paid_amount,0)>0
+    SELECT COALESCE(a.pay_date, a.created_at::date), 'Mediator', 'out',
+           COALESCE(a.name,'') || ' - ' || COALESCE(a.student,'') || CASE WHEN a.party_payment_id IS NOT NULL THEN ' · Bulk #' || a.party_payment_id ELSE '' END,
+           a.utr, a.pay_mode, a.paid_amount, a.id, COALESCE(a.parent_id, a.id), COALESCE(a.student,''), 'assoc', a.party_payment_id,
+           (a.parent_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM associates pa WHERE pa.id=a.parent_id AND pa.parent_id IS NULL))
+      FROM associates a WHERE a.tenant_id=%(tid)s AND COALESCE(a.paid_amount,0)>0 AND COALESCE(a.pay_mode,'')<>'Adjusted'
        AND (a.parent_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM associates c WHERE c.parent_id=a.id))
     UNION ALL
-    SELECT COALESCE(r.pay_date, r.created_at::date), 'Reference', 'out',
-           COALESCE(r.name,'') || ' - ' || COALESCE(r.student,''), r.utr, r.pay_mode, r.paid_amount, r.id, COALESCE(r.parent_id, r.id), COALESCE(r.student,'')
-      FROM references_ r WHERE r.tenant_id=%(tid)s AND COALESCE(r.paid_amount,0)>0
+    SELECT COALESCE(r.pay_date, r.created_at::date), 'Provider', 'out',
+           COALESCE(r.name,'') || ' - ' || COALESCE(r.student,'') || CASE WHEN r.party_payment_id IS NOT NULL THEN ' · Bulk #' || r.party_payment_id ELSE '' END,
+           r.utr, r.pay_mode, r.paid_amount, r.id, COALESCE(r.parent_id, r.id), COALESCE(r.student,''), 'ref', r.party_payment_id,
+           (r.parent_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM references_ pr WHERE pr.id=r.parent_id AND pr.parent_id IS NULL))
+      FROM references_ r WHERE r.tenant_id=%(tid)s AND COALESCE(r.paid_amount,0)>0 AND COALESCE(r.pay_mode,'')<>'Adjusted'
        AND (r.parent_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM references_ c WHERE c.parent_id=r.id))
+    UNION ALL
+    SELECT pp.pay_date, CASE WHEN p.kind='Provider' THEN 'Provider' WHEN p.kind='Mediator' THEN 'Mediator' ELSE 'University' END, 'out',
+           'Advance - ' || COALESCE(p.name, pp.university, '') || ' · Bulk #' || pp.id,
+           pp.ref_no, pp.pay_mode,
+           pp.amount - COALESCE((SELECT SUM(paid_amount) FROM associates x WHERE x.party_payment_id=pp.id),0)
+                     - COALESCE((SELECT SUM(paid_amount) FROM references_ x WHERE x.party_payment_id=pp.id),0)
+                     - COALESCE((SELECT SUM(amount) FROM university_payment_entries x WHERE x.party_payment_id=pp.id),0),
+           pp.id, pp.party_id, COALESCE(p.name, pp.university, ''), 'pp', pp.id, FALSE
+      FROM party_payments pp LEFT JOIN parties p ON p.id=pp.party_id WHERE pp.tenant_id=%(tid)s
+       AND pp.amount - COALESCE((SELECT SUM(paid_amount) FROM associates x WHERE x.party_payment_id=pp.id),0)
+                     - COALESCE((SELECT SUM(paid_amount) FROM references_ x WHERE x.party_payment_id=pp.id),0)
+                     - COALESCE((SELECT SUM(amount) FROM university_payment_entries x WHERE x.party_payment_id=pp.id),0) > 0.001
     """
 
 def _period_flows(tid, f, t):
@@ -3866,7 +3927,7 @@ def _period_flows(tid, f, t):
                  FROM ({money_movements_sql()}) m {w} GROUP BY m.kind, m.direction, is_cash""", params)
     out = {'received': 0.0, 'expenses': 0.0, 'university_paid': 0.0, 'associate_paid': 0.0, 'reference_paid': 0.0,
            'cash_in': 0.0, 'bank_in': 0.0, 'cash_out': 0.0, 'bank_out': 0.0, 'receipts_count': 0}
-    key = {'Student Fee': 'received', 'Expense': 'expenses', 'University': 'university_paid', 'Associate': 'associate_paid', 'Reference': 'reference_paid'}
+    key = {'Student Fee': 'received', 'Expense': 'expenses', 'University': 'university_paid', 'Mediator': 'associate_paid', 'Provider': 'reference_paid'}
     for r in rows:
         amt = float(r['total'] or 0)
         out[key[r['kind']]] += amt
@@ -3940,7 +4001,7 @@ def accounts_daybook():
         if r['direction'] == 'in': bal += amt; tin += amt
         else: bal -= amt; tout += amt
         out.append({'date': r['d'].isoformat() if r['d'] else None, 'kind': r['kind'], 'particulars': r['particulars'], 'ref': r['ref'],
-                    'rid': r['rid'], 'link_id': r['link_id'], 'link_name': r['link_name'],
+                    'rid': r['rid'], 'link_id': r['link_id'], 'link_name': r['link_name'], 'src': r['src'], 'bulk_id': r['bulk_id'], 'orphan': bool(r.get('orphan')),
                     'mode': r['mode'] or 'Cash', 'in': amt if r['direction'] == 'in' else 0, 'out': amt if r['direction'] == 'out' else 0, 'balance': round(bal, 2)})
     return jsonify({'opening': round(opening, 2), 'closing': round(bal, 2), 'total_in': tin, 'total_out': tout, 'rows': out,
                     'opening_date': ob_date.isoformat() if ob_date else None})
@@ -3963,14 +4024,26 @@ def accounts_daybook_delete():
     can = lambda p: is_super_admin() or bool(perms.get(p))
     done, skipped, touched_students, touched_payables = 0, [], set(), set()
     for it in items[:1000]:
-        kind = (it or {}).get('kind'); 
+        kind = (it or {}).get('kind'); src = (it or {}).get('src')
+        kind = {'Associate': 'Mediator', 'Reference': 'Provider'}.get(kind, kind)
         try: rid = int((it or {}).get('rid'))
         except (TypeError, ValueError): continue
         try:
+            kh = sys.modules.get('khata')
+            if src == 'pp':
+                if not kh or not q("SELECT 1 FROM party_payments WHERE id=%s AND tenant_id=%s", (rid, tid), one=True):
+                    skipped.append({'kind': kind, 'rid': rid, 'reason': 'Not found'}); continue
+                kh._delete_payment(rid)
+                log_action('Delete', 'Party Payment', None, f"Day Book bulk delete #{rid}")
+                done += 1; continue
+            if kind == 'University' and q("SELECT 1 FROM university_payment_entries WHERE id=%s AND party_payment_id IS NOT NULL", (rid,), one=True) \
+               or kind in ('Mediator', 'Provider') and q(f"SELECT 1 FROM {'associates' if kind == 'Mediator' else 'references_'} WHERE id=%s AND party_payment_id IS NOT NULL", (rid,), one=True):
+                skipped.append({'kind': kind, 'rid': rid, 'reason': 'Part of a bulk payment - delete that payment from Party Khata'}); continue
             if kind == 'Student Fee':
                 if not can('can_add_payment'): skipped.append({'kind': kind, 'rid': rid, 'reason': 'No permission to delete fee payments'}); continue
                 fp = q("SELECT * FROM fee_payments WHERE id=%s AND tenant_id=%s", (rid, tid), one=True)
                 if not fp: skipped.append({'kind': kind, 'rid': rid, 'reason': 'Not found'}); continue
+                if kh: kh.before_fee_payment_delete(rid)
                 q("DELETE FROM fee_payments WHERE id=%s", (rid,), commit=True)
                 if fp.get('installment_id'):
                     iid = fp['installment_id']
@@ -3991,9 +4064,9 @@ def accounts_daybook_delete():
                 q("DELETE FROM expenses WHERE id=%s", (rid,), commit=True)
                 if ex.get('bill_path'): delete_upload(ex['bill_path'])
                 log_action('Delete', 'Expense', rid, f"Day Book bulk delete {ex.get('category')} Rs{ex.get('amount')}")
-            elif kind in ('Associate', 'Reference'):
-                table = 'associates' if kind == 'Associate' else 'references_'
-                if not can('can_manage_associates' if kind == 'Associate' else 'can_manage_references'):
+            elif kind in ('Mediator', 'Provider'):
+                table = 'associates' if kind == 'Mediator' else 'references_'
+                if not can('can_manage_associates' if kind == 'Mediator' else 'can_manage_references'):
                     skipped.append({'kind': kind, 'rid': rid, 'reason': f'No permission to manage {table.rstrip("_")}'}); continue
                 row = q(f"SELECT * FROM {table} WHERE id=%s AND tenant_id=%s", (rid, tid), one=True)
                 if not row: skipped.append({'kind': kind, 'rid': rid, 'reason': 'Not found'}); continue
@@ -4039,7 +4112,7 @@ def accounts_pnl():
     months = {}
     for r in rows:
         mth = months.setdefault(r['month'] or '—', {'month': r['month'] or '—', 'income': 0.0, 'university': 0.0, 'associate': 0.0, 'reference': 0.0, 'expenses': 0.0})
-        k = {'Student Fee': 'income', 'University': 'university', 'Associate': 'associate', 'Reference': 'reference', 'Expense': 'expenses'}[r['kind']]
+        k = {'Student Fee': 'income', 'University': 'university', 'Mediator': 'associate', 'Provider': 'reference', 'Expense': 'expenses'}[r['kind']]
         mth[k] += float(r['total'] or 0)
     out = []
     for m in sorted(months.values(), key=lambda x: x['month']):
@@ -4710,6 +4783,7 @@ def import_multi():
         return jsonify({'error':str(ex)[:220], 'stats':stats, 'errors':errors}), 500
 
     log_action('Import','Multi',None,json.dumps(stats))
+    if sys.modules.get('khata'): sys.modules['khata'].link_records()
     return jsonify({'success':sum(stats.values()), 'stats':stats, 'errors':errors})
 
 @app.route('/api/import/students', methods=['POST'])
