@@ -18,7 +18,7 @@ function modal(id,title,body,footer,width){
 
 /* ------------------------------------------------------------------ styles */
 document.head.appendChild(el('<style>'+
-'.sx-body{padding:16px 18px;max-height:72vh;overflow:auto}a.btn{text-decoration:none}'+
+'.sx-body{padding:16px 18px;max-height:72vh;overflow:auto}a.btn{text-decoration:none}#ft-bulk .btn{margin-left:0}'+
 '.sx-banner{display:flex;gap:10px;align-items:center;padding:10px 14px;border-radius:10px;margin-bottom:14px;font-size:13px;font-weight:600}'+
 '.sx-banner .btn{margin-left:auto}.sx-red{background:#FFF1F2;color:#9F1239;border:1px solid #FECDD3}.sx-gold{background:#FFFBEB;color:#92400E;border:1px solid #FDE68A}.sx-blue{background:#EFF6FF;color:#1E40AF;border:1px solid #BFDBFE}'+
 '.sx-meter{height:7px;background:var(--slate-lt,#F1F5F9);border-radius:99px;overflow:hidden;margin-top:4px}.sx-meter>div{height:100%;background:var(--sky);border-radius:99px}'+
@@ -549,9 +549,41 @@ renderMasterTable=function(){
   var r=_rmt.apply(this,arguments);
   var acts=document.querySelector('#masters-card .card-acts');
   if(acts&&!$('ft-clean-btn'))acts.insertAdjacentHTML('beforeend','<button class="btn btn-p btn-sm" id="ft-clean-btn" onclick="openFeeTypeCleanup()" title="Merge duplicate or wrong fee types and delete unused ones">Clean up fee types</button>');
-  var b=$('ft-clean-btn');if(b)b.style.display=(masterKind==='fee-types'&&(isSA()||((currentUser||{}).permissions||{}).can_manage_fee_types))?'':'none';
+  var can=masterKind==='fee-types'&&(isSA()||((currentUser||{}).permissions||{}).can_manage_fee_types);
+  var b=$('ft-clean-btn');if(b)b.style.display=can?'':'none';
+  ftBulkBar(can);
+  if(can){
+    var rows=masterRows(),trs=document.querySelectorAll('#master-table > tr');
+    trs.forEach(function(tr,i){var rr=rows[i];if(!rr||tr.querySelector('.ftsel'))return;var td=tr.firstElementChild;if(!td)return;
+      td.insertAdjacentHTML('afterbegin','<input type="checkbox" class="ftsel" value="'+rr.id+'" onclick="event.stopPropagation()" onchange="ftSelCount()" style="margin-right:10px;width:16px;height:16px;vertical-align:middle;cursor:pointer">');
+      if(!goodFeeType(rr.name))td.insertAdjacentHTML('beforeend',' <span class="tag tr" title="Looks like a number, not a fee name">Check</span>');});
+    ftSelCount();
+  }
   return r;
 };
+function ftBulkBar(show){
+  var tb=$('master-table');if(!tb)return;var wrap=tb.closest('.tw')||tb.closest('table');var bar=$('ft-bulk');
+  if(!bar){bar=el('<div id="ft-bulk" class="sx-banner sx-blue" style="margin:10px 16px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-weight:500"></div>');wrap.parentNode.insertBefore(bar,wrap);}
+  bar.style.display=show?'flex':'none';if(!show)return;
+  var opts=masterRows().filter(function(r){return goodFeeType(r.name);}).map(function(r){return '<option value="'+r.id+'">'+escH(r.name)+'</option>';}).join('');
+  var keep=$('ftb-keep')?$('ftb-keep').value:'';
+  bar.innerHTML='<label class="chk" style="margin:0"><input type="checkbox" id="ftb-all" onchange="document.querySelectorAll(\'.ftsel\').forEach(function(c){if(c.closest(\'tr\').style.display!==\'none\')c.checked=this.checked}.bind(this));ftSelCount()"> Select all</label>'+
+    '<b id="ftb-n">0 selected</b><span style="margin-left:auto">Merge into</span><select class="fs" id="ftb-keep" style="width:200px">'+opts+'</select>'+
+    '<button class="btn btn-p btn-sm" onclick="ftBulkMerge()">Merge selected</button><button class="btn btn-r btn-sm" onclick="ftBulkDelete()">Delete selected</button><button class="btn btn-g btn-sm" onclick="openFeeTypeCleanup()">Clean-up wizard</button>';
+  if(keep&&$('ftb-keep').querySelector('option[value="'+keep+'"]'))$('ftb-keep').value=keep;
+  else{var tf=masterRows().find(function(r){return /^tuition fee$/i.test(r.name);});if(tf)$('ftb-keep').value=tf.id;}
+}
+window.ftSelCount=function(){var n=document.querySelectorAll('.ftsel:checked').length;var e=$('ftb-n');if(e)e.textContent=n+' selected';};
+function ftSelected(){return [].map.call(document.querySelectorAll('.ftsel:checked'),function(c){return +c.value;});}
+window.ftBulkMerge=async function(){var t=+v('ftb-keep'),ids=ftSelected().filter(function(i){return i!==t;});if(!ids.length){toast('Tick the fee types to merge','er');return;}
+  var name=($('ftb-keep').selectedOptions[0]||{}).textContent;
+  if(!confirm('Merge '+ids.length+' fee type(s) into "'+name+'"? All fees and receipts using them will show "'+name+'" and the ticked names will be removed. This cannot be undone.'))return;
+  var r=await api('POST','/masters/fee-types/merge',{target_id:t,ids:ids});
+  if(r&&r.success){toast(r.merged+' merged, '+r.records_updated+' records updated','ok');await loadMasters();switchMaster('fee-types');}};
+window.ftBulkDelete=async function(){var ids=ftSelected();if(!ids.length){toast('Tick the fee types to delete','er');return;}
+  if(!confirm('Delete '+ids.length+' ticked fee type(s)? Ones that are used in fees or receipts are skipped - merge those instead.'))return;
+  var r=await api('POST','/masters/fee-types/delete-unused',{ids:ids});
+  if(r&&r.success){var skipped=ids.length-r.deleted.length;toast((r.deleted.length?'Deleted '+r.deleted.length:'Nothing deleted')+(skipped?' · '+skipped+' in use, merge them instead':''),r.deleted.length?'ok':'er');await loadMasters();switchMaster('fee-types');}};
 function ftNorm(n){return String(n||'').toLowerCase().replace(/fees?$/,'').replace(/[^a-z]/g,'').replace(/tution/,'tuition');}
 window.openFeeTypeCleanup=async function(){
   var rows=await api('GET','/masters/fee-types?usage=1')||[];window._ftRows=rows;
@@ -623,7 +655,85 @@ nav=function(id,btn){
   var r=_navA.apply(this,arguments);if(id==='dashboard')loadDashAnnouncements(true);return r;
 };
 
+/* ------------------------------------------------------------------ user email in the user form */
+var _apiU=api;
+api=async function(method,path,body){
+  var m=$('m-user');
+  if(m&&m.classList.contains('open')&&body&&typeof body==='object'&&((method==='POST'&&path==='/users')||(method==='PUT'&&/^\/users\/\d+$/.test(path)))){
+    var em=(v('nu-email')||'').trim();
+    if(em&&!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(em)){toast('Enter a valid email','er');return null;}
+    if(method==='POST'&&!em&&body.role==='Admin'&&isOwner()&&body.tenant_name){toast('Add the client admin’s email. It is needed to recover a forgotten password.','er');return null;}
+    body.email=em;
+  }
+  return _apiU.apply(this,arguments);
+};
+var _eu=editUser;editUser=async function(id){var r=await _eu.apply(this,arguments);var u=(allUsers||[]).find(function(x){return x.id===id;})||{};if($('nu-email'))$('nu-email').value=u.email||'';return r;};
+var _om=openM;openM=function(id){_om.apply(this,arguments);if(id==='m-user'&&!v('mu-id')&&$('nu-email'))$('nu-email').value='';};
+
+/* ------------------------------------------------------------------ forgot password (login page) */
+var _fp={};
+function wireForgot(){
+  if(!$('l-pass')||$('l-forgot'))return;
+  var a=el('<div style="text-align:right;margin-top:6px"><a href="#" id="l-forgot" style="color:#1A6CF6;font-size:12px;font-weight:700" onclick="openForgot();return false">Forgot password?</a></div>');
+  var pw=$('l-pass');pw.parentNode.insertBefore(a,pw.nextSibling);
+}
+window.openForgot=function(){
+  _fp={};
+  var m=modal('m-forgot','Reset your password','<div id="fp-step1"><p style="font-size:13px;margin:0 0 10px">Enter your client code or username. A 6-digit code will be sent to the email saved on your account.</p><label class="fl">Client Code</label><input class="fi" id="fp-code" style="text-transform:uppercase" value="'+escH(v('l-code'))+'"><div class="l-or">OR</div><label class="fl">Username</label><input class="fi" id="fp-user" value="'+escH(v('l-user'))+'"><div id="fp-msg1" class="cm" style="margin-top:10px"></div></div>'+
+    '<div id="fp-step2" style="display:none"><p style="font-size:13px;margin:0 0 10px" id="fp-sent"></p><label class="fl">6-digit code</label><input class="fi sx-otp" id="fp-otp" inputmode="numeric" maxlength="6"><label class="fl" style="margin-top:10px">New password</label><input class="fi" type="password" id="fp-p1" autocomplete="new-password"><label class="fl" style="margin-top:10px">Confirm new password</label><input class="fi" type="password" id="fp-p2" autocomplete="new-password"><div id="fp-msg2" class="cm" style="margin-top:10px"></div></div>',
+    '<button class="btn btn-g" onclick="closeM(\'m-forgot\')">Cancel</button><button class="btn btn-p" id="fp-btn" onclick="forgotNext()">Send code</button>',440);
+  m.style.zIndex=10000;
+};
+window.forgotNext=async function(){
+  var b=$('fp-btn');
+  if(!_fp.token){
+    var code=v('fp-code').trim(),user=v('fp-user').trim();if(!code&&!user){$('fp-msg1').textContent='Enter your client code or username';return;}
+    b.disabled=true;var r=await fetch('/api/password/forgot',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client_code:code,username:user})});var d=await r.json().catch(function(){return {};});b.disabled=false;
+    if(!r.ok||!d.reset_token){$('fp-msg1').innerHTML='<span style="color:'+(d.no_email||d.success===false||!r.ok?'var(--rose)':'var(--ink2)')+'">'+escH(d.error||d.message||'Could not send the code')+'</span>';return;}
+    _fp.token=d.reset_token;$('fp-step1').style.display='none';$('fp-step2').style.display='';$('fp-sent').textContent=d.message+' Enter it below with your new password.';b.textContent='Set new password';$('fp-otp').focus();return;
+  }
+  if(v('fp-p1')!==v('fp-p2')){$('fp-msg2').innerHTML='<span style="color:var(--rose)">The two passwords do not match</span>';return;}
+  b.disabled=true;var r2=await fetch('/api/password/reset',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reset_token:_fp.token,code:v('fp-otp'),new_password:v('fp-p1')})});var d2=await r2.json().catch(function(){return {};});b.disabled=false;
+  if(!r2.ok){$('fp-msg2').innerHTML='<span style="color:var(--rose)">'+escH(d2.error||'Could not reset the password')+'</span>';if(/start again/.test(d2.error||''))_fp={};return;}
+  closeM('m-forgot');$('l-user').value=d2.username||'';$('l-pass').value='';var e=$('l-err');e.textContent='Password changed. Sign in with your new password.';e.style.display='block';e.style.background='#ECFDF5';e.style.color='#047857';$('l-pass').focus();
+};
+
+/* ------------------------------------------------------------------ owner: client logins, reset password, delete client */
+var _rt3=renderTenants;
+renderTenants=function(){_rt3.apply(this,arguments);if(!isOwner())return;
+  document.querySelectorAll('#tenant-table button[data-sx="1"]').forEach(function(b){if(b.dataset.sx2)return;b.dataset.sx2='1';var id=(b.getAttribute('onclick').match(/\d+/)||[])[0];
+    var own=(allTenants||[]).find(function(t){return String(t.id)===id;});var isOwn=own&&currentUser&&own.id===currentUser.tenant_id;
+    b.insertAdjacentHTML('afterend','<button class="btn btn-g btn-sm" onclick="openTenantLogins('+id+')">Login Details</button>'+(isOwn?'':'<button class="btn btn-r btn-sm" onclick="deleteClient('+id+')">Delete Client</button>'));});
+};
+window.openTenantLogins=async function(tid){
+  var d=await api('GET','/saas/tenants/'+tid+'/logins');if(!d||d.error)return;var c=d.client||{};
+  var rows=(d.users||[]).map(function(u){return '<tr><td class="cmo">'+escH(u.username)+'</td><td>'+escH(u.full_name||'')+'<div class="cm">'+escH(u.role)+(u.is_active===false?' · Inactive':'')+'</div></td><td>'+(u.email?escH(u.email):'<span class="tag tr">No email</span>')+'</td><td class="cm">'+(u.last_login?String(u.last_login).slice(0,16).replace('T',' '):'Never')+'</td><td style="white-space:nowrap"><button class="btn btn-g btn-sm" onclick="editLoginEmail('+tid+','+u.id+',\''+escH(u.email||'').replace(/'/g,'')+'\')">Email</button> <button class="btn btn-p btn-sm" onclick="ownerResetPw('+tid+','+u.id+','+(u.email?1:0)+')">Reset Password</button></td></tr>';}).join('')||'<tr><td colspan="5" class="cm" style="text-align:center;padding:14px">No users. Add an admin with + Admin.</td></tr>';
+  modal('m-logins','Login Details · '+escH(c.name||''),'<div class="sx-grid" style="margin-bottom:12px"><div><div class="sx-k">Client Code</div><div class="sx-v">'+escH(c.client_code||'Not set')+'</div></div><div><div class="sx-k">Billing Email</div><div class="sx-v" style="font-size:13px">'+escH(c.billing_email||'—')+'</div></div></div>'+
+    (c.client_code?'':'<div class="sx-banner sx-gold" style="font-weight:500">This client has no client code. Set one with Edit so they can sign in with the client code.</div>')+
+    '<div class="tw"><table><thead><tr><th>Username</th><th>Name</th><th>Email</th><th>Last sign-in</th><th></th></tr></thead><tbody>'+rows+'</tbody></table></div><div id="lg-out"></div><p class="cm" style="margin-top:10px">Passwords are stored encrypted and cannot be seen. Use Reset Password to give the client a new one.</p>',
+    '<button class="btn btn-g" onclick="closeM(\'m-logins\')">Close</button>',760);
+};
+window.editLoginEmail=async function(tid,uid,cur){var em=prompt('Email for this user (used for password recovery):',cur||'');if(em===null)return;
+  var r=await api('PUT','/users/'+uid,{email:em.trim()});if(r&&!r.error){toast('Email saved','ok');openTenantLogins(tid);}};
+window.ownerResetPw=async function(tid,uid,hasEmail){
+  if(!confirm('Reset this user’s password? The old password will stop working.'))return;
+  var send=hasEmail?confirm('Also email the new password to the user?'):false;
+  var r=await api('POST','/saas/users/'+uid+'/reset-password',{send_email:send});if(!r||!r.success)return;
+  var t=(allTenants||[]).find(function(x){return x.id===tid;})||{};
+  var msg='Your login details:\nLink: '+location.origin+'/\nClient Code: '+(t.client_code||'-')+'\nUsername: '+r.username+'\nNew Password: '+r.password+'\nPlease change the password after signing in.';
+  window._lgMsg=msg;
+  $('lg-out').innerHTML='<div class="cred-box" style="margin-top:12px"><pre>'+escH(msg)+'</pre></div><div style="display:flex;gap:8px;margin-top:8px"><button class="btn btn-g btn-sm" onclick="navigator.clipboard.writeText(window._lgMsg);toast(\'Copied\',\'ok\')">Copy</button><a class="btn btn-wa btn-sm" target="_blank" href="https://wa.me/?text='+encodeURIComponent(msg)+'">Send on WhatsApp</a>'+(r.emailed?'<span class="tag tgr">Emailed</span>':'')+'</div>';
+  toast('Password reset','ok');
+};
+window.deleteClient=async function(tid){
+  var t=(allTenants||[]).find(function(x){return x.id===tid;});if(!t)return;var code=t.client_code||t.name;
+  if(!confirm('Delete client "'+t.name+'" completely?\n\nAll its students, fees, documents, users and invoices will be permanently deleted. Download their Backup first if you may need it.'))return;
+  var typed=prompt('This cannot be undone. Type "'+code+'" to confirm:');if(typed===null)return;
+  var r=await api('POST','/saas/tenants/'+tid+'/purge',{confirm:typed.trim(),remove_client:true});
+  if(r&&r.success){toast('Client deleted','ok');if(typeof loadTenants==='function')loadTenants();loadOwnerOverview();}
+};
+
 /* ------------------------------------------------------------------ start */
-function start(){wireLogin();buildCalendar();buildAnnouncements();wireDup();var b=document.querySelector('.l-logo h1');}
+function start(){wireLogin();wireForgot();buildCalendar();buildAnnouncements();wireDup();var b=document.querySelector('.l-logo h1');}
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start);else start();
 })();
