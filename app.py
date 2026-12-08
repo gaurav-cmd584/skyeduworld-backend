@@ -505,6 +505,11 @@ def login_required(f):
             return jsonify({'error':'Not authenticated','redirect':'/'}), 401
         try:
             stored = q("SELECT id,tenant_id,role,session_token,is_active FROM users WHERE id=%s", (session['user_id'],), one=True)
+            if not stored:
+                # the user (or the whole client) was deleted: end the session at once
+                session.clear(); return jsonify({'error':'This account no longer exists.','redirect':'/'}), 401
+            if stored.get('tenant_id') and not q("SELECT 1 FROM tenants WHERE id=%s", (stored['tenant_id'],), one=True):
+                session.clear(); return jsonify({'error':'This account no longer exists.','redirect':'/'}), 401
             if stored:
                 token = session.get('session_token')
                 active = q("SELECT id FROM active_sessions WHERE user_id=%s AND session_token=%s AND is_active=TRUE", (session['user_id'], token), one=True)

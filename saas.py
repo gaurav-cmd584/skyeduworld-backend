@@ -898,7 +898,7 @@ def purge_tenant(tid):
                JOIN pg_class cl ON cl.oid=c.conrelid JOIN pg_class pl ON pl.oid=c.confrelid
                JOIN pg_attribute att ON att.attrelid=c.conrelid AND att.attnum=c.conkey[1]
                WHERE c.contype='f'""")
-    deleted = {}
+    deleted = {}; last_err = {}
     conn = core.get_db(); cur = conn.cursor()
     try:
         for _ in range(8):
@@ -908,9 +908,21 @@ def purge_tenant(tid):
                 try:
                     # rows in tables without tenant_id that point at this client's rows (notifications, logs ...)
                     for fk in fks:
-                        if fk['parent'] != tb or fk['child'] in tables:
+                        if fk['parent'] != tb:
                             continue
                         sub = f'SELECT id FROM "{tb}" WHERE tenant_id=%s'
+                        if fk['child'] in tables:
+                            # rows kept elsewhere (other clients, logs without a client) that still point here: unlink them
+                            cur.execute('SAVEPOINT p_nl')
+                            try:
+                                if fk['child'] in keep:
+                                    cur.execute(f'UPDATE "{fk["child"]}" SET "{fk["col"]}"=NULL WHERE "{fk["col"]}" IN ({sub})', (tid,))
+                                else:
+                                    cur.execute(f'UPDATE "{fk["child"]}" SET "{fk["col"]}"=NULL WHERE "{fk["col"]}" IN ({sub}) AND tenant_id IS DISTINCT FROM %s', (tid, tid))
+                                cur.execute('RELEASE SAVEPOINT p_nl')
+                            except Exception:
+                                cur.execute('ROLLBACK TO SAVEPOINT p_nl')
+                            continue
                         cur.execute('SAVEPOINT p_ch')
                         try:
                             cur.execute(f'DELETE FROM "{fk["child"]}" WHERE "{fk["col"]}" IN ({sub})', (tid,))
@@ -922,12 +934,12 @@ def purge_tenant(tid):
                     deleted[tb] = cur.rowcount
                     cur.execute('RELEASE SAVEPOINT p_tb')
                     pending.remove(tb); progress = True
-                except Exception:
-                    cur.execute('ROLLBACK TO SAVEPOINT p_tb')
+                except Exception as ex_tb:
+                    cur.execute('ROLLBACK TO SAVEPOINT p_tb'); last_err[tb] = str(ex_tb).split('\n')[0][:160]
             if not pending or not progress:
                 break
         if pending:
-            raise RuntimeError('could not delete from ' + ', '.join(pending))
+            raise RuntimeError('could not delete from ' + ', '.join(f"{t} ({last_err.get(t, '')})" for t in pending))
         if remove:
             for tb in keep - {'tenants'}:
                 try:
