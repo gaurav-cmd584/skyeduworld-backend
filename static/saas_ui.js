@@ -476,6 +476,30 @@ editStudent=async function(id){
 var _rf=resetForm;resetForm=function(){var r=_rf.apply(this,arguments);paidField(false);_dupKey='';var b=$('sx-dupbox');if(b)b.style.display='none';return r;};
 calcBal=function(){var t=parseFloat(v('f-total'))||0,p=parseFloat(v('f-paid'))||0,b=$('f-bal');if(!b)return;var bal=t-p;b.value=bal<0?'Advance ₹ '+Math.abs(bal).toLocaleString('en-IN'):'₹ '+bal.toLocaleString('en-IN');b.style.color=bal>0?'var(--rose)':'var(--em)';};
 
+/* ------------------------------------------------------------------ delete student: refresh every list it appears in */
+var _delBusy={};
+function refreshStudentLists(id){
+  allStudents=(allStudents||[]).filter(function(s){return s.id!==id;});
+  window._unregisteredStudents=(window._unregisteredStudents||[]).filter(function(s){return s.id!==id;});
+  var nb=$('nb-s');if(nb)nb.textContent=allStudents.length;
+  try{populateDropdowns();}catch(e){}
+  try{loadStudents();}catch(e){}
+  if(typeof loadUnregisteredStudents==='function'&&$('view-unregistered')&&$('view-unregistered').classList.contains('active'))loadUnregisteredStudents();
+  if(typeof loadUnregisteredCount==='function')loadUnregisteredCount();
+}
+delStudent=async function(id){
+  if(_delBusy[id])return;
+  if(!confirm('Delete this student? This cannot be undone.'))return;
+  _delBusy[id]=true;
+  try{
+    var r=await fetch('/api/students/'+id,{method:'DELETE',headers:{'Content-Type':'application/json','X-CSRF-Token':csrfToken||''},credentials:'same-origin'});
+    var d=await r.json().catch(function(){return {};});
+    if(r.ok){toast('Student deleted','ok');refreshStudentLists(id);}
+    else if(r.status===404){toast('This student was already deleted. The list has been refreshed.','ok');refreshStudentLists(id);}
+    else toast(d.error||'Could not delete the student','er');
+  }finally{delete _delBusy[id];}
+};
+
 /* ------------------------------------------------------------------ start */
 function start(){wireLogin();buildCalendar();wireDup();var b=document.querySelector('.l-logo h1');}
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start);else start();
