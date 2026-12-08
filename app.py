@@ -3496,7 +3496,11 @@ def get_users():
 def add_user():
     d = request.json or {}
     if d.get('role') == 'Super Admin' and not is_super_admin(): return jsonify({'error':'Only Super Admin can create Super Admin'}), 403
-    if is_super_admin() and d.get('tenant_name'):
+    if d.get('role') == 'Admin' and not is_admin(): return jsonify({'error':'Only an Admin can create an Admin account'}), 403
+    existing_tenant = q("SELECT id FROM tenants WHERE name=%s", ((d.get('tenant_name') or '').strip(),), one=True) if is_super_admin() and d.get('tenant_name') else None
+    if existing_tenant:
+        tenant_id = existing_tenant['id']  # adding a user to an existing client must not reset its subscription
+    elif is_super_admin() and d.get('tenant_name'):
         tenant = q_ret("INSERT INTO tenants (name,status,subscription_start,subscription_end,plan_name,max_students,max_users,storage_limit_mb,notes) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (name) DO UPDATE SET status=EXCLUDED.status, subscription_end=EXCLUDED.subscription_end, plan_name=EXCLUDED.plan_name, max_students=EXCLUDED.max_students, max_users=EXCLUDED.max_users, storage_limit_mb=EXCLUDED.storage_limit_mb RETURNING id",
                        (d.get('tenant_name').strip(), d.get('tenant_status','Active'), d.get('subscription_start') or date.today().isoformat(), d.get('subscription_end') or None, d.get('plan_name') or 'Custom', d.get('max_students') or None, d.get('max_users') or None, d.get('storage_limit_mb') or None, d.get('tenant_notes')))
         tenant_id = tenant['id']
@@ -3562,6 +3566,11 @@ def update_user(uid):
     target = q("SELECT tenant_id,role FROM users WHERE id=%s", (uid,), one=True)
     if not target or not ensure_tenant_access(target.get('tenant_id')): return jsonify({'error':'User access denied'}), 403
     if target.get('role') == 'Super Admin' and not is_super_admin(): return jsonify({'error':'User access denied'}), 403
+    if (target.get('role') == 'Admin' or d.get('role') == 'Admin') and not is_admin():
+        return jsonify({'error':'Only an Admin can create or change an Admin account'}), 403
+    if target.get('role') == 'Admin' and d.get('role') and d.get('role') != 'Admin':
+        others = q("SELECT COUNT(*) AS c FROM users WHERE tenant_id=%s AND role='Admin' AND is_active=TRUE AND id<>%s", (target['tenant_id'], uid), one=True)['c']
+        if not others: return jsonify({'error':'This is the only active Admin of this account. Make another user Admin first.'}), 400
     if d.get('full_name') or d.get('role'):
         q("UPDATE users SET full_name=%s,role=%s WHERE id=%s", (d.get('full_name'),d.get('role'),uid), commit=True)
     if 'email' in d:
@@ -3687,18 +3696,78 @@ def logout_active_session(sid):
         session.clear()
     return jsonify({'success':True,'logged_out_current':is_current})
 
+def _user_guard(uid, action):
+    """Shared checks before an admin changes another user. Returns (target, error_response)."""
+    if uid == session.get('user_id'):
+        return None, (jsonify({'error': f'You cannot {action} your own account'}), 400)
+    target = q("SELECT id,tenant_id,role,username,full_name,is_active FROM users WHERE id=%s", (uid,), one=True)
+    if not target: return None, (jsonify({'error':'User not found'}), 404)
+    if not ensure_tenant_access(target.get('tenant_id')): return None, (jsonify({'error':'User access denied'}), 403)
+    if target.get('role') == 'Super Admin' and not is_super_admin():
+        return None, (jsonify({'error':'User access denied'}), 403)
+    if target.get('role') in ('Admin', 'Super Admin') and not is_admin():
+        return None, (jsonify({'error':'Only an Admin can change an Admin account'}), 403)
+    if (target.get('username') or '').lower() == 'admin' and target.get('role') == 'Super Admin':
+        return None, (jsonify({'error':'The owner account cannot be changed here'}), 403)
+    if target.get('role') == 'Admin' and target.get('is_active') and action in ('disable', 'delete'):
+        others = q("SELECT COUNT(*) AS c FROM users WHERE tenant_id=%s AND role='Admin' AND is_active=TRUE AND id<>%s", (target['tenant_id'], uid), one=True)['c']
+        if not others:
+            return None, (jsonify({'error':'This is the only active Admin of this account. Make another user Admin first.'}), 400)
+    return target, None
+
+
+def _end_user_sessions(uid):
+    q("UPDATE users SET session_token=NULL WHERE id=%s", (uid,), commit=True)
+    try:
+        q("UPDATE active_sessions SET is_active=FALSE, revoked_at=NOW(), revoked_by=%s WHERE user_id=%s AND is_active=TRUE", (session['user_id'],uid), commit=True)
+    except Exception:
+        get_db().rollback()
+
+
+@app.route('/api/users/<int:uid>/status', methods=['POST'])
+@login_required
+@require_perm('can_manage_users')
+def set_user_status(uid):
+    active = bool((request.json or {}).get('active'))
+    target, err = _user_guard(uid, 'enable' if active else 'disable')
+    if err: return err
+    if active:
+        lim = check_tenant_limit(target['tenant_id'], 'users') if not target.get('is_active') else None
+        if lim: return jsonify({'error': lim}), 403
+    q("UPDATE users SET is_active=%s, failed_logins=0 WHERE id=%s", (active, uid), commit=True)
+    if not active: _end_user_sessions(uid)
+    log_action('Enable' if active else 'Disable', 'User', uid, target['username'])
+    return jsonify({'success': True, 'is_active': active})
+
+
 @app.route('/api/users/<int:uid>', methods=['DELETE'])
 @login_required
 @require_perm('can_manage_users')
 def delete_user(uid):
-    if uid == session.get('user_id'): return jsonify({'error':'Cannot delete yourself'}), 400
-    target = q("SELECT tenant_id,role FROM users WHERE id=%s", (uid,), one=True)
-    if not target: return jsonify({'error':'Not found'}), 404
-    if not ensure_tenant_access(target.get('tenant_id')) or (target.get('role') == 'Super Admin' and not is_super_admin()):
-        return jsonify({'error':'User access denied'}), 403
-    q("UPDATE users SET is_active=FALSE, session_token=NULL WHERE id=%s", (uid,), commit=True)
-    q("UPDATE active_sessions SET is_active=FALSE, revoked_at=NOW(), revoked_by=%s WHERE user_id=%s AND is_active=TRUE", (session['user_id'],uid), commit=True)
-    log_action('Disable','User',uid); return jsonify({'success':True,'disabled':True})
+    """Permanently remove a user. Students, fees and other records they entered stay; only the link to the user is cleared."""
+    target, err = _user_guard(uid, 'delete')
+    if err: return err
+    _end_user_sessions(uid)
+    fks = q("""SELECT cl.relname AS child, att.attname AS col, att.attnotnull AS notnull, c.confdeltype AS ondel FROM pg_constraint c
+               JOIN pg_class cl ON cl.oid=c.conrelid JOIN pg_class pl ON pl.oid=c.confrelid
+               JOIN pg_attribute att ON att.attrelid=c.conrelid AND att.attnum=c.conkey[1]
+               WHERE c.contype='f' AND pl.relname='users'""")
+    conn = get_db(); cur = conn.cursor()
+    try:
+        for fk in fks:
+            if fk['ondel'] == 'c':
+                continue  # permissions, university access: removed together with the user
+            if fk['child'] in ('notifications', 'active_sessions') or fk['notnull']:
+                cur.execute(f'DELETE FROM "{fk["child"]}" WHERE "{fk["col"]}"=%s', (uid,))
+            else:
+                cur.execute(f'UPDATE "{fk["child"]}" SET "{fk["col"]}"=NULL WHERE "{fk["col"]}"=%s', (uid,))
+        cur.execute("DELETE FROM users WHERE id=%s", (uid,))
+        conn.commit()
+    except Exception as ex:
+        conn.rollback()
+        return jsonify({'error': 'Could not delete the user. Disable the account instead. (' + str(ex).split(chr(10))[0][:120] + ')'}), 500
+    log_action('Delete','User',uid, f"{target['username']} ({target.get('full_name') or ''})")
+    return jsonify({'success':True,'deleted':True})
 
 @app.route('/api/settings/company', methods=['GET', 'PUT'])
 @login_required
