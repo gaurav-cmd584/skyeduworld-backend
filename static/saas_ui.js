@@ -767,6 +767,51 @@ delUser=async function(id){
   allUsers=(allUsers||[]).filter(function(x){return x.id!==id;});toast('User deleted','ok');await loadSettings();refreshUserTables();
 };
 
+/* ------------------------------------------------------------------ Party Khata: delete party */
+var _lk=loadKhata;
+loadKhata=async function(){
+  var r=await _lk.apply(this,arguments);
+  var canM=perm(_khKind==='Mediator'?'can_manage_associates':'can_manage_references');if(!canM)return r;
+  document.querySelectorAll('#kh-table button[onclick^="openPartyForm("]').forEach(function(b){if(b.nextSibling&&b.nextSibling.dataset&&b.nextSibling.dataset.del)return;
+    var id=(b.getAttribute('onclick').match(/\d+/)||[])[0];b.insertAdjacentHTML('afterend','<button class="btn btn-r btn-sm" data-del="1" title="Delete this party" onclick="deleteParty('+id+')">&#128465;</button>');});
+  return r;
+};
+window.deleteParty=async function(id){
+  var p=(_parties||[]).find(function(x){return x.id===id;})||{};
+  if(!confirm('Delete '+(p.name||'this party')+'?'))return;
+  var r=await fetch('/api/parties/'+id,{method:'DELETE',headers:{'X-CSRF-Token':csrfToken||''},credentials:'same-origin'});var d=await r.json().catch(function(){return {};});
+  if(r.ok){toast('Deleted','ok');loadKhata();return;}
+  if(r.status===409){
+    if(confirm(d.error+'\n\nTheir khata history cannot be deleted. Mark '+(p.name||'them')+' as Inactive so they are hidden from new entries?')){
+      var u=await api('PUT','/parties/'+id,{name:p.name,phone:p.phone,email:p.email,universities:p.universities,notes:p.notes,opening_balance:p.opening_balance,is_active:false});
+      if(u&&!u.error){toast('Marked inactive','ok');loadKhata();}
+    }return;}
+  toast(d.error||'Could not delete','er');
+};
+
+/* ------------------------------------------------------------------ Mediators / Providers pages: show the people from Party Khata */
+var _lis=loadIncStats;
+loadIncStats=async function(){
+  var r=await _lis.apply(this,arguments);
+  var kind=incTab==='associate'?'Mediator':'Provider',label=kind==='Mediator'?'University Mediators':'Admission Providers';
+  var prm=incPerms();if(!(kind==='Mediator'?prm.vA:prm.vR))return r;
+  var parties=(await api('GET','/parties?kind='+kind)||[]);if(!Array.isArray(parties))parties=[];
+  parties=parties.filter(function(p){return p.kind===kind||!p.kind;});
+  var tot=parties.reduce(function(a,p){a.c+=+p.commission||0;a.p+=+p.paid||0;a.b+=Math.max(+p.balance||0,0);return a;},{c:0,p:0,b:0});
+  $('inc-stats').innerHTML='<div class="sc blue"><div class="sc-lbl">'+label+'</div><div class="sc-val">'+parties.length+'</div><div class="sc-sub">People in Party Khata</div></div><div class="sc gold"><div class="sc-lbl">Commission Decided</div><div class="sc-val">'+fmt(tot.c)+'</div></div><div class="sc green"><div class="sc-lbl">Paid</div><div class="sc-val">'+fmt(tot.p)+'</div></div><div class="sc rose"><div class="sc-lbl">Balance to Pay</div><div class="sc-val">'+fmt(tot.b)+'</div></div>';
+  var box=$('inc-people');if(!box){box=el('<div class="card" id="inc-people" style="margin-bottom:16px"></div>');$('inc-stats').parentNode.insertBefore(box,$('inc-stats').nextSibling);}
+  var canM=kind==='Mediator'?prm.mA:prm.mR;
+  box.innerHTML='<div class="card-hd"><div><div class="card-title">'+label+'</div><div class="card-sub">Everyone added in Party Khata. Add a commission for a student to start their account.</div></div><div class="card-acts"><button class="btn btn-g btn-sm" onclick="nav(\'khata\',document.querySelector(\'.nv[onclick*=khata]\'));setTimeout(function(){khTab(\''+kind+'\')},200)">Open Party Khata</button></div></div>'+
+    '<div class="tw"><table><thead><tr><th>Name</th><th>Phone</th><th>Students</th><th>Commission</th><th>Paid</th><th>Balance</th><th></th></tr></thead><tbody>'+
+    (parties.map(function(p){return '<tr'+(p.is_active===false?' style="opacity:.6"':'')+'><td class="cp">'+escH(p.name)+(p.is_active===false?' <span class="tag tr">Inactive</span>':'')+'</td><td class="cm">'+escH(p.phone||'—')+'</td><td class="cmo">'+(p.students||0)+'</td><td class="cmo">'+fmt(p.commission)+'</td><td class="cmo" style="color:var(--em)">'+fmt(p.paid)+'</td><td class="cmo" style="font-weight:800;color:'+((+p.balance||0)>0?'var(--rose)':'var(--em)')+'">'+fmt(p.balance)+'</td><td style="white-space:nowrap"><button class="btn btn-g btn-sm" onclick="openPartyKhata('+p.id+')">Khata</button>'+(canM&&p.is_active!==false?' <button class="btn btn-p btn-sm" onclick="addCommissionFor('+p.id+')">+ Commission</button>':'')+'</td></tr>';}).join('')||'<tr><td colspan="7" style="text-align:center;padding:16px;color:var(--slate)">No '+label.toLowerCase()+' yet. Add them in Party Khata.</td></tr>')+'</tbody></table></div>';
+  window._incParties=parties;
+  return r;
+};
+window.addCommissionFor=function(id){
+  var p=(window._incParties||[]).find(function(x){return x.id===id;})||{};openIncModal();
+  var pre=incTab==='associate'?'ma':'mr';setTimeout(function(){if($(pre+'-name'))$(pre+'-name').value=p.name||'';if($(pre+'-phone'))$(pre+'-phone').value=p.phone||'';if($(pre+'-email'))$(pre+'-email').value=p.email||'';var s=$(pre+'-s');if(s)s.focus();},50);
+};
+
 /* ------------------------------------------------------------------ start */
 function start(){wireLogin();wireForgot();buildCalendar();buildAnnouncements();wireDup();var b=document.querySelector('.l-logo h1');}
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start);else start();
