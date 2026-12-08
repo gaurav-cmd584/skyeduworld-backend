@@ -1148,6 +1148,19 @@ def login():
     if '/' in username or ':' in username:
         sep = '/' if '/' in username else ':'
         client_code, username = [x.strip() for x in username.split(sep, 1)]
+    if client_code and not username:
+        # "Client code + password" signs in as that client's main Admin account
+        try:
+            main_admin = q("""SELECT u.username FROM users u JOIN tenants t ON t.id=u.tenant_id
+                              WHERE LOWER(t.client_code)=LOWER(%s) AND u.role IN ('Admin','Super Admin') AND u.is_active=TRUE
+                              ORDER BY (u.role='Super Admin') DESC, u.id LIMIT 1""", (client_code,), one=True)
+        except Exception:
+            get_db().rollback(); main_admin = None
+        if not main_admin:
+            return jsonify({'error': 'Client code not found. Check the code or sign in with your username.'}), 401
+        username = main_admin['username']
+    if not username and not client_code:
+        return jsonify({'error': 'Enter your username or client code'}), 400
 
     if _ip_rate_limited(ip):
         return jsonify({'error': 'Too many login attempts from this network. Please wait a minute and try again.'}), 429

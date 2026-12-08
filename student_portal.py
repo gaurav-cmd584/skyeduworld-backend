@@ -1073,6 +1073,41 @@ def unassigned_candidates():
 # --------------------------------------------------------------------------
 # Static pages
 # --------------------------------------------------------------------------
+# --------------------------------------------------------------------------- staff: give a student a portal login
+def _portal_student(sid):
+    fs, fp = core.student_filter(session['user_id'])
+    return core.q(f"SELECT id, name, mobile, email, tenant_id, student_password FROM students WHERE id=%s {fs}", [sid] + list(fp), one=True)
+
+
+@student_bp.route('/api/students/<int:sid>/portal-access', methods=['GET', 'POST'])
+@core.login_required
+def staff_portal_access(sid):
+    """GET: is the login active. POST: create / reset it with a temporary password the student must change."""
+    st = _portal_student(sid)
+    if not st:
+        return jsonify({'error': 'Student not found'}), 404
+    t = core.q("SELECT client_code, name FROM tenants WHERE id=%s", (st['tenant_id'],), one=True) or {}
+    base = request.host_url.rstrip('/')
+    link = base + '/student-portal' + (('?c=' + t['client_code']) if t.get('client_code') else '')
+    login_id = (st.get('mobile') or '').strip() or (st.get('email') or '').strip()
+    if request.method == 'GET':
+        return jsonify({'active': bool(st.get('student_password')), 'login_id': login_id, 'link': link, 'client_code': t.get('client_code')})
+    if not (core.get_user_perms(session['user_id']).get('can_edit_student') or core.is_admin()):
+        return jsonify({'error': 'You do not have permission to change student logins.'}), 403
+    if not login_id:
+        return jsonify({'error': 'Add the student\'s mobile number or email first. It is used as the login ID.'}), 400
+    pw = ((request.json or {}).get('password') or '').strip()
+    if pw and len(pw) < 6:
+        return jsonify({'error': 'Password must be at least 6 characters'}), 400
+    if not pw:
+        import secrets
+        pw = ''.join(secrets.choice('ABCDEFGHJKMNPQRSTUVWXYZ23456789') for _ in range(4)) + str(secrets.randbelow(9000) + 1000)
+    core.q("""UPDATE students SET student_password=%s, student_must_change_password=TRUE, student_failed_logins=0,
+              student_locked_until=NULL, student_session_token=NULL WHERE id=%s""", (core.hash_pw(pw), sid), commit=True)
+    core.log_action('Edit', 'Student', sid, 'Student portal login ' + ('reset' if st.get('student_password') else 'created'))
+    return jsonify({'success': True, 'login_id': login_id, 'password': pw, 'link': link, 'client_code': t.get('client_code'), 'name': st['name']})
+
+
 @student_bp.route('/student-portal')
 def student_portal_page():
     return send_from_directory(core.app.static_folder, 'student_portal.html')
