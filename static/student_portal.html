@@ -131,6 +131,8 @@ button.secondary:hover{background:var(--bg);color:var(--ink)}
 .mini-table{width:100%;border-collapse:collapse;font-size:13px}.mini-table th{text-align:left;font-size:11px;color:var(--slate);text-transform:uppercase;letter-spacing:.4px;padding:8px;border-bottom:1px solid var(--bd)}.mini-table td{padding:9px 8px;border-bottom:1px solid #f1f5f9}
 .pill{display:inline-block;padding:2px 9px;border-radius:99px;font-size:11px;font-weight:700}.pill.ok{background:var(--ok-lt);color:#047857}.pill.warn{background:var(--warn-lt);color:#b45309}.pill.err{background:var(--err-lt);color:var(--err)}
 @media(max-width:640px){.pay-grid,.grid2{grid-template-columns:1fr}.qr-box{max-width:240px;margin:0 auto}}
+.pw-wrap{position:relative}.pw-wrap input{padding-right:64px}.pw-eye{position:absolute;right:8px;top:50%;transform:translateY(-50%);border:0;background:transparent;color:#1A6CF6;font-weight:700;font-size:12.5px;cursor:pointer;padding:6px;width:auto;margin:0;box-shadow:none}
+.ann-box{margin-bottom:16px}.ann{background:#EFF6FF;border:1px solid #BFDBFE;border-left:4px solid #1A6CF6;border-radius:12px;padding:12px 14px;margin-bottom:10px;font-size:13.5px;color:#0F172A}.ann b{font-size:14.5px}.ann .ad{color:#64748B;font-size:11.5px;margin-left:6px}.ann p{white-space:pre-wrap;margin:6px 0 0;line-height:1.55}
 </style>
 <script src="/static/qrcode.js"></script>
 </head>
@@ -157,8 +159,11 @@ button.secondary:hover{background:var(--bg);color:var(--ink)}
         <input id="r-email" type="email" title="Your email address">
         <div id="r-ref-wrap"><label>Reference Email ID * <span class="tip" data-tip="Email of the associate, reference or consultant who referred you.">i</span></label>
         <input id="r-ref" type="email"></div>
-        <div id="r-code-wrap"><label>Institute Code <span class="tip" data-tip="Only if your institute has given you a code.">i</span></label>
-        <input id="r-code"></div>
+        <label>Create Password * <span class="tip" data-tip="At least 6 characters with letters and numbers. You will use it with your phone number to sign in.">i</span></label>
+        <div class="pw-wrap"><input id="r-pass" type="password" autocomplete="new-password"><button type="button" class="pw-eye" onclick="togglePw('r-pass',this)" aria-label="Show password">Show</button></div>
+        <label>Confirm Password *</label>
+        <input id="r-pass2" type="password" autocomplete="new-password">
+        <div id="r-code-wrap" class="hidden"><input id="r-code" type="hidden"></div>
         <div style="position:absolute;left:-9999px;top:-9999px" aria-hidden="true"><label>Website</label><input id="r-website" tabindex="-1" autocomplete="off"></div>
         <button class="primary" id="r-btn" onclick="doRegister()">Register &#8594;</button>
         <div class="msg" id="r-msg"></div>
@@ -166,9 +171,9 @@ button.secondary:hover{background:var(--bg);color:var(--ink)}
 
       <div id="loginForm" class="hidden">
         <label>Phone Number or Email</label>
-        <input id="l-id" title="Registered phone number or email">
-        <label>Password <span class="tip" data-tip="On first login, your password is your registered phone number.">i</span></label>
-        <input id="l-pass" type="password" title="On first login, the password is your registered phone number">
+        <input id="l-id" autocomplete="username">
+        <label>Password <span class="tip" data-tip="The password you created at registration. If your institute created your login, use the password they sent you.">i</span></label>
+        <div class="pw-wrap"><input id="l-pass" type="password" autocomplete="current-password"><button type="button" class="pw-eye" onclick="togglePw('l-pass',this)" aria-label="Show password">Show</button></div>
         <div id="l-code-wrap" class="hidden"><label>Institute Code</label><input id="l-code" title="Code given by your institute"></div>
         <button class="primary" id="l-btn" onclick="doLogin()">Login &#8594;</button>
         <div class="msg" id="l-msg"></div>
@@ -207,11 +212,12 @@ button.secondary:hover{background:var(--bg);color:var(--ink)}
 
       <div class="card hidden" id="pw-warn-card" style="border-color:#fde68a;background:#fffbeb">
         <h2>Please set a new password</h2>
-        <div class="sub" style="margin-bottom:10px">Your current password is your phone number. Set a new password to keep your account secure.</div>
+        <div class="sub" style="margin-bottom:10px">You are using a temporary password. Set your own password to keep your account secure.</div>
         <button class="primary sm" onclick="switchDashTab('security')">Change Password &#8594;</button>
       </div>
       <!-- Overview -->
       <div class="tab-panel active" id="tab-overview">
+        <div class="ann-box" id="ann-box"></div>
         <div class="stat-row">
           <div class="stat" id="stat-code-box">
             <div class="lbl">Student Code</div>
@@ -434,6 +440,7 @@ function showMsg(id, text, ok){
   const el = document.getElementById(id);
   el.textContent = text; el.className = 'msg ' + (ok ? 'ok':'err');
 }
+function togglePw(id,b){var i=document.getElementById(id);var show=i.type==='password';i.type=show?'text':'password';b.textContent=show?'Hide':'Show';}
 function switchTab(t){
   document.getElementById('tabReg').classList.toggle('active', t==='reg');
   document.getElementById('tabLogin').classList.toggle('active', t==='login');
@@ -458,11 +465,18 @@ async function doRegister(){
       website: document.getElementById('r-website').value,
       ref_code: REF_CODE || undefined,
     };
+    payload.password = document.getElementById('r-pass').value;
+    if(payload.password.length<6 || !/[A-Za-z]/.test(payload.password) || !/\d/.test(payload.password)){ throw new Error('Password must be at least 6 characters with letters and numbers'); }
+    if(payload.password !== document.getElementById('r-pass2').value){ throw new Error('The two passwords do not match'); }
     const res = await api('POST','/api/public/student-register', payload);
     showMsg('r-msg', res.message + (res.student_code ? (' Student Code: '+res.student_code) : ''), true);
-    switchTab('login');
-    document.getElementById('l-id').value = payload.phone;
-    document.getElementById('l-code').value = payload.client_code;
+    document.getElementById('l-id').value = res.login_id || payload.phone;
+    document.getElementById('l-code').value = res.client_code || '';
+    // sign the student in straight away
+    try{
+      await api('POST','/api/public/student-login', { identifier: res.login_id || payload.phone, password: payload.password, client_code: res.client_code || '' });
+      await loadDashboard();
+    }catch(e2){ switchTab('login'); showMsg('l-msg', 'Registration successful. Please sign in with your phone number and the password you created.', true); }
   }catch(e){ showMsg('r-msg', e.message, false); }
   btn.disabled=false;
 }
@@ -474,6 +488,7 @@ async function doLogin(){
     await loadDashboard();
   }catch(e){
     if(e.data && e.data.need_client_code){ document.getElementById('l-code-wrap').classList.remove('hidden'); }
+    if(e.data && e.data.bad_client_code){ document.getElementById('l-code').value=''; }
     showMsg('l-msg', e.message, false);
   }
   btn.disabled=false;
@@ -761,8 +776,10 @@ async function loadNotifications(){
     body.innerHTML = '<div class="sub">Could not load notifications: '+esc(e.message)+'</div>';
   }
 }
+function renderAnnouncements(list){var b=document.getElementById('ann-box');if(!b)return;b.innerHTML=(list||[]).map(function(a){return '<div class="ann">&#128227; <b>'+esc(a.title)+'</b><span class="ad">'+esc(String(a.created_at||'').slice(0,10))+'</span>'+(a.body?'<p>'+esc(a.body)+'</p>':'')+'</div>';}).join('');}
 async function loadDashboard(){
   const me = await api('GET','/api/student/me');
+  api('GET','/api/student/announcements').then(renderAnnouncements).catch(function(){});
   document.getElementById('authScreen').classList.add('hidden');
   document.getElementById('dashScreen').classList.remove('hidden');
 

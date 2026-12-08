@@ -47,6 +47,7 @@ table{width:100%;border-collapse:collapse;font-size:13px}th{text-align:left;font
 .modal{background:#fff;border-radius:16px;max-width:400px;width:100%;padding:22px}
 @media(max-width:600px){.top{flex-wrap:wrap;padding:12px 16px}.top>div{flex-basis:100%}.top .btn{padding:7px 10px;font-size:12px}.wrap{padding:14px}}
 @media(max-width:900px){.stats{grid-template-columns:repeat(2,1fr)}.ref{grid-template-columns:1fr}.qr{max-width:200px}}
+.ann-box{margin-bottom:16px}.ann{background:#EFF6FF;border:1px solid #BFDBFE;border-left:4px solid #1A6CF6;border-radius:12px;padding:12px 14px;margin-bottom:10px;font-size:13.5px;color:#0F172A}.ann b{font-size:14.5px}.ann .ad{color:#64748B;font-size:11.5px;margin-left:6px}.ann p{white-space:pre-wrap;margin:6px 0 0;line-height:1.55}
 </style>
 </head>
 <body>
@@ -87,6 +88,7 @@ table{width:100%;border-collapse:collapse;font-size:13px}th{text-align:left;font
         </div>
       </div>
     </div>
+    <div class="ann-box" id="ann-box"></div>
     <div class="card">
       <div class="tabs"><div class="tab on" data-t="students" onclick="showTab('students')">Students</div><div class="tab" data-t="commission" onclick="showTab('commission')">Commission</div><div class="tab" data-t="payouts" onclick="showTab('payouts')">Payouts</div><div class="tab hidden" data-t="khata" id="tab-btn-khata" onclick="showTab('khata')">Account Statement</div></div>
       <div class="tw" id="tab-students"></div>
@@ -122,8 +124,10 @@ async function doLogin(){
   b.disabled=false;
 }
 async function doLogout(){await api('POST','/api/partner/logout').catch(function(){});location.reload();}
+function renderAnnouncements(list){var b=document.getElementById('ann-box');if(!b)return;b.innerHTML=(list||[]).map(function(a){return '<div class="ann">&#128227; <b>'+esc(a.title)+'</b><span class="ad">'+esc(String(a.created_at||'').slice(0,10))+'</span>'+(a.body?'<p>'+esc(a.body)+'</p>':'')+'</div>';}).join('');}
 async function load(){
   ME=await api('GET','/api/partner/me');
+  api('GET','/api/partner/announcements').then(renderAnnouncements).catch(function(){});
   document.getElementById('auth').classList.add('hidden');document.getElementById('app').classList.remove('hidden');
   document.getElementById('t-inst').textContent=ME.institute||'';document.title='Partner Portal - '+(ME.institute||'');
   document.getElementById('t-who').textContent=ME.name+' · '+(ME.kind==='associate'?'University Mediator':'Admission Provider')+' · Code '+ME.ref_code;

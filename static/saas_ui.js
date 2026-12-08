@@ -120,7 +120,7 @@ window.verifyLoginOtp=async function(){
   if(!r.ok){err.textContent=data.error||'Incorrect code';err.style.display='block';if(r.status!==401||/expired|again/.test(data.error||''))cancelLoginOtp();return;}
   await finishLogin(data);
 };
-var _logout=doLogout;doLogout=async function(){await _logout.apply(this,arguments);removeBanners();_afterDone=null;setBrandColor(null);};
+var _logout=doLogout;doLogout=async function(){window._dashAnn=null;var da=$('sx-dash-ann');if(da)da.innerHTML='';await _logout.apply(this,arguments);removeBanners();_afterDone=null;setBrandColor(null);};
 
 /* ------------------------------------------------------------------ branding, modules, banners */
 var _origSky=null;
@@ -174,6 +174,7 @@ function afterLogin(){
     else if(u.needs_onboarding&&!u.impersonating)openOnboarding();
   },600);
   setupIdle(u.idle_timeout_min||0);
+  loadDashAnnouncements(true);
   try{if(sessionStorage.getItem('sx_daily')!==new Date().toDateString()){sessionStorage.setItem('sx_daily',new Date().toDateString());api('POST','/subscription/daily',{});}}catch(e){}
 }
 function setupIdle(mins){
@@ -536,7 +537,93 @@ window.createPortalLogin=async function(id){
   toast('Portal login ready','ok');
 };
 
+/* ------------------------------------------------------------------ fee types: clean dropdowns + clean-up tool */
+function goodFeeType(n){n=String(n||'').trim();return n.length>=2&&!/^[\d\s.,\/-]+$/.test(n);}
+feeTypeNames=function(){
+  var arr=(allFeeTypes&&allFeeTypes.length?allFeeTypes.filter(function(f){return f.is_active!==false;}).map(function(f){return f.name;}):['Admission Fee','Tuition Fee','Examination Fee','Registration Fee','Degree','Migration','Notification','Other Fee']);
+  var seen={};return arr.filter(function(n){var k=String(n).trim().toLowerCase();if(!goodFeeType(n)||seen[k])return false;seen[k]=1;return true;}).sort(function(a,b){return a.localeCompare(b);});
+};
+feeTypeOptions=function(){return feeTypeNames().map(function(n){return '<option>'+escH(n)+'</option>';}).join('');};
+var _rmt=renderMasterTable;
+renderMasterTable=function(){
+  var r=_rmt.apply(this,arguments);
+  var acts=document.querySelector('#masters-card .card-acts');
+  if(acts&&!$('ft-clean-btn'))acts.insertAdjacentHTML('beforeend','<button class="btn btn-p btn-sm" id="ft-clean-btn" onclick="openFeeTypeCleanup()" title="Merge duplicate or wrong fee types and delete unused ones">Clean up fee types</button>');
+  var b=$('ft-clean-btn');if(b)b.style.display=(masterKind==='fee-types'&&(isSA()||((currentUser||{}).permissions||{}).can_manage_fee_types))?'':'none';
+  return r;
+};
+function ftNorm(n){return String(n||'').toLowerCase().replace(/fees?$/,'').replace(/[^a-z]/g,'').replace(/tution/,'tuition');}
+window.openFeeTypeCleanup=async function(){
+  var rows=await api('GET','/masters/fee-types?usage=1')||[];window._ftRows=rows;
+  var groups={};rows.forEach(function(r){var k=ftNorm(r.name);(groups[k]=groups[k]||[]).push(r.id);});
+  var body='<p style="font-size:13px;margin:0 0 10px">Tick the wrong or duplicate fee types, choose the correct one to keep, and press <b>Merge</b>. All fees and receipts that use them are moved to the fee type you keep. Rows marked <span class="tag tr">Check</span> look wrong (numbers) or duplicate.</p>'+
+    '<div class="tw" style="max-height:52vh;overflow:auto"><table><thead><tr><th><input type="checkbox" onchange="document.querySelectorAll(\'.ftc\').forEach(function(c){c.checked=this.checked}.bind(this))"></th><th>Fee Type</th><th>Category</th><th>Used in</th><th></th></tr></thead><tbody>'+
+    rows.map(function(r){var bad=!goodFeeType(r.name),dup=(groups[ftNorm(r.name)]||[]).length>1;
+      return '<tr><td><input type="checkbox" class="ftc" value="'+r.id+'" '+(bad?'checked':'')+'></td><td class="cp">'+escH(r.name)+'</td><td class="cm">'+escH(r.category||'')+'</td><td class="cm">'+(r.usage?r.usage+' records':'Not used')+'</td><td>'+(bad?'<span class="tag tr">Check</span>':dup?'<span class="tag tg">Possible duplicate</span>':'')+'</td></tr>';}).join('')+'</tbody></table></div>'+
+    '<div class="form-grid" style="padding:12px 0 0"><div class="fg full"><label class="fl">Keep this fee type (ticked ones are merged into it)</label><select class="fs" id="ft-target">'+rows.filter(function(r){return goodFeeType(r.name);}).map(function(r){return '<option value="'+r.id+'">'+escH(r.name)+'</option>';}).join('')+'</select></div></div>';
+  modal('m-ftclean','Clean up Fee Types',body,'<button class="btn btn-g" onclick="closeM(\'m-ftclean\')">Close</button><button class="btn btn-r" onclick="ftDeleteUnused()">Delete ticked (unused only)</button><button class="btn btn-p" onclick="ftMerge()">Merge ticked</button>',720);
+};
+function ftTicked(){return [].map.call(document.querySelectorAll('.ftc:checked'),function(c){return +c.value;});}
+window.ftMerge=async function(){var ids=ftTicked(),t=+v('ft-target');ids=ids.filter(function(i){return i!==t;});if(!ids.length){toast('Tick the fee types to merge','er');return;}
+  var name=($('ft-target').selectedOptions[0]||{}).textContent;
+  if(!confirm('Merge '+ids.length+' fee type(s) into "'+name+'"? Fees and receipts using them will show "'+name+'". This cannot be undone.'))return;
+  var r=await api('POST','/masters/fee-types/merge',{target_id:t,ids:ids});
+  if(r&&r.success){toast(r.merged+' merged, '+r.records_updated+' records updated','ok');await loadMasters();openFeeTypeCleanup();}};
+window.ftDeleteUnused=async function(){var ids=ftTicked();if(!ids.length){toast('Tick the fee types to delete','er');return;}
+  if(!confirm('Delete the ticked fee types that are not used anywhere? Used ones are skipped.'))return;
+  var r=await api('POST','/masters/fee-types/delete-unused',{ids:ids});
+  if(r&&r.success){toast(r.deleted.length?('Deleted: '+r.deleted.join(', ')):'Nothing deleted - the ticked fee types are in use. Merge them instead.',r.deleted.length?'ok':'er');await loadMasters();openFeeTypeCleanup();}};
+
+/* ------------------------------------------------------------------ announcements */
+var AUD_LBL={staff:'Staff',students:'Students',partners:'Partners',clients:'All clients'};
+function buildAnnouncements(){
+  if($('view-announcements'))return;var anchor=$('view-settings');if(!anchor)return;
+  anchor.parentNode.insertBefore(el('<div class="view" id="view-announcements"><div class="card"><div class="card-hd"><div><div class="card-title">Announcements</div><div class="card-sub">Notices for your staff, students and partners</div></div><div class="card-acts"><button class="btn btn-p btn-sm" id="ann-new" onclick="editAnnouncement()">+ New Announcement</button></div></div><div id="ann-list" style="padding:14px 18px"></div></div></div>'),anchor);
+  var sb=navBtn('settings');
+  if(sb&&!navBtn('announcements'))sb.parentNode.insertBefore(el('<button class="nv" onclick="nav(\'announcements\',this)"><span class="ni"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11v2a1 1 0 0 0 1 1h2l5 4V6L6 10H4a1 1 0 0 0-1 1z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/></svg></span>Announcements</button>'),sb);
+}
+var _anns=[];
+async function loadAnnouncements(){
+  _anns=await api('GET','/announcements')||[];var adm=isAdm();$('ann-new').style.display=adm?'':'none';
+  $('ann-list').innerHTML=_anns.length?_anns.map(function(a){return '<div class="sx-step" style="align-items:flex-start;display:block;'+(a.is_active?'':'opacity:.6')+'"><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'+(a.pinned?'<span class="tag tg">Pinned</span>':'')+'<b style="font-size:14px">'+escH(a.title)+'</b>'+(a.is_active?'':'<span class="tag tsl">'+((a.expires_on&&d10(a.expires_on)<iso(new Date()))?'Expired':'Scheduled')+'</span>')+'<span style="margin-left:auto" class="cm">'+fmtDay(d10(a.created_at))+(a.created_by_name?' · '+escH(a.created_by_name):'')+'</span></div>'+
+    (a.body?'<div style="white-space:pre-wrap;font-size:13px;margin-top:6px;line-height:1.55">'+escH(a.body)+'</div>':'')+
+    '<div style="display:flex;gap:6px;align-items:center;margin-top:8px;flex-wrap:wrap">'+String(a.audience||'').split(',').filter(Boolean).map(function(x){return '<span class="sx-chip on">'+escH(AUD_LBL[x]||x)+'</span>';}).join('')+(a.expires_on?'<span class="cm">Until '+fmtDay(d10(a.expires_on))+'</span>':'')+
+    (adm?'<span style="margin-left:auto"></span><button class="btn btn-g btn-sm" onclick="editAnnouncement('+a.id+')">Edit</button><button class="btn btn-r btn-sm" onclick="deleteAnnouncement('+a.id+')">Delete</button>':'')+'</div></div>';}).join(''):'<div class="cm" style="text-align:center;padding:24px">No announcements yet.</div>';
+}
+window.editAnnouncement=function(id){
+  var a=_anns.find(function(x){return x.id===id;})||{audience:'staff,students',starts_on:iso(new Date())};var aud=String(a.audience||'').split(',');
+  var opts=['staff','students','partners'].concat(isOwner()?['clients']:[]);
+  modal('m-ann',id?'Edit Announcement':'New Announcement','<div class="form-grid" style="padding:0"><div class="fg full"><label class="fl">Title *</label><input class="fi" id="an-title" maxlength="200" value="'+escH(a.title||'')+'"></div><div class="fg full"><label class="fl">Message</label><textarea class="ft" id="an-body" style="min-height:120px">'+escH(a.body||'')+'</textarea></div>'+
+    '<div class="fg full"><label class="fl">Show to</label><div class="sx-chips">'+opts.map(function(k){return '<label class="chk" style="margin-right:12px"><input type="checkbox" class="an-aud" value="'+k+'" '+(aud.indexOf(k)!==-1?'checked':'')+'> '+AUD_LBL[k]+(k==='clients'?' <span class="tip" data-tip="Shown on the dashboard of every client account.">i</span>':'')+'</label>';}).join('')+'</div></div>'+
+    '<div class="fg"><label class="fl">Show from</label><input class="fi" type="date" id="an-start" value="'+d10(a.starts_on)+'"></div><div class="fg"><label class="fl">Show until <span class="tip" data-tip="Leave blank to keep it until you delete it.">i</span></label><input class="fi" type="date" id="an-end" value="'+d10(a.expires_on)+'"></div>'+
+    '<div class="fg full"><label class="chk"><input type="checkbox" id="an-pin" '+(a.pinned?'checked':'')+'> Pin to the top</label>'+(id?'':'<label class="chk"><input type="checkbox" id="an-notify"> Also send it to the notifications of students who have a portal login</label>')+'</div></div>',
+    '<button class="btn btn-g" onclick="closeM(\'m-ann\')">Cancel</button><button class="btn btn-p" onclick="saveAnnouncement('+(id||0)+')">'+(id?'Save':'Publish')+'</button>',600);
+};
+window.saveAnnouncement=async function(id){
+  var b={id:id||undefined,title:v('an-title'),body:v('an-body'),audience:[].map.call(document.querySelectorAll('.an-aud:checked'),function(x){return x.value;}),starts_on:v('an-start'),expires_on:v('an-end')||null,pinned:$('an-pin').checked,notify_students:!!($('an-notify')&&$('an-notify').checked)};
+  var r=await api('POST','/announcements',b);if(r&&r.success){closeM('m-ann');toast(id?'Saved':'Published','ok');loadAnnouncements();loadDashAnnouncements(true);}
+};
+window.deleteAnnouncement=async function(id){if(!confirm('Delete this announcement?'))return;var r=await api('DELETE','/announcements/'+id);if(r&&r.success){loadAnnouncements();loadDashAnnouncements(true);}};
+function annSeen(){try{return JSON.parse(localStorage.getItem('sx_ann_hidden_'+(currentUser||{}).id)||'[]');}catch(e){return [];}}
+window.hideAnn=function(id){var h=annSeen();h.push(id);try{localStorage.setItem('sx_ann_hidden_'+currentUser.id,JSON.stringify(h.slice(-200)));}catch(e){}loadDashAnnouncements();};
+async function loadDashAnnouncements(fresh){
+  var view=$('view-dashboard');if(!view||!currentUser)return;
+  if(fresh||!window._dashAnn)window._dashAnn=await api('GET','/announcements?active=1')||[];
+  var hidden=annSeen(),list=window._dashAnn.filter(function(a){return hidden.indexOf(a.id)===-1;});
+  var box=$('sx-dash-ann');if(!box){box=el('<div id="sx-dash-ann"></div>');view.insertBefore(box,view.firstChild);}
+  box.innerHTML=list.slice(0,3).map(function(a){return '<div class="sx-banner sx-blue" style="display:block;font-weight:500"><div style="display:flex;gap:8px;align-items:center"><span>&#128227;</span><b>'+escH(a.title)+'</b>'+(a.from_provider?'<span class="sx-chip">From your software provider</span>':'')+'<button class="btn btn-g btn-sm" style="margin-left:auto" onclick="hideAnn('+a.id+')" title="Hide on this computer">Dismiss</button></div>'+(a.body?'<div style="white-space:pre-wrap;margin-top:6px;color:var(--ink2)">'+escH(a.body)+'</div>':'')+'</div>';}).join('');
+}
+var _navA=nav;
+nav=function(id,btn){
+  if(id==='announcements'){
+    _navA('dashboard',null);document.querySelectorAll('.view').forEach(function(x){x.classList.remove('active');});$('view-announcements').classList.add('active');
+    document.querySelectorAll('.nv').forEach(function(n){n.classList.remove('active');});if(btn)btn.classList.add('active');
+    $('pg-title').textContent='Announcements';$('pg-bc').innerHTML='<span class="pg-bc-home" onclick="nav(\'dashboard\',null)">'+escH(tenantName())+'</span> › Announcements';
+    loadAnnouncements();return;}
+  var r=_navA.apply(this,arguments);if(id==='dashboard')loadDashAnnouncements(true);return r;
+};
+
 /* ------------------------------------------------------------------ start */
-function start(){wireLogin();buildCalendar();wireDup();var b=document.querySelector('.l-logo h1');}
+function start(){wireLogin();buildCalendar();buildAnnouncements();wireDup();var b=document.querySelector('.l-logo h1');}
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start);else start();
 })();
