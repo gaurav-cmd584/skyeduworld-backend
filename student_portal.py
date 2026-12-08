@@ -384,7 +384,7 @@ def public_student_register():
     if not name or not phone or not email or not ref_email:
         return jsonify({'error': 'Name, phone, email and reference email are required'}), 400
     if len(phone) < 8:
-        return jsonify({'error': 'Sahi phone number daaliye'}), 400
+        return jsonify({'error': 'Enter a valid phone number'}), 400
     # Honeypot: a hidden "website" field that real users never fill. Bots do.
     if (d.get('website') or '').strip():
         return jsonify({'success': True, 'message': 'Registration successful.'}), 201
@@ -392,10 +392,21 @@ def public_student_register():
         return jsonify({'error': 'Name may contain only letters, spaces, dots or hyphens'}), 400
     email_re = r'^[^@\s<>"\']+@[^@\s<>"\']+\.[^@\s<>"\']+$'
     if not re.match(email_re, email) or not re.match(email_re, ref_email):
-        return jsonify({'error': 'Sahi email format daaliye'}), 400
+        return jsonify({'error': 'Enter a valid email address'}), 400
     if len(phone) > 13:
-        return jsonify({'error': 'Sahi phone number daaliye'}), 400
+        return jsonify({'error': 'Enter a valid phone number'}), 400
+    # Indian numbers typed with 0 / 91 / +91 are stored as the plain 10 digits
+    if len(phone) == 11 and phone.startswith('0'):
+        phone = phone[1:]
+    elif len(phone) == 12 and phone.startswith('91'):
+        phone = phone[2:]
 
+    code = (d.get('client_code') or '').strip()
+    if code and not partner and not core.q("SELECT 1 FROM tenants WHERE LOWER(client_code)=LOWER(%s)", (code,), one=True):
+        return jsonify({'error': 'This registration link is not valid. Please ask your institute for the correct link.'}), 400
+    password = str(d.get('password') or '')
+    if password and (len(password) < 6 or not re.search(r'[A-Za-z]', password) or not re.search(r'\d', password)):
+        return jsonify({'error': 'Password must be at least 6 characters with letters and numbers'}), 400
     tid = partner['tenant_id'] if partner else resolve_tenant_id(d)
     if not tid:
         return jsonify({'error': 'Institute not found'}), 404
@@ -406,7 +417,8 @@ def public_student_register():
     if limit_error:
         return jsonify({'error': 'Registration is currently closed for this institute (seat limit reached)'}), 403
 
-    dup = core.q("SELECT id FROM students WHERE tenant_id=%s AND (regexp_replace(COALESCE(mobile,''),'\\D','','g')=%s OR LOWER(email)=LOWER(%s))",
+    dup = core.q("""SELECT id FROM students WHERE tenant_id=%s AND (
+                        RIGHT(regexp_replace(COALESCE(mobile,''),'\\D','','g'),10)=RIGHT(%s,10) OR LOWER(TRIM(email))=LOWER(%s))""",
                  (tid, phone, email), one=True)
     if dup:
         return jsonify({'error': 'An account with this phone or email already exists. Please log in.'}), 400
@@ -419,8 +431,8 @@ def public_student_register():
         INSERT INTO students (tenant_id,name,mobile,email,ref_email,referred_type,referred_id,
                                registration_stage,status,student_password,self_registered,
                                student_must_change_password)
-        VALUES (%s,%s,%s,%s,%s,%s,%s,'Unregistered','Draft',%s,TRUE,TRUE) RETURNING *
-    """, (tid, name, phone, email, ref_email, referred_type, referred_id, core.hash_pw(phone)))
+        VALUES (%s,%s,%s,%s,%s,%s,%s,'Unregistered','Draft',%s,TRUE,%s) RETURNING *
+    """, (tid, name, phone, email, ref_email, referred_type, referred_id, core.hash_pw(password or phone), not password))
 
     if not row:
         return jsonify({'error': 'Registration failed. Please try again.'}), 500
@@ -444,7 +456,9 @@ def public_student_register():
 
     return jsonify({
         'success': True,
-        'message': 'Registration successful. Your temporary password is your phone number. Please log in and change it.',
+        'message': ('Registration successful. Sign in with your phone number and the password you created.' if password else
+                    f'Registration successful. Your temporary password is your phone number ({phone}). Please sign in and change it.'),
+        'login_id': phone, 'client_code': (core.q("SELECT client_code FROM tenants WHERE id=%s", (tid,), one=True) or {}).get('client_code'),
         'student_code': student_code or row.get('student_code'),
     }), 201
 
@@ -470,12 +484,16 @@ def public_student_login():
                    (%s <> '' AND RIGHT(regexp_replace(COALESCE(s.mobile,''),'\\D','','g'),10)=RIGHT(%s,10))
                    OR LOWER(s.email)=LOWER(%s))"""
     params = [digits, digits, identifier]
+    if client_code and not core.q("SELECT 1 FROM tenants WHERE LOWER(client_code)=LOWER(%s)", (client_code,), one=True):
+        client_code = ''  # an old or wrong link: search every institute instead
     if client_code:
         sql += " AND LOWER(COALESCE(t.client_code,''))=LOWER(%s)"
         params.append(client_code)
     candidates = core.q(sql + " ORDER BY s.id", params)
+    if not candidates and client_code and not core.q("SELECT 1 FROM tenants WHERE LOWER(client_code)=LOWER(%s)", (client_code,), one=True):
+        return jsonify({'error': 'Institute code not found. Clear the code and try again.', 'bad_client_code': True}), 401
     if not candidates:
-        return jsonify({'error': 'Invalid login details'}), 401
+        return jsonify({'error': 'No account found with this phone number or email. Please register first.'}), 401
 
     now = datetime.now()
     unlocked = [c for c in candidates if not (c.get('student_locked_until') and c['student_locked_until'] > now)]
@@ -488,7 +506,7 @@ def public_student_login():
             lock = now + timedelta(minutes=STUDENT_LOCK_MINUTES) if fails >= STUDENT_MAX_FAILED else None
             core.q("UPDATE students SET student_failed_logins=%s, student_locked_until=%s WHERE id=%s",
                    (0 if lock else fails, lock, c['id']), commit=True)
-        return jsonify({'error': 'Invalid login details'}), 401
+        return jsonify({'error': 'Wrong password. If you have not changed it yet, your password is your registered phone number. Forgot it? Ask your institute to reset it.'}), 401
     if len(matches) > 1:
         # Same phone/email registered with more than one institute.
         return jsonify({'error': 'This phone/email is registered with more than one institute. Please enter the Institute Code.',

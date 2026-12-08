@@ -1117,6 +1117,12 @@ try:
 except Exception as _ex_ex:
     import traceback; traceback.print_exc()
     print('extras blueprint not loaded:', _ex_ex)
+try:
+    from announcements import ann_bp
+    app.register_blueprint(ann_bp)
+except Exception as _an_ex:
+    import traceback; traceback.print_exc()
+    print('announcements blueprint not loaded:', _an_ex)
 
 @app.route('/')
 def index(): return send_from_directory('static','index.html')
@@ -2971,6 +2977,64 @@ def delete_session(sid):
     q("DELETE FROM academic_sessions WHERE id=%s AND tenant_id=%s", (sid,current_tenant_id()), commit=True); return jsonify({'success':True})
 
 # MASTER DATA
+def clean_fee_type(v):
+    """Imported sheets sometimes carry numbers or blanks in the Fee Type column: never turn those into fee types."""
+    v = re.sub(r'\s+', ' ', str(v or '')).strip()
+    if not v or re.fullmatch(r'[\d\s.,/-]+', v) or len(v) < 2:
+        return 'Tuition Fee'
+    return v
+
+
+FEE_TYPE_COLUMNS = [('fee_installments', 'fee_type'), ('fee_payments', 'fee_type'), ('university_payables', 'fee_type')]
+
+
+def fee_type_usage(tid, name):
+    used = 0
+    for table, col in FEE_TYPE_COLUMNS:
+        try: used += int(q(f"SELECT COUNT(*) AS c FROM {table} WHERE tenant_id=%s AND LOWER(TRIM({col}))=LOWER(TRIM(%s))", (tid, name), one=True)['c'])
+        except Exception: get_db().rollback()
+    return used
+
+
+@app.route('/api/masters/fee-types/merge', methods=['POST'])
+@login_required
+def merge_fee_types():
+    """Move every use of one or more fee types to another fee type, then remove them."""
+    if not (is_super_admin() or get_user_perms(session['user_id']).get('can_manage_fee_types')):
+        return jsonify({'error':'Permission denied: can_manage_fee_types'}), 403
+    d = request.json or {}; tid = current_tenant_id()
+    target = q("SELECT * FROM fee_types WHERE id=%s AND tenant_id=%s", (d.get('target_id'), tid), one=True)
+    if not target: return jsonify({'error':'Choose the fee type to keep'}), 400
+    ids = [int(x) for x in (d.get('ids') or []) if str(x).isdigit() and int(x) != target['id']]
+    srcs = q("SELECT id, name FROM fee_types WHERE id = ANY(%s) AND tenant_id=%s", (ids, tid)) if ids else []
+    if not srcs: return jsonify({'error':'Choose the fee types to merge'}), 400
+    moved = 0
+    for src in srcs:
+        for table, col in FEE_TYPE_COLUMNS:
+            try:
+                moved += q(f"UPDATE {table} SET {col}=%s WHERE tenant_id=%s AND LOWER(TRIM({col}))=LOWER(TRIM(%s))", (target['name'], tid, src['name']), commit=True) or 0
+            except Exception:
+                get_db().rollback()
+        q("DELETE FROM fee_types WHERE id=%s AND tenant_id=%s", (src['id'], tid), commit=True)
+    log_action('Merge','Fee Type',target['id'],f"{', '.join(x['name'] for x in srcs)} -> {target['name']}")
+    return jsonify({'success':True,'merged':len(srcs),'records_updated':moved})
+
+
+@app.route('/api/masters/fee-types/delete-unused', methods=['POST'])
+@login_required
+def delete_unused_fee_types():
+    if not (is_super_admin() or get_user_perms(session['user_id']).get('can_manage_fee_types')):
+        return jsonify({'error':'Permission denied: can_manage_fee_types'}), 403
+    tid = current_tenant_id(); ids = set(int(x) for x in ((request.json or {}).get('ids') or []) if str(x).isdigit())
+    gone = []
+    for r in q("SELECT id, name FROM fee_types WHERE tenant_id=%s", (tid,)):
+        if ids and r['id'] not in ids: continue
+        if not fee_type_usage(tid, r['name']):
+            q("DELETE FROM fee_types WHERE id=%s", (r['id'],), commit=True); gone.append(r['name'])
+    log_action('Delete','Fee Type',None,'Unused: ' + ', '.join(gone))
+    return jsonify({'success':True,'deleted':gone})
+
+
 MASTER_TABLES = {'courses':'courses','subjects':'subjects','document-types':'document_types','fee-types':'fee_types','student-statuses':'student_statuses'}
 
 def master_table(kind):
@@ -2982,8 +3046,9 @@ MASTER_USAGE_SQL = {
     'courses': ["SELECT COUNT(*) AS c FROM students WHERE tenant_id=%s AND LOWER(course)=LOWER(%s)"],
     'subjects': ["SELECT COUNT(*) AS c FROM students WHERE tenant_id=%s AND LOWER(subject)=LOWER(%s)"],
     'document_types': ["SELECT COUNT(*) AS c FROM documents WHERE tenant_id=%s AND LOWER(doc_type)=LOWER(%s)"],
-    'fee_types': ["SELECT COUNT(*) AS c FROM fee_installments WHERE tenant_id=%s AND LOWER(fee_type)=LOWER(%s)",
-                  "SELECT COUNT(*) AS c FROM fee_payments WHERE tenant_id=%s AND LOWER(fee_type)=LOWER(%s)"],
+    'fee_types': ["SELECT COUNT(*) AS c FROM fee_installments WHERE tenant_id=%s AND LOWER(TRIM(fee_type))=LOWER(TRIM(%s))",
+                  "SELECT COUNT(*) AS c FROM fee_payments WHERE tenant_id=%s AND LOWER(TRIM(fee_type))=LOWER(TRIM(%s))",
+                  "SELECT COUNT(*) AS c FROM university_payables WHERE tenant_id=%s AND LOWER(TRIM(fee_type))=LOWER(TRIM(%s))"],
     'student_statuses': ["SELECT COUNT(*) AS c FROM students WHERE tenant_id=%s AND LOWER(status)=LOWER(%s)"],
 }
 def master_usage(table, tid, name):
@@ -4724,7 +4789,7 @@ def import_multi():
             try:
                 st = find_student_for_import(raw)
                 amount = parse_amount(first_val(raw,'Amount','Decided Amount','Fee Amount','Student Decided Fee','Total Fee'))
-                fee_type = first_val(raw,'Fee Type','Type') or 'Tuition Fee'
+                fee_type = clean_fee_type(first_val(raw,'Fee Type','Type'))
                 if not st or amount <= 0:
                     errors.append({'sheet':'Student Fee Structure','row':idx,'error':'Valid existing student and amount required'}); continue
                 if is_duplicate_fee_structure(st['id'], fee_type, amount):
@@ -4748,7 +4813,7 @@ def import_multi():
                 amount = parse_amount(first_val(raw,'Amount','Received Amount','Payment Amount','Fee Received'))
                 if not st or amount <= 0:
                     errors.append({'sheet':'Student Payments','row':idx,'error':'Valid existing student and amount required'}); continue
-                fee_type = first_val(raw,'Fee Type','Type') or 'Tuition Fee'
+                fee_type = clean_fee_type(first_val(raw,'Fee Type','Type'))
                 pay_mode = first_val(raw,'Payment Mode','Mode','Pay Mode') or 'Cash'
                 ref_no = first_val(raw,'Ref No / UTR','UTR','Ref No')
                 pay_date = parse_date_value(first_val(raw,'Payment Date','Receiving Date','Reciving Date','Date')) or date.today().isoformat()
@@ -4773,7 +4838,7 @@ def import_multi():
                     errors.append({'sheet':'University Payments','row':idx,'error':'Valid existing student and payable/paid amount required'}); continue
                 if payable < 0: payable = 0
                 status = 'Paid' if payable > 0 and paid >= payable else 'Pending'
-                fee_type = first_val(raw,'Fee Type','University Fee Type') or 'Tuition'
+                fee_type = clean_fee_type(first_val(raw,'Fee Type','University Fee Type'))
                 pay_date = parse_date_value(first_val(raw,'Payment Date','Paid Date'))
                 pay_mode = first_val(raw,'Payment Mode','Mode','Pay Mode')
                 ref_no = first_val(raw,'Ref No / UTR','UTR','Ref No')

@@ -873,6 +873,16 @@ def _health_issues(t_id):
             core.get_db().rollback(); continue
         add('leftover_' + table, f'{label} of deleted students',
             f'These {label.lower()} still belong to students that no longer exist. They can show up in calendars, reminders or totals. Delete them.', rows, ['delete'])
+    rows = q("""SELECT MIN(s.id) AS id, string_agg(COALESCE(s.student_code,'#'||s.id) || ' ' || s.name, ', ' ORDER BY s.id) AS students,
+                      MAX(s.mobile) AS mobile, COUNT(*) AS times
+               FROM students s WHERE s.tenant_id=%s AND LENGTH(regexp_replace(COALESCE(s.mobile,''),'\\D','','g')) >= 10
+               GROUP BY RIGHT(regexp_replace(s.mobile,'\\D','','g'),10) HAVING COUNT(*) > 1
+               UNION ALL
+               SELECT MIN(s.id), string_agg(COALESCE(s.student_code,'#'||s.id) || ' ' || s.name, ', ' ORDER BY s.id), MAX(s.email), COUNT(*)
+               FROM students s WHERE s.tenant_id=%s AND COALESCE(TRIM(s.email),'')<>''
+               GROUP BY LOWER(TRIM(s.email)) HAVING COUNT(*) > 1""", (t_id, t_id))
+    add('dup_students', 'Possible duplicate students',
+        'Same mobile number (ignoring 0 / +91) or same email on more than one student. Open Students, keep one and delete the other.', rows, [], 'warn')
     rows = q("""SELECT id, name, student_code, mobile, created_at FROM students WHERE tenant_id=%s AND COALESCE(status,'Draft')='Draft'
                 AND created_at < NOW() - INTERVAL '60 days' ORDER BY id""", (t_id,))
     add('old_drafts', 'Unregistered students older than 60 days',
