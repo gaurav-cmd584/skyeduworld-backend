@@ -312,7 +312,7 @@ def is_legacy_hash(stored_hash):
     return bool(stored_hash) and not stored_hash.startswith(('pbkdf2:', 'scrypt:'))
 
 # Never send these to any browser, even when a query used SELECT *.
-SENSITIVE_KEYS = {'student_password', 'student_session_token', 'student_failed_logins', 'student_locked_until',
+SENSITIVE_KEYS = {'otp_hash', 'otp_token', 'student_password', 'student_session_token', 'student_failed_logins', 'student_locked_until',
                   'password', 'session_token', 'smtp_pass', 'partner_session_token'}
 
 def serialize(row):
@@ -3516,6 +3516,9 @@ def add_user():
     except psycopg2.errors.UniqueViolation:
         get_db().rollback(); return jsonify({'error':'Username already exists'}), 409
     uid = new_user['id']; perms = d.get('permissions',{})
+    em = (d.get('email') or '').strip().lower()
+    if em and re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', em):
+        q("UPDATE users SET email=%s WHERE id=%s", (em, uid), commit=True)
     q_ret("""INSERT INTO user_permissions (user_id,
         can_add_student,can_edit_student,can_delete_student,
         can_view_payments,can_add_payment,
@@ -3556,6 +3559,10 @@ def update_user(uid):
     if target.get('role') == 'Super Admin' and not is_super_admin(): return jsonify({'error':'User access denied'}), 403
     if d.get('full_name') or d.get('role'):
         q("UPDATE users SET full_name=%s,role=%s WHERE id=%s", (d.get('full_name'),d.get('role'),uid), commit=True)
+    if 'email' in d:
+        em = (d.get('email') or '').strip().lower()
+        if em and not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', em): return jsonify({'error':'Enter a valid email'}), 400
+        q("UPDATE users SET email=%s WHERE id=%s", (em or None, uid), commit=True)
     if d.get('new_password'):
         if len(d['new_password']) < 6: return jsonify({'error':'Password must be at least 6 characters'}), 400
         if sys.modules.get('saas'):

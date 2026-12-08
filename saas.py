@@ -888,6 +888,7 @@ def purge_tenant(tid):
     confirm = ((request.json or {}).get('confirm') or '').strip()
     if confirm != (t.get('client_code') or t['name']):
         return jsonify({'error': 'Type the client code exactly to confirm'}), 400
+    remove = bool((request.json or {}).get('remove_client'))
     tables = [r['table_name'] for r in q("""SELECT DISTINCT c.table_name FROM information_schema.columns c
                                             JOIN information_schema.tables tb ON tb.table_name=c.table_name AND tb.table_schema=c.table_schema
                                             WHERE c.column_name='tenant_id' AND c.table_schema='public' AND tb.table_type='BASE TABLE'""")]
@@ -927,13 +928,21 @@ def purge_tenant(tid):
                 break
         if pending:
             raise RuntimeError('could not delete from ' + ', '.join(pending))
-        cur.execute("UPDATE tenants SET status='Closed', notes=COALESCE(notes,'') || %s WHERE id=%s", (f"\nData purged on {date.today()}", tid))
+        if remove:
+            for tb in keep - {'tenants'}:
+                try:
+                    cur.execute('SAVEPOINT p_keep'); cur.execute(f'DELETE FROM "{tb}" WHERE tenant_id=%s', (tid,)); cur.execute('RELEASE SAVEPOINT p_keep')
+                except Exception:
+                    cur.execute('ROLLBACK TO SAVEPOINT p_keep')
+            cur.execute("DELETE FROM tenants WHERE id=%s", (tid,))
+        else:
+            cur.execute("UPDATE tenants SET status='Closed', notes=COALESCE(notes,'') || %s WHERE id=%s", (f"\nData purged on {date.today()}", tid))
         conn.commit()
     except Exception as ex:
         conn.rollback()
         return jsonify({'error': f'Purge failed, nothing was deleted: {str(ex)[:200]}'}), 500
-    core.log_action('Purge', 'Tenant', tid, f"{t['name']}: {sum(deleted.values())} records")
-    return jsonify({'success': True, 'deleted': deleted})
+    core.log_action('Delete' if remove else 'Purge', 'Tenant', tid, f"{t['name']}: {sum(deleted.values())} records" + (' (client removed)' if remove else ''))
+    return jsonify({'success': True, 'deleted': deleted, 'removed': remove})
 
 
 # --------------------------------------------------------------------------- public branding (student / partner portals)
@@ -944,3 +953,109 @@ def public_branding():
     if not t:
         return jsonify({'name': None})
     return jsonify(serialize(t))
+
+
+# --------------------------------------------------------------------------- owner: client login details + password reset
+@saas_bp.route('/api/saas/tenants/<int:tid>/logins')
+@core.login_required
+@owner_only
+def tenant_logins(tid):
+    t = q("SELECT id, name, client_code, billing_email FROM tenants WHERE id=%s", (tid,), one=True)
+    if not t:
+        return jsonify({'error': 'Client not found'}), 404
+    users = q("""SELECT id, username, full_name, role, email, is_active, last_login FROM users WHERE tenant_id=%s
+                 ORDER BY (role='Admin') DESC, id""", (tid,))
+    return jsonify({'client': serialize(t), 'users': [serialize(u) for u in users]})
+
+
+def _temp_password():
+    return ''.join(secrets.choice('ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz') for _ in range(5)) + str(secrets.randbelow(900) + 100)
+
+
+@saas_bp.route('/api/saas/users/<int:uid>/reset-password', methods=['POST'])
+@core.login_required
+@owner_only
+def owner_reset_password(uid):
+    u = q("SELECT id, username, full_name, email, tenant_id FROM users WHERE id=%s", (uid,), one=True)
+    if not u:
+        return jsonify({'error': 'User not found'}), 404
+    if uid == session.get('user_id'):
+        return jsonify({'error': 'Change your own password from Settings.'}), 400
+    pw = ((request.json or {}).get('password') or '').strip() or _temp_password()
+    err = password_policy_error(u['tenant_id'], pw)
+    if err:
+        return jsonify({'error': err}), 400
+    q("UPDATE users SET password=%s, session_token=NULL, failed_logins=0 WHERE id=%s", (core.hash_pw(pw), uid), commit=True)
+    try:
+        q("UPDATE active_sessions SET is_active=FALSE WHERE user_id=%s", (uid,), commit=True)
+    except Exception:
+        core.get_db().rollback()
+    emailed = False
+    if (request.json or {}).get('send_email') and u.get('email'):
+        t = q("SELECT client_code FROM tenants WHERE id=%s", (u['tenant_id'],), one=True) or {}
+        emailed, _ = _send_platform_email(u['email'], 'Your new password',
+            f"<p>Dear {u['full_name'] or u['username']},</p><p>Your password has been reset.</p><p>Client code: <b>{t.get('client_code') or '-'}</b><br>Username: <b>{u['username']}</b><br>Password: <b>{pw}</b></p><p>Please change it after signing in (Settings › Change Password).</p>", u['tenant_id'])
+    core.log_action('Reset Password', 'User', uid, u['username'])
+    return jsonify({'success': True, 'username': u['username'], 'password': pw, 'emailed': bool(emailed)})
+
+
+# --------------------------------------------------------------------------- self-service: forgot password (email code)
+def _mask(em):
+    return re.sub(r'(^.).*(@.*$)', r'\1•••\2', em or '')
+
+
+@saas_bp.route('/api/password/forgot', methods=['POST'])
+def forgot_password():
+    d = request.json or {}
+    ip = request.remote_addr or 'unknown'
+    if core._ip_rate_limited(ip):
+        return jsonify({'error': 'Too many attempts. Please wait a minute and try again.'}), 429
+    code_ = (d.get('client_code') or '').strip(); uname = (d.get('username') or '').strip()
+    if not code_ and not uname:
+        return jsonify({'error': 'Enter your client code or username'}), 400
+    sql = "SELECT u.* FROM users u LEFT JOIN tenants t ON t.id=u.tenant_id WHERE u.is_active=TRUE"
+    params = []
+    if code_:
+        sql += " AND LOWER(t.client_code)=LOWER(%s)"; params.append(code_)
+    if uname:
+        sql += " AND LOWER(u.username)=LOWER(%s)"; params.append(uname)
+    else:
+        sql += " AND u.role IN ('Admin','Super Admin')"
+    user = q(sql + " ORDER BY (u.role='Super Admin') DESC, u.id LIMIT 1", params, one=True)
+    generic = {'success': True, 'message': 'If the account has an email address, a code has been sent to it.'}
+    if not user:
+        return jsonify(generic)
+    email = (user.get('email') or '').strip()
+    if not email:
+        return jsonify({'success': False, 'no_email': True,
+                        'message': 'No email address is saved for this account. Please contact your software provider to reset your password.'})
+    otp = f"{secrets.randbelow(1000000):06d}"; token = secrets.token_urlsafe(24)
+    q("UPDATE users SET otp_hash=%s, otp_expires=NOW() + INTERVAL '15 minutes', otp_token=%s, otp_attempts=0 WHERE id=%s",
+      (_hash_otp('reset' + otp), token, user['id']), commit=True)
+    ok, _ = _send_platform_email(email, 'Reset your password',
+        f"<p>Use this code to set a new password for <b>{user['username']}</b>:</p><p style='font-size:28px;font-weight:800;letter-spacing:6px'>{otp}</p><p>It is valid for 15 minutes. If you did not ask for this, ignore this email.</p>", user.get('tenant_id'))
+    if not ok:
+        return jsonify({'success': False, 'message': 'The email could not be sent. Please contact your software provider to reset your password.'})
+    return jsonify({'success': True, 'reset_token': token, 'sent_to': _mask(email), 'username': user['username'],
+                    'message': f'A 6-digit code has been sent to {_mask(email)}.'})
+
+
+@saas_bp.route('/api/password/reset', methods=['POST'])
+def reset_password_with_code():
+    d = request.json or {}
+    token = (d.get('reset_token') or '').strip(); code_ = re.sub(r'\D', '', d.get('code') or ''); pw = d.get('new_password') or ''
+    user = q("SELECT * FROM users WHERE otp_token=%s", (token,), one=True) if token else None
+    if not user or not user.get('otp_expires') or user['otp_expires'] < datetime.now():
+        return jsonify({'error': 'The code has expired. Please start again.'}), 400
+    if (user.get('otp_attempts') or 0) >= 5:
+        q("UPDATE users SET otp_token=NULL WHERE id=%s", (user['id'],), commit=True)
+        return jsonify({'error': 'Too many wrong codes. Please start again.'}), 429
+    if _hash_otp('reset' + code_) != user.get('otp_hash'):
+        q("UPDATE users SET otp_attempts=COALESCE(otp_attempts,0)+1 WHERE id=%s", (user['id'],), commit=True)
+        return jsonify({'error': 'Incorrect code'}), 400
+    err = password_policy_error(user.get('tenant_id'), pw)
+    if err:
+        return jsonify({'error': err}), 400
+    q("""UPDATE users SET password=%s, otp_hash=NULL, otp_token=NULL, otp_expires=NULL, otp_attempts=0, session_token=NULL, failed_logins=0
+         WHERE id=%s""", (core.hash_pw(pw), user['id']), commit=True)
+    return jsonify({'success': True, 'username': user['username'], 'message': 'Password changed. Please sign in with your new password.'})
