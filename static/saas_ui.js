@@ -18,7 +18,7 @@ function modal(id,title,body,footer,width){
 
 /* ------------------------------------------------------------------ styles */
 document.head.appendChild(el('<style>'+
-'.sx-body{padding:16px 18px;max-height:72vh;overflow:auto}'+
+'.sx-body{padding:16px 18px;max-height:72vh;overflow:auto}a.btn{text-decoration:none}'+
 '.sx-banner{display:flex;gap:10px;align-items:center;padding:10px 14px;border-radius:10px;margin-bottom:14px;font-size:13px;font-weight:600}'+
 '.sx-banner .btn{margin-left:auto}.sx-red{background:#FFF1F2;color:#9F1239;border:1px solid #FECDD3}.sx-gold{background:#FFFBEB;color:#92400E;border:1px solid #FDE68A}.sx-blue{background:#EFF6FF;color:#1E40AF;border:1px solid #BFDBFE}'+
 '.sx-meter{height:7px;background:var(--slate-lt,#F1F5F9);border-radius:99px;overflow:hidden;margin-top:4px}.sx-meter>div{height:100%;background:var(--sky);border-radius:99px}'+
@@ -62,17 +62,17 @@ function wireLogin(){
   if(_loginWired||!$('l-user'))return;_loginWired=true;
   var params=new URLSearchParams(location.search),code=params.get('c')||'';
   try{if(!code)code=localStorage.getItem('sx_client_code')||'';}catch(e){}
-  var lbl=$('l-user').previousElementSibling;if(lbl)lbl.textContent='Username';
-  $('l-user').setAttribute('placeholder','Username');
-  var wrap=el('<div><label class="lbl">Client Code <span class="tip" data-tip="Your institute code, given by your software provider. Leave blank for the main account.">i</span></label><input class="inp" type="text" id="l-code" autocomplete="organization" style="text-transform:uppercase"></div>');
-  lbl.parentNode.insertBefore(wrap,lbl);
+  if(!$('l-code')){var lbl=$('l-user').previousElementSibling;var wrap=el('<div><label class="lbl">Client Code</label><input class="inp" type="text" id="l-code" style="text-transform:uppercase"></div>');lbl.parentNode.insertBefore(wrap,lbl);}
   $('l-code').value=code;
-  $('l-code').addEventListener('keydown',function(e){if(e.key==='Enter')$('l-user').focus();});
-  var otp=el('<div id="l-otp-wrap" style="display:none"><label class="lbl">Sign-in code <span class="cm" id="l-otp-to" style="font-weight:400"></span></label><input class="inp sx-otp" id="l-otp" inputmode="numeric" maxlength="6" autocomplete="one-time-code"><button class="btn-login" id="l-otp-btn" onclick="verifyLoginOtp()">Verify &#8594;</button><p style="text-align:center;margin-top:8px;font-size:12px"><a href="#" onclick="cancelLoginOtp();return false" style="color:#1A6CF6">Back to sign in</a></p></div>');
+  $('l-code').addEventListener('keydown',function(e){if(e.key==='Enter')$('l-pass').focus();});
+  setStudentLink(code);
+  $('l-code').addEventListener('change',function(){var c=this.value.trim();setStudentLink(c);if(c)loadLoginBrand(c);});
+  var otp=el('<div id="l-otp-wrap" style="display:none"><label class="lbl">Sign-in code <span class="cm" id="l-otp-to" style="font-weight:400"></span></label><input class="inp sx-otp" id="l-otp" inputmode="numeric" maxlength="6" autocomplete="one-time-code"><button class="btn-login" id="l-otp-btn" onclick="verifyLoginOtp()">Verify</button><p style="text-align:center;margin-top:8px;font-size:12px"><a href="#" onclick="cancelLoginOtp();return false" style="color:#1A6CF6">Back to sign in</a></p></div>');
   $('l-btn').parentNode.insertBefore(otp,$('l-btn').nextSibling);
   $('l-otp').addEventListener('keydown',function(e){if(e.key==='Enter')verifyLoginOtp();});
   if(code)loadLoginBrand(code);
 }
+function setStudentLink(code){var a=$('l-student-link');if(a)a.href='/student-portal'+(code?'?c='+encodeURIComponent(code.toUpperCase()):'');}
 async function loadLoginBrand(code){
   try{var r=await fetch('/api/public/branding?c='+encodeURIComponent(code));var b=await r.json();if(!b||!b.name)return;
     var h=document.querySelector('.l-logo h1');if(h)h.textContent=b.name;document.title=b.name;
@@ -84,6 +84,7 @@ var _otpToken=null;
 function loginView(step){
   ['l-code','l-user','l-pass'].forEach(function(id){var x=$(id);if(x){x.style.display=step==='otp'?'none':'';var l=x.previousElementSibling;if(l&&l.classList.contains('lbl'))l.style.display=step==='otp'?'none':'';}});
   var lc=$('l-code');if(lc&&lc.parentNode)lc.parentNode.style.display=step==='otp'?'none':'';
+  document.querySelectorAll('.l-or,.l-links').forEach(function(x){x.style.display=step==='otp'?'none':'';});
   $('l-btn').style.display=step==='otp'?'none':'';$('l-otp-wrap').style.display=step==='otp'?'':'none';
 }
 window.cancelLoginOtp=function(){_otpToken=null;loginView('pass');};
@@ -100,11 +101,13 @@ async function finishLogin(data){
 doLogin=async function(){
   var code=($('l-code')&&$('l-code').value||'').trim(),u=$('l-user').value.trim(),p=$('l-pass').value;
   var err=$('l-err');err.style.display='none';
+  if(!u&&!code){err.textContent='Enter your client code or username';err.style.display='block';return;}
+  if(!p){err.textContent='Enter your password';err.style.display='block';return;}
   var btn=$('l-btn');btn.disabled=true;btn.textContent='Signing in…';
   var r,data={};
   try{r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client_code:code,username:u,password:p})});data=await r.json().catch(function(){return {};});}
   catch(e){r={ok:false};data={error:'Could not reach the server. Check your internet connection.'};}
-  btn.disabled=false;btn.textContent='Login to Console →';
+  btn.disabled=false;btn.textContent='Login';
   if(!r.ok){err.textContent=data.error||'Incorrect username or password';err.style.display='block';return;}
   try{localStorage.setItem('sx_client_code',code);}catch(e){}
   if(data.otp_required){_otpToken=data.otp_token;$('l-otp-to').textContent=data.sent_to?'(sent to '+data.sent_to+')':'';loginView('otp');setTimeout(function(){$('l-otp').focus();},50);return;}
@@ -266,7 +269,8 @@ function card(id,title,sub,body,acts){return '<div class="card" id="'+id+'"><div
 function buildSettingsCards(){
   var anchor=$('company-card');if(!anchor||$('sx-sub-card'))return;
   var host=anchor.parentNode;
-  var html=card('sx-sub-card','My Subscription','Plan, validity, usage and invoices','<div id="sx-sub-body" style="padding:16px 18px"></div>')+
+  var html=card('sx-link-card','Student Registration Link','Share this link with students to register and sign in','<div style="padding:14px 18px;display:flex;gap:16px;align-items:center;flex-wrap:wrap"><div id="sx-link-qr" style="width:120px"></div><div style="flex:1;min-width:220px"><input class="fi" id="sx-link" readonly onclick="this.select()"><div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap"><button class="btn btn-p btn-sm" onclick="navigator.clipboard.writeText(v(\'sx-link\'));toast(\'Link copied\',\'ok\')">Copy Link</button><a class="btn btn-wa btn-sm" id="sx-link-wa" target="_blank">Share on WhatsApp</a><a class="btn btn-g btn-sm" id="sx-link-open" target="_blank">Open</a></div><div class="cm" style="margin-top:8px">Students who register here appear under Unregistered Students. For students you add yourself, open the student and use Portal Login.</div></div></div>')+
+    card('sx-sub-card','My Subscription','Plan, validity, usage and invoices','<div id="sx-sub-body" style="padding:16px 18px"></div>')+
     card('sx-brand-card','Branding & Billing Details','Shown on your portals and on subscription invoices','<div class="form-grid"><div class="fg"><label class="fl">Brand Colour</label><input class="fi" type="color" id="sx-color" style="height:38px;padding:3px"></div><div class="fg"><label class="fl">Logo URL <span class="tip" data-tip="A public image link (https://...). Shown in the sidebar, Student Portal and Partner Portal.">i</span></label><input class="fi" id="sx-logo"></div><div class="fg full"><label class="fl">Billing Address</label><textarea class="ft" id="sx-baddr" style="min-height:52px"></textarea></div><div class="fg"><label class="fl">Billing Email</label><input class="fi" id="sx-bemail" type="email"></div><div class="fg"><label class="fl">GSTIN (optional)</label><input class="fi" id="sx-gstin" maxlength="15" style="text-transform:uppercase"></div></div><div class="form-footer"><button class="btn btn-g" onclick="openOnboarding()">Setup checklist</button><button class="btn btn-p" onclick="saveBrand()">Save</button></div>')+
     card('sx-sec-card','Security','Sign-in protection for this account','<div style="padding:14px 18px"><div id="sx-sec-warn"></div><label class="chk"><input type="checkbox" id="sx-2fa"> Admins must enter an email code at every sign-in <span class="tip" data-tip="A 6-digit code is emailed to the admin. Each admin needs an email address below, and email sending must be set up.">i</span></label><div class="form-grid" style="padding:10px 0 0"><div class="fg"><label class="fl">Minimum password length</label><input class="fi" type="number" id="sx-pwlen" min="6" max="32"></div><div class="fg"><label class="fl">Sign out after inactivity (minutes) <span class="tip" data-tip="0 keeps users signed in. 30 is a good value for shared office computers.">i</span></label><input class="fi" type="number" id="sx-idle" min="0" max="720"></div></div><div style="font-size:12px;font-weight:700;margin:12px 0 6px">Staff emails for sign-in codes</div><div class="tw"><table><thead><tr><th>User</th><th>Role</th><th>Email</th><th>Email code</th><th></th></tr></thead><tbody id="sx-uemail"></tbody></table></div></div><div class="form-footer"><button class="btn btn-p" onclick="saveSecurity()">Save Security</button></div>')+
     card('sx-myacc-card','My Sign-in','Your email and two-step sign-in','<div class="form-grid"><div class="fg full"><label class="fl">My Email</label><input class="fi" id="sx-myemail" type="email"></div><div class="fg full"><label class="chk"><input type="checkbox" id="sx-my2fa"> Ask me for an email code when I sign in</label></div></div><div class="form-footer"><button class="btn btn-p" onclick="saveMyEmail()">Save</button></div>')+
@@ -279,6 +283,7 @@ var _ls=loadSettings;
 loadSettings=async function(){
   var r=await _ls.apply(this,arguments);buildSettingsCards();
   var adm=isAdm(),own=isOwner();
+  $('sx-link-card').style.display=(adm&&hasMod('student_portal'))?'':'none';
   $('sx-sub-card').style.display=(!own&&adm)?'':'none';
   $('sx-brand-card').style.display=adm?'':'none';$('sx-sec-card').style.display=adm?'':'none';
   $('sx-plat-card').style.display=own?'':'none';$('sx-plans-card').style.display=own?'':'none';
@@ -322,7 +327,10 @@ window.requestClosure=async function(){var reason=prompt('Tell us why you want t
   var r=await api('POST','/subscription/close-request',{reason:reason});if(r&&r.success){toast('Closure request sent','ok');loadMySub();}};
 
 /* branding */
-async function loadBrand(){var b=await api('GET','/company-profile');if(!b)return;$('sx-color').value=b.brand_color||'#1A6CF6';$('sx-logo').value=b.logo_url||'';$('sx-baddr').value=b.billing_address||'';$('sx-bemail').value=b.billing_email||'';$('sx-gstin').value=b.gstin||'';window._sxProfile=b;}
+function renderRegLink(code){var link=location.origin+'/student-portal'+(code?'?c='+encodeURIComponent(code):'');if(!$('sx-link'))return;$('sx-link').value=link;$('sx-link-open').href=link;
+  $('sx-link-wa').href='https://wa.me/?text='+encodeURIComponent('Register for admission and track your fees and documents here: '+link);
+  if(window.qrcode){try{var q=qrcode(0,'M');q.addData(link);q.make();$('sx-link-qr').innerHTML=q.createSvgTag({cellSize:3,margin:1});var sv=$('sx-link-qr').querySelector('svg');if(sv){sv.style.width='100%';sv.style.height='auto';}}catch(e){}}}
+async function loadBrand(){var b=await api('GET','/company-profile');if(!b)return;renderRegLink(b.client_code);$('sx-color').value=b.brand_color||'#1A6CF6';$('sx-logo').value=b.logo_url||'';$('sx-baddr').value=b.billing_address||'';$('sx-bemail').value=b.billing_email||'';$('sx-gstin').value=b.gstin||'';window._sxProfile=b;}
 window.saveBrand=async function(){var b=window._sxProfile||{};
   var r=await api('PUT','/company-profile',{brand_color:v('sx-color'),logo_url:v('sx-logo').trim(),letterhead_text:b.letterhead_text||'',billing_address:v('sx-baddr'),billing_email:v('sx-bemail'),gstin:v('sx-gstin')});
   if(r&&!r.error){toast('Saved','ok');currentUser.brand_color=r.brand_color;if(currentUser.tenant)currentUser.tenant.logo_url=r.logo_url;applyTenantBrand();if($('cs-logo'))$('cs-logo').value=r.logo_url||'';}};
@@ -498,6 +506,34 @@ delStudent=async function(id){
     else if(r.status===404){toast('This student was already deleted. The list has been refreshed.','ok');refreshStudentLists(id);}
     else toast(d.error||'Could not delete the student','er');
   }finally{delete _delBusy[id];}
+};
+
+/* ------------------------------------------------------------------ student portal login from the student profile */
+var _ssd=showStudentDetail;
+showStudentDetail=async function(id){
+  var r=await _ssd.apply(this,arguments);
+  try{
+    if(!hasMod('student_portal')||!(perm('can_edit_student')||isAdm()))return r;
+    var bar=document.querySelector('#student-detail-body .sd-bar');if(!bar||bar.querySelector('.sx-portal'))return r;
+    var b=el('<button class="btn btn-p btn-sm sx-portal" onclick="openPortalLogin('+id+')">&#127891; Portal Login</button>');bar.insertBefore(b,bar.firstChild);
+  }catch(e){}
+  return r;
+};
+window.openPortalLogin=async function(id){
+  var st=await api('GET','/students/'+id+'/portal-access');if(!st||st.error)return;
+  modal('m-portal','Student Portal Login',
+    '<p style="font-size:13px;margin:0 0 12px">'+(st.active?'This student already has a portal login. Resetting gives a new temporary password; the old one stops working.':'This student does not have a portal login yet. Create one and share the details with the student.')+'</p>'+
+    '<div class="sx-grid" style="margin-bottom:12px"><div><div class="sx-k">Login ID</div><div class="sx-v">'+escH(st.login_id||'Add mobile or email first')+'</div></div><div><div class="sx-k">Status</div><div class="sx-v"><span class="tag '+(st.active?'tgr':'tsl')+'">'+(st.active?'Active':'Not created')+'</span></div></div></div>'+
+    '<label class="fl">Password <span class="tip" data-tip="Leave blank to generate one. The student is asked to change it at first sign-in.">i</span></label><input class="fi" id="pa-pw" autocomplete="new-password"><div id="pa-out"></div>',
+    '<button class="btn btn-g" onclick="closeM(\'m-portal\')">Close</button><button class="btn btn-p" onclick="createPortalLogin('+id+')">'+(st.active?'Reset Password':'Create Login')+'</button>',500);
+};
+window.createPortalLogin=async function(id){
+  var r=await api('POST','/students/'+id+'/portal-access',{password:v('pa-pw')});if(!r||!r.success)return;
+  var msg='Dear '+r.name+', your Student Portal login is ready.\nLink: '+r.link+'\nLogin ID: '+r.login_id+'\nPassword: '+r.password+'\nPlease change the password after signing in.';
+  window._paMsg=msg;
+  var mob=(r.login_id||'').replace(/\D/g,'');if(mob.length===10)mob='91'+mob;
+  $('pa-out').innerHTML='<div class="cred-box" style="margin-top:12px"><pre>'+escH(msg)+'</pre></div><div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap"><button class="btn btn-g btn-sm" onclick="navigator.clipboard.writeText(window._paMsg);toast(\'Copied\',\'ok\')">Copy</button>'+(mob.length>=12?'<a class="btn btn-wa btn-sm" target="_blank" href="https://wa.me/'+mob+'?text='+encodeURIComponent(msg)+'">Send on WhatsApp</a>':'')+'</div>';
+  toast('Portal login ready','ok');
 };
 
 /* ------------------------------------------------------------------ start */

@@ -15,23 +15,27 @@
 body{font-family:"Inter","Segoe UI",system-ui,sans-serif;background:#EFF3F8;color:var(--ink);font-size:13px;min-height:100vh}
 #login-screen{display:flex;align-items:center;justify-content:center;min-height:100vh;background:radial-gradient(circle at top left,#2563EB 0,#0F172A 36%,#020617 100%);padding:28px;position:relative;overflow:hidden}
 #login-screen:before{content:"";position:absolute;inset:10%;background:linear-gradient(120deg,rgba(255,255,255,.14),rgba(255,255,255,0));filter:blur(40px);transform:rotate(-8deg)}
-.login-box{background:rgba(255,255,255,.96);border:1px solid rgba(255,255,255,.72);border-radius:22px;padding:0;width:min(920px,100%);box-shadow:0 28px 90px rgba(2,6,23,.45);display:grid;grid-template-columns:1.05fr .95fr;overflow:hidden;position:relative}
-.login-box:before{content:"Admission CRM • Finance • Documents";background:linear-gradient(135deg,#0F172A,#1D4ED8);color:#fff;padding:42px 34px;font-size:14px;font-weight:700;letter-spacing:.4px;display:flex;align-items:flex-end;min-height:520px}
-.login-box:after{content:"Manage admissions, fee recovery, universities, guides, documents and reporting from one secure command center.";position:absolute;left:34px;top:88px;width:330px;color:rgba(255,255,255,.78);font-size:28px;line-height:1.2;font-weight:900;letter-spacing:-.5px}
-.l-logo{text-align:left;margin-bottom:24px}
+.login-box{background:#fff;border-radius:20px;width:min(440px,100%);box-shadow:0 28px 90px rgba(2,6,23,.45);overflow:hidden;position:relative;z-index:1}
+
+
+.l-logo{text-align:center;margin-bottom:22px}
 .l-icon{width:56px;height:56px;background:var(--sky);border-radius:14px;display:inline-flex;align-items:center;justify-content:center;font-size:28px;margin-bottom:10px}
 .l-logo h1{font-size:24px;font-weight:900;color:var(--ink);letter-spacing:-.4px}
 .l-logo p{font-size:12px;color:var(--slate);margin-top:2px}
 .lbl{font-size:11px;font-weight:600;color:var(--ink2);display:block;margin-bottom:5px;margin-top:14px}
 .inp{width:100%;padding:10px 12px;border:1.5px solid var(--bd);border-radius:var(--rs);font-size:13px;font-family:inherit;outline:none;color:var(--ink)}
 .inp:focus{border-color:var(--sky);box-shadow:0 0 0 3px rgba(26,108,246,0.12)}
-.login-form-wrap{padding:42px 38px;background:#fff}
+.login-form-wrap{padding:36px 34px 28px;background:#fff}
 .login-meta{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:16px 0}.login-chip{border:1px solid var(--bd);border-radius:10px;padding:10px;background:var(--slate-lt);font-size:11px;color:var(--ink2);font-weight:700}.login-chip span{display:block;color:var(--slate);font-size:10px;font-weight:600;margin-bottom:3px}
 .btn-login{width:100%;padding:13px;background:linear-gradient(135deg,var(--sky),#0F44B5);color:#fff;border:none;border-radius:10px;font-size:14px;font-weight:800;cursor:pointer;margin-top:20px;font-family:inherit;box-shadow:0 12px 28px rgba(26,108,246,.28)}
 .btn-login:hover{background:var(--sky-dk)}
 .l-err{background:#FFF1F4;border:1px solid #fecdd3;color:#9F1239;padding:9px 12px;border-radius:var(--rs);font-size:12px;margin-top:12px;display:none}
 .l-hint{font-size:11px;color:var(--slate);text-align:center;margin-top:14px}
-@media(max-width:760px){.login-box{grid-template-columns:1fr}.login-box:before,.login-box:after{display:none}.login-form-wrap{padding:32px 24px}}
+@media(max-width:520px){#login-screen{padding:14px}.login-form-wrap{padding:28px 20px 22px}}
+.l-or{display:flex;align-items:center;gap:10px;margin:16px 0 2px;color:var(--slate);font-size:11px;font-weight:700;letter-spacing:.08em}.l-or:before,.l-or:after{content:"";flex:1;height:1px;background:var(--bd)}
+.l-links{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:18px;padding-top:18px;border-top:1px solid var(--bd)}
+.l-link{display:flex;align-items:center;justify-content:center;gap:8px;padding:11px 10px;border:1.5px solid var(--bd);border-radius:10px;color:var(--ink);font-weight:700;font-size:13px;text-decoration:none;background:#fff;transition:all .15s}
+.l-link:hover{border-color:var(--sky);color:var(--sky);background:var(--sky-lt)}.l-link.st{border-color:var(--sky);color:var(--sky);background:var(--sky-lt)}.l-link.st:hover{background:var(--sky);color:#fff}
 #app{display:none;min-height:100vh}
 .sidebar{width:var(--sw);background:var(--ink);position:fixed;top:0;left:0;bottom:0;display:flex;flex-direction:column;z-index:50;overflow-y:auto}
 .sb-brand{padding:18px 14px 15px;border-bottom:1px solid rgba(255,255,255,0.08)}
@@ -281,14 +285,14 @@ tr.pp-sec td{background:var(--slate-lt);font-size:11px;font-weight:700;text-tran
 <div id="login-screen">
   <div class="login-box">
     <div class="login-form-wrap">
-      <div class="l-logo"><div class="l-icon">&#127891;</div><h1>Sky Eduworld</h1><p>Secure Management Console</p></div>
-      <div class="login-meta"><div class="login-chip"><span>Workspace</span>Admission ERP</div><div class="login-chip"><span>Session</span>2025-26</div></div>
-      <label class="lbl">Username / Client Code</label><input class="inp" type="text" id="l-user" placeholder="admin or CLIENT/admin" autocomplete="username">
-      <label class="lbl">Password</label><input class="inp" type="password" id="l-pass" placeholder="Enter secure password" autocomplete="current-password">
-      <button class="btn-login" id="l-btn" onclick="doLogin()">Login to Console &#8594;</button>
-      <p style="text-align:center;margin-top:10px;font-size:12.5px">Student? <a href="/student-portal" style="color:#1A6CF6;font-weight:700">Go to the Student Portal</a> &middot; Partner? <a href="/partner" style="color:#1A6CF6;font-weight:700">Partner login</a></p>
+      <div class="l-logo"><div class="l-icon">&#127891;</div><h1>Sky Eduworld</h1><p>Sign in to your account</p></div>
+      <div><label class="lbl" style="margin-top:0">Client Code <span class="tip" data-tip="Your institute code, given by your software provider. Sign in with the client code OR with your username.">i</span></label><input class="inp" type="text" id="l-code" autocomplete="organization" style="text-transform:uppercase"></div>
+      <div class="l-or">OR</div>
+      <label class="lbl" for="l-user">Username</label><input class="inp" type="text" id="l-user" autocomplete="username">
+      <label class="lbl" for="l-pass">Password</label><input class="inp" type="password" id="l-pass" autocomplete="current-password">
+      <button class="btn-login" id="l-btn" onclick="doLogin()">Login</button>
       <div class="l-err" id="l-err"></div>
-      <p class="l-hint">Protected access for admissions, finance and document operations</p>
+      <div class="l-links"><a class="l-link st" id="l-student-link" href="/student-portal">&#127891; Student Portal</a><a class="l-link" href="/partner">&#129309; Partner Login</a></div>
     </div>
   </div>
 </div>
