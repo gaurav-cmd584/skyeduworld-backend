@@ -733,6 +733,40 @@ window.deleteClient=async function(tid){
   if(r&&r.success){toast('Client deleted','ok');if(typeof loadTenants==='function')loadTenants();loadOwnerOverview();}
 };
 
+/* ------------------------------------------------------------------ user list: status, enable / disable, delete */
+function userRows(data){
+  var me=(currentUser||{}).id,adm=isAdm();
+  return (data||[]).map(function(u){
+    var owner=u.username==='admin'&&u.role==='Super Admin',self=u.id===me,isA=u.role==='Admin'||u.role==='Super Admin';
+    var acts;
+    if(owner)acts='<span class="cm">Owner</span>';
+    else if(self)acts='<span class="cm">You</span> <button class="btn btn-g btn-sm" onclick="editUser('+u.id+')">Edit</button>';
+    else if(isA&&!adm)acts='<span class="cm">Admin only</span>';
+    else acts='<div style="display:flex;gap:4px;flex-wrap:wrap"><button class="btn btn-g btn-sm" onclick="editUser('+u.id+')" title="Name, role, permissions, password">Edit</button>'+
+      (u.is_active===false?'<button class="btn btn-p btn-sm" onclick="setUserActive('+u.id+',true)" title="Allow this user to sign in again">Enable</button>':'<button class="btn btn-g btn-sm" onclick="setUserActive('+u.id+',false)" title="Block sign-in but keep the account">Disable</button>')+
+      '<button class="btn btn-r btn-sm" onclick="delUser('+u.id+')" title="Delete permanently">&#128465;</button></div>';
+    var last=u.last_login?String(u.last_login).slice(0,16).replace('T',' '):'Never';
+    return '<tr'+(u.is_active===false?' style="opacity:.65"':'')+'><td class="cmo">'+escH(u.username)+'</td><td class="cp">'+escH(u.full_name||'')+(u.email?'<div class="cm">'+escH(u.email)+'</div>':'')+'</td><td><span class="tag '+(u.role==='Super Admin'?'tgr':u.role==='Admin'?'tg':'tsl')+'">'+escH(u.role||'Staff')+'</span></td><td>'+(u.is_active===false?'<span class="tag tr">Disabled</span>':'<span class="tag tgr">Active</span>')+'</td><td class="cm" style="white-space:nowrap">'+escH(last)+'</td><td>'+acts+'</td></tr>';
+  }).join('')||'<tr><td colspan="6" style="text-align:center;padding:18px;color:var(--slate)">No users yet</td></tr>';
+}
+function refreshUserTables(){
+  var t=$('users-table');if(t&&(allUsers||[]).length&&!/permission/.test(t.textContent))t.innerHTML=userRows(allUsers.filter(function(u){return u.tenant_id===currentUser.tenant_id;}));
+  var tu=$('tenant-users-id'),m=$('m-tenant-users');if(tu&&tu.value&&m&&m.classList.contains('open'))openTenantUsers(parseInt(tu.value));
+}
+var _ls2=loadSettings;loadSettings=async function(){var r=await _ls2.apply(this,arguments);var t=$('users-table');if(t&&!/permission/.test(t.textContent))t.innerHTML=userRows(allUsers);return r;};
+var _otu=openTenantUsers;openTenantUsers=async function(id){var r=await _otu.apply(this,arguments);var tb=$('tenant-users-table');if(tb)tb.innerHTML=userRows(allUsers);return r;};
+window.setUserActive=async function(id,on){
+  var u=(allUsers||[]).find(function(x){return x.id===id;})||{};
+  if(!on&&!confirm('Disable '+(u.full_name||u.username)+'?\n\nThey will be signed out and cannot sign in until you enable the account again. Their records stay as they are.'))return;
+  var r=await api('POST','/users/'+id+'/status',{active:on});if(r&&r.success){toast(on?'User enabled':'User disabled','ok');u.is_active=on;await loadSettings();refreshUserTables();}
+};
+delUser=async function(id){
+  var u=(allUsers||[]).find(function(x){return x.id===id;})||{};
+  if(!confirm('Delete '+(u.full_name||u.username)+' permanently?\n\nStudents, fees and other records they entered are kept; only the user account is removed. To stop them signing in temporarily, use Disable instead.'))return;
+  var r=await api('DELETE','/users/'+id);if(!r||!r.success)return;
+  allUsers=(allUsers||[]).filter(function(x){return x.id!==id;});toast('User deleted','ok');await loadSettings();refreshUserTables();
+};
+
 /* ------------------------------------------------------------------ start */
 function start(){wireLogin();wireForgot();buildCalendar();buildAnnouncements();wireDup();var b=document.querySelector('.l-logo h1');}
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start);else start();
