@@ -800,6 +800,15 @@ def doc_register_bulk():
 
 
 # --------------------------------------------------------------------------- data health check
+LEFTOVER_TABLES = [
+    ('fee_installments', 'Fee instalments', 'x.fee_type, x.amount, x.due_date'),
+    ('university_payables', 'University fees to pay', 'x.student, x.university, x.fee_type, x.amount'),
+    ('follow_ups', 'Follow-ups', 'x.note, x.next_date'),
+    ('documents', 'Documents', 'x.doc_type, x.student'),
+    ('payment_requests', 'UPI payment requests', 'x.amount, x.utr, x.status'),
+]
+
+
 def _health_issues(t_id):
     out = []
 
@@ -853,6 +862,21 @@ def _health_issues(t_id):
                FROM university_payment_entries pe JOIN university_payables up ON up.id=pe.payable_id WHERE pe.tenant_id=%s
                GROUP BY up.student_id, up.student, pe.amount, pe.pay_date, COALESCE(pe.ref_no,'') HAVING COUNT(*) > 1""", (t_id,))
     add('dup_univ', 'Possible duplicate university payments', 'Same student, amount and date paid to the university more than once. Check before deleting.', dup, [], 'info')
+    for table, label, cols in LEFTOVER_TABLES:
+        try:
+            gone = "(x.student_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM students s WHERE s.id=x.student_id))"
+            if table == 'documents':  # documents keep the name when the student row is removed
+                gone = f"""({gone} OR (x.student_id IS NULL AND COALESCE(TRIM(x.student),'')<>'' AND NOT EXISTS
+                         (SELECT 1 FROM students s WHERE s.tenant_id=x.tenant_id AND LOWER(TRIM(s.name))=LOWER(TRIM(x.student)))))"""
+            rows = q(f"SELECT x.id, x.student_id, {cols} FROM {table} x WHERE x.tenant_id=%s AND {gone} ORDER BY x.id", (t_id,))
+        except Exception:
+            core.get_db().rollback(); continue
+        add('leftover_' + table, f'{label} of deleted students',
+            f'These {label.lower()} still belong to students that no longer exist. They can show up in calendars, reminders or totals. Delete them.', rows, ['delete'])
+    rows = q("""SELECT id, name, student_code, mobile, created_at FROM students WHERE tenant_id=%s AND COALESCE(status,'Draft')='Draft'
+                AND created_at < NOW() - INTERVAL '60 days' ORDER BY id""", (t_id,))
+    add('old_drafts', 'Unregistered students older than 60 days',
+        'Drafts and self-registrations nobody has completed for 2 months. Open Unregistered Students to complete or delete them.', rows, [], 'info')
     for table, kind in (('associates', 'Mediator'), ('references_', 'Provider')):
         rows = q(f"""SELECT id, name, student, amount FROM {table} WHERE tenant_id=%s AND parent_id IS NULL AND student_id IS NULL AND COALESCE(TRIM(student),'')<>''""", (t_id,))
         add('nolink_' + table, f'{kind} records not linked to a student',
@@ -910,6 +934,12 @@ def health_fix():
             recompute_parent(table, i); n += 1
     elif key == 'fee_no_student':
         n = q("DELETE FROM fee_payments WHERE id = ANY(%s) AND tenant_id=%s", (ids, t_id), commit=True)
+    elif key.startswith('leftover_'):
+        table = key[len('leftover_'):]
+        if table in {t for t, _, _ in LEFTOVER_TABLES}:
+            if table == 'university_payables':
+                q("DELETE FROM university_payment_entries WHERE payable_id = ANY(%s) AND tenant_id=%s", (ids, t_id), commit=True)
+            n = q(f"DELETE FROM {table} WHERE id = ANY(%s) AND tenant_id=%s", (ids, t_id), commit=True)
     elif key == 'univ_no_payable':
         n = q("DELETE FROM university_payment_entries WHERE id = ANY(%s) AND tenant_id=%s", (ids, t_id), commit=True)
     elif key == 'student_paid_mismatch':
