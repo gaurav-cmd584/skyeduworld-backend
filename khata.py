@@ -557,7 +557,7 @@ def sync_student_commissions(sid, data):
         amt = num(c.get('amount'))
         party = q("SELECT * FROM parties WHERE id=%s AND tenant_id=%s AND kind=%s", (c.get('party_id'), st['tenant_id'], kind), one=True) if c.get('party_id') else None
         rec = q(f"SELECT * FROM {table} WHERE student_id=%s AND parent_id IS NULL ORDER BY id LIMIT 1", (sid,), one=True)
-        if not party or amt <= 0:
+        if not party:
             if rec:
                 if num(rec.get('paid_amount')) > 0:
                     warnings.append(f"{kind} commission was not removed because a payout has already been made")
@@ -569,15 +569,16 @@ def sync_student_commissions(sid, data):
                 warnings.append(f"{kind} cannot be changed because a payout has already been made to {rec.get('name')}")
                 continue
             paid = num(rec.get('paid_amount'))
-            st_status = 'Paid' if paid >= amt else ('Partial' if paid > 0 else 'Pending')
+            st_status = 'No Commission' if amt <= 0 and paid <= 0 else ('Paid' if paid >= amt else ('Partial' if paid > 0 else 'Pending'))
             q(f"UPDATE {table} SET party_id=%s, name=%s, phone=%s, amount=%s, status=%s, student=%s WHERE id=%s",
               (party['id'], party['name'], party.get('phone'), amt, st_status, st['name'], rec['id']), commit=True)
         else:
             extra_col = 'work_done' if table == 'associates' else 'university'
             extra_val = 'Admission' if table == 'associates' else st.get('university')
             q(f"""INSERT INTO {table} (tenant_id,created_by,name,phone,email,student,{extra_col},amount,paid_amount,status,party_id,student_id,pay_date)
-                  VALUES (%s,%s,%s,%s,%s,%s,%s,%s,0,'Pending',%s,%s,CURRENT_DATE)""",
-              (st['tenant_id'], session.get('user_id'), party['name'], party.get('phone'), party.get('email'), st['name'], extra_val, amt, party['id'], sid), commit=True)
+                  VALUES (%s,%s,%s,%s,%s,%s,%s,%s,0,%s,%s,%s,CURRENT_DATE)""",
+              (st['tenant_id'], session.get('user_id'), party['name'], party.get('phone'), party.get('email'), st['name'], extra_val, amt,
+               'No Commission' if amt <= 0 else 'Pending', party['id'], sid), commit=True)
     return warnings
 
 
@@ -881,6 +882,12 @@ def _health_issues(t_id):
                SELECT MIN(s.id), string_agg(COALESCE(s.student_code,'#'||s.id) || ' ' || s.name, ', ' ORDER BY s.id), MAX(s.email), COUNT(*)
                FROM students s WHERE s.tenant_id=%s AND COALESCE(TRIM(s.email),'')<>''
                GROUP BY LOWER(TRIM(s.email)) HAVING COUNT(*) > 1""", (t_id, t_id))
+    urows = q("""SELECT MIN(s.id) AS id, TRIM(s.university) AS university, COUNT(*) AS students FROM students s
+                WHERE s.tenant_id=%s AND COALESCE(TRIM(s.university),'')<>''
+                AND NOT EXISTS (SELECT 1 FROM universities u WHERE u.tenant_id=s.tenant_id AND LOWER(TRIM(u.name))=LOWER(TRIM(s.university)))
+                GROUP BY TRIM(s.university) ORDER BY 3 DESC""", (t_id,))
+    add('univ_unknown', 'University names not in the University list',
+        'Students saved with a university spelling that is not in your University list. Open Universities › Find duplicates to map them to the right university.', urows, [], 'warn')
     add('dup_students', 'Possible duplicate students',
         'Same mobile number (ignoring 0 / +91) or same email on more than one student. Open Students, keep one and delete the other.', rows, [], 'warn')
     rows = q("""SELECT id, name, student_code, mobile, created_at FROM students WHERE tenant_id=%s AND COALESCE(status,'Draft')='Draft'

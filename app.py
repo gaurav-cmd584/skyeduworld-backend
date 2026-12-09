@@ -1831,6 +1831,7 @@ def get_students():
 @require_perm('can_add_student')
 def add_student():
     d = request.json or {}; uid = session['user_id']
+    if d.get('university'): d['university'] = canonical_university(current_tenant_id(), d['university'])
     partial = bool(d.get('is_partial'))
     if partial and not (is_super_admin() or get_user_perms(uid).get('can_save_partial_student')): return jsonify({'error':'Permission denied: can_save_partial_student'}), 403
     if not partial and (not d.get('name') or not d.get('mobile') or not d.get('father')): return jsonify({'error':'Name, Mobile and Father Name are required'}), 400
@@ -1945,6 +1946,7 @@ def update_student(sid):
     if not existing:
         return jsonify({'error':'Not found or access denied'}), 404
     d = request.json or {}
+    if d.get('university'): d['university'] = canonical_university(existing.get('tenant_id'), d['university'])
     if d.get('aadhar') and q("SELECT id FROM students WHERE tenant_id=%s AND id<>%s AND NULLIF(regexp_replace(COALESCE(aadhar,''),'\\D','','g'),'')=%s LIMIT 1", (existing.get('tenant_id'), sid, re.sub(r'\D','',str(d.get('aadhar')))), one=True):
         return jsonify({'error':'Same Aadhar number already exists'}), 400
     safe_name = d.get('name') if (existing.get('status') == 'Draft') else existing.get('name')
@@ -2808,10 +2810,119 @@ def university_detail(uid_):
 @login_required
 @require_perm('can_manage_universities')
 def add_university():
-    d = request.json or {}
-    try: q_ret("INSERT INTO universities (tenant_id,name,state,color) VALUES (%s,%s,%s,%s) RETURNING id", (current_tenant_id(),d.get('name'),d.get('state'),d.get('color','#1A6CF6')))
+    d = request.json or {}; tid = current_tenant_id()
+    name = re.sub(r'\s+', ' ', str(d.get('name') or '')).strip()
+    if not name: return jsonify({'error':'University name is required'}), 400
+    same, similar = university_matches(tid, name)
+    if same: return jsonify({'error': f'This university already exists as "{same}"', 'existing': same}), 409
+    if similar and not d.get('force'):
+        return jsonify({'error': 'A similar university already exists: ' + ', '.join(similar), 'similar': similar, 'need_confirm': True}), 409
+    try: q_ret("INSERT INTO universities (tenant_id,name,state,color) VALUES (%s,%s,%s,%s) RETURNING id", (tid,name,d.get('state'),d.get('color','#1A6CF6')))
     except psycopg2.errors.UniqueViolation: get_db().rollback(); return jsonify({'error':'Already exists'}), 409
     return jsonify({'success':True}), 201
+
+
+UNIV_STOP = {'university', 'univ', 'uni', 'the', 'of', 'and', 'vishwavidyalaya', 'vishwavidyalay', 'vidyapeeth', 'vidyapith'}
+
+
+def univ_key(name):
+    """'Sikkim Alpine University, ' / 'SIKKIM ALPINE UNIV.' / 'sikkim-alpine university' -> 'alpinesikkim' style key."""
+    words = re.sub(r'[^a-z0-9 ]+', ' ', str(name or '').lower()).split()
+    return ''.join(sorted(w for w in words if w not in UNIV_STOP)) or ''.join(words)
+
+
+def university_matches(tid, name):
+    """(exact existing name or None, [similar names])."""
+    import difflib
+    key = univ_key(name); low = re.sub(r'\s+', ' ', str(name or '')).strip().lower()
+    same = None; similar = []
+    for r in q("SELECT name FROM universities WHERE tenant_id=%s", (tid,)):
+        n = r['name'] or ''
+        if n.strip().lower() == low: same = n; break
+        k = univ_key(n)
+        if k and (k == key or difflib.SequenceMatcher(None, k, key).ratio() >= 0.86):
+            similar.append(n)
+    return same, similar
+
+
+def canonical_university(tid, name):
+    """Use the master list spelling when the typed name is the same university written differently."""
+    name = re.sub(r'\s+', ' ', str(name or '')).strip()
+    if not name or not tid: return name
+    key = univ_key(name)
+    for r in q("SELECT name FROM universities WHERE tenant_id=%s", (tid,)):
+        if (r['name'] or '').strip().lower() == name.lower() or univ_key(r['name']) == key:
+            return r['name']
+    return name
+
+
+UNIV_NAME_TABLES = ('students', 'university_payables', 'leads', 'references_', 'documents', 'expenses')
+
+
+@app.route('/api/universities/duplicates')
+@login_required
+@require_perm('can_manage_universities')
+def university_duplicates():
+    """Groups of master entries that look like the same university, and names used on records that are not in the master list."""
+    import difflib
+    tid = current_tenant_id()
+    unis = q("SELECT id, name FROM universities WHERE tenant_id=%s ORDER BY id", (tid,))
+    usage = {}
+    for r in q("SELECT LOWER(TRIM(university)) AS n, COUNT(*) AS c FROM students WHERE tenant_id=%s AND COALESCE(TRIM(university),'')<>'' GROUP BY 1", (tid,)):
+        usage[r['n']] = r['c']
+    groups, used = [], set()
+    for i, a in enumerate(unis):
+        if a['id'] in used: continue
+        ka = univ_key(a['name']); grp = [a]
+        for b in unis[i+1:]:
+            if b['id'] in used: continue
+            kb = univ_key(b['name'])
+            if ka == kb or difflib.SequenceMatcher(None, ka, kb).ratio() >= 0.86:
+                grp.append(b); used.add(b['id'])
+        if len(grp) > 1:
+            used.add(a['id'])
+            groups.append([{'id': g['id'], 'name': g['name'], 'students': usage.get((g['name'] or '').strip().lower(), 0)} for g in grp])
+    master = {(u['name'] or '').strip().lower(): u['name'] for u in unis}
+    unknown = []
+    for r in q("SELECT TRIM(university) AS n, COUNT(*) AS c FROM students WHERE tenant_id=%s AND COALESCE(TRIM(university),'')<>'' GROUP BY 1 ORDER BY 2 DESC", (tid,)):
+        if r['n'].lower() in master: continue
+        if r['n'] in master.values(): continue
+        suggest = canonical_university(tid, r['n'])
+        unknown.append({'name': r['n'], 'students': r['c'], 'suggest': suggest if suggest != r['n'] else None})
+    return jsonify({'groups': groups, 'unknown': unknown, 'universities': [serialize(u) for u in unis]})
+
+
+@app.route('/api/universities/merge', methods=['POST'])
+@login_required
+@require_perm('can_manage_universities')
+def merge_universities():
+    """Move everything from duplicate universities (or from loose names on records) to one university in the master list."""
+    d = request.json or {}; tid = current_tenant_id()
+    target = q("SELECT * FROM universities WHERE id=%s AND tenant_id=%s", (d.get('target_id'), tid), one=True)
+    if not target: return jsonify({'error':'Choose the university to keep'}), 400
+    ids = [int(x) for x in (d.get('ids') or []) if str(x).isdigit() and int(x) != target['id']]
+    srcs = q("SELECT id, name FROM universities WHERE id = ANY(%s) AND tenant_id=%s", (ids, tid)) if ids else []
+    names = [x['name'] for x in srcs] + [str(n).strip() for n in (d.get('names') or []) if str(n).strip()]
+    if not names: return jsonify({'error':'Choose what to merge'}), 400
+    moved = 0
+    for n in names:
+        for tbl in UNIV_NAME_TABLES:
+            try: moved += q(f"UPDATE {tbl} SET university=%s WHERE tenant_id=%s AND LOWER(TRIM(university))=LOWER(TRIM(%s))", (target['name'], tid, n), commit=True) or 0
+            except Exception: get_db().rollback()
+        try: q("UPDATE parties SET universities=REPLACE(universities,%s,%s) WHERE tenant_id=%s AND universities ILIKE %s", (n, target['name'], tid, '%'+n+'%'), commit=True)
+        except Exception: get_db().rollback()
+    fks = q("""SELECT cl.relname AS child, att.attname AS col FROM pg_constraint c JOIN pg_class cl ON cl.oid=c.conrelid JOIN pg_class pl ON pl.oid=c.confrelid
+               JOIN pg_attribute att ON att.attrelid=c.conrelid AND att.attnum=c.conkey[1] WHERE c.contype='f' AND pl.relname='universities'""")
+    for src in srcs:
+        for fk in fks:
+            try:
+                if fk['child'] == 'user_universities':
+                    q("DELETE FROM user_universities WHERE university_id=%s AND user_id IN (SELECT user_id FROM user_universities WHERE university_id=%s)", (src['id'], target['id']), commit=True)
+                q(f'UPDATE "{fk["child"]}" SET "{fk["col"]}"=%s WHERE "{fk["col"]}"=%s', (target['id'], src['id']), commit=True)
+            except Exception: get_db().rollback()
+        q("DELETE FROM universities WHERE id=%s AND tenant_id=%s", (src['id'], tid), commit=True)
+    log_action('Merge','University',target['id'], f"{', '.join(names)} -> {target['name']}")
+    return jsonify({'success':True,'merged':len(names),'records_updated':moved,'kept':target['name']})
 
 @app.route('/api/universities/<int:uid_>', methods=['PUT'])
 @login_required
@@ -4739,7 +4850,7 @@ def import_multi():
             'address': first_val(row,'Address'),
             'course': first_val(row,'Course','Course Name'),
             'subject': first_val(row,'Subject','Subject Name'),
-            'university': first_val(row,'University','University Name'),
+            'university': canonical_university(tid, first_val(row,'University','University Name')),
             'batch': first_val(row,'Batch','Session'),
             'enroll_no': first_val(row,'Enroll No','University Reg No','Registration No'),
             'roll_no': first_val(row,'Roll No'),
