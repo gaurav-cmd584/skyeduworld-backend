@@ -927,7 +927,150 @@ window.saveSpAuto=async function(){var r=await api('PUT','/student-portal/settin
 window.spActivateAll=async function(n){if(!confirm('Activate the Student Portal login for '+n+' student(s)?\n\nLogin ID: their mobile number\nTemporary password: the same 10-digit mobile number\nThey will be asked to set a new password at first sign-in.'))return;
   var r=await api('POST','/student-portal/activate-all',{});if(r&&r.success){toast(r.activated+' login(s) activated','ok');loadSettings();}};
 
+/* ------------------------------------------------------------------ image compression before upload (saves storage) */
+function compressImage(file,maxSide,quality){
+  return new Promise(function(res){
+    if(!file||!/^image\/(jpeg|png|webp)$/i.test(file.type)||file.size<350*1024){res(file);return;}
+    var img=new Image(),url=URL.createObjectURL(file);
+    img.onload=function(){try{var w=img.width,h=img.height,k=Math.min(1,(maxSide||1600)/Math.max(w,h));var c=document.createElement('canvas');c.width=Math.round(w*k);c.height=Math.round(h*k);
+      c.getContext('2d').drawImage(img,0,0,c.width,c.height);c.toBlob(function(b){URL.revokeObjectURL(url);if(!b||b.size>=file.size){res(file);return;}
+        res(new File([b],file.name.replace(/\.(png|webp|jpe?g)$/i,'')+'.jpg',{type:'image/jpeg'}));},'image/jpeg',quality||0.8);}catch(e){res(file);}};
+    img.onerror=function(){res(file);};img.src=url;});
+}
+var _apiUp=apiUpload;
+apiUpload=async function(path,fd){
+  try{var out=new FormData(),ents=[];fd.forEach(function(v_,k){ents.push([k,v_]);});
+    for(var i=0;i<ents.length;i++){var k=ents[i][0],val=ents[i][1];if(val instanceof File){var f=await compressImage(val,k==='photo'?800:1600,0.8);out.append(k,f,f.name);}else out.append(k,val);}
+    fd=out;}catch(e){}
+  return _apiUp.call(this,path,fd);
+};
+
+/* ------------------------------------------------------------------ fee payment: paid by (student / parent / third person) + transaction screenshot */
+function payerFields(pfx){
+  var ref=$(pfx+'-ref');if(!ref||$(pfx+'-paidby'))return;var fg=ref.closest('.fg')||ref.parentNode;
+  var html='<div class="fg"><label class="fl">Paid By</label><select class="fs" id="'+pfx+'-paidby" onchange="payerToggle(\''+pfx+'\')"><option>Student</option><option>Parent</option><option value="Third Party">Third person</option></select></div>'+
+    '<div class="fg '+pfx+'-payer" style="display:none"><label class="fl">Payer Name</label><input class="fi" id="'+pfx+'-payer"></div>'+
+    '<div class="fg '+pfx+'-payer" style="display:none"><label class="fl">Relation to Student</label><input class="fi" id="'+pfx+'-rel" placeholder="Brother, friend, sponsor…"></div>'+
+    '<div class="fg"><label class="fl">Transaction Screenshot <span class="tip" data-tip="Optional. JPG, PNG or PDF of the payment confirmation, up to 5 MB. Large photos are compressed automatically.">i</span></label><input class="fi" type="file" id="'+pfx+'-proof" accept=".jpg,.jpeg,.png,.webp,.pdf" style="padding:6px"></div>';
+  var tmp=document.createElement('div');tmp.innerHTML=html;var after=fg;while(tmp.firstChild){var n=tmp.firstChild;after.parentNode.insertBefore(n,after.nextSibling);after=n;}
+}
+window.payerToggle=function(pfx){var on=v(pfx+'-paidby')!=='Student';document.querySelectorAll('.'+pfx+'-payer').forEach(function(x){x.style.display=on?'':'none';});};
+function payerReset(pfx){if(!$(pfx+'-paidby'))return;$(pfx+'-paidby').value='Student';$(pfx+'-payer').value='';$(pfx+'-rel').value='';$(pfx+'-proof').value='';payerToggle(pfx);}
+var _apiPay=api;
+api=async function(method,path,body){
+  var m=/^\/students\/(\d+)\/payments$/.exec(path||'');
+  if(method==='POST'&&m&&body&&typeof body==='object'){
+    var pfx=($('m-qfee')&&$('m-qfee').classList.contains('open'))?'qf':(($('fr-amt')&&$('fr-amt').offsetParent&&!($('m-ledger')&&$('m-ledger').classList.contains('open')))?'fr':null);
+    var proof=null;
+    if(pfx&&$(pfx+'-paidby')){
+      body.paid_by=v(pfx+'-paidby');if(body.paid_by!=='Student'){body.payer_name=v(pfx+'-payer').trim();body.payer_relation=v(pfx+'-rel').trim();
+        if(body.paid_by==='Third Party'&&!body.payer_name){toast('Enter the name of the person who paid','er');return null;}}
+      proof=$(pfx+'-proof').files[0]||null;if(proof&&proof.size>5*1024*1024){toast('Screenshot must be under 5 MB','er');return null;}
+    }
+    var r=await _apiPay.apply(this,arguments);
+    if(r&&r.payment_id&&proof){var fd=new FormData();fd.append('file',proof);var up=await apiUpload('/payments/'+r.payment_id+'/proof',fd);if(up)toast('Screenshot attached','ok');}
+    if(r&&!r.error&&pfx)payerReset(pfx);
+    return r;
+  }
+  return _apiPay.apply(this,arguments);
+};
+var _rlr=renderLedgerRows;
+renderLedgerRows=function(){var r=_rlr.apply(this,arguments);var canEdit=perm('can_add_payment');
+  document.querySelectorAll('#ledger-table tr').forEach(function(tr){var c=tr.children;if(c.length<8)return;var rn=(c[1].textContent||'').trim();var p=(_ledgerRows||[]).find(function(x){return (x.receipt_no||'')===rn;});if(!p)return;
+    var extra='';if(p.payer_name||(p.paid_by&&p.paid_by!=='Student'))extra+='<div class="cm">Paid by '+escH(p.payer_name||p.paid_by)+(p.payer_relation?' ('+escH(p.payer_relation)+')':'')+'</div>';
+    extra+='<button class="btn btn-g btn-sm" style="margin-top:3px" title="View / print receipt" onclick="ledgerReceipt('+p.id+')">&#129534; Receipt</button> ';
+    if(p.proof_path)extra+='<a class="btn btn-g btn-sm" style="margin-top:3px" target="_blank" href="/api/payments/'+p.id+'/proof">&#128206; Screenshot</a>';
+    else if(canEdit)extra+='<label class="btn btn-g btn-sm" style="margin-top:3px;cursor:pointer" title="Attach transaction screenshot">&#128206; Attach<input type="file" accept=".jpg,.jpeg,.png,.webp,.pdf" style="display:none" onchange="attachProof('+p.id+',this.files[0])"></label>';
+    if(extra)c[7].insertAdjacentHTML('beforeend',extra);});
+  return r;};
+window.ledgerReceipt=function(pid){var p=(_ledgerRows||[]).find(function(x){return x.id===pid;});if(!p||!_ledgerStudent)return;window._forceReceipt=true;showReceipt(_ledgerStudent,p.amount,p.fee_type,p.pay_mode,p.receipt_no,p.pay_date);};
+window.attachProof=async function(pid,f){if(!f)return;var fd=new FormData();fd.append('file',f);if(await apiUpload('/payments/'+pid+'/proof',fd)){toast('Screenshot attached','ok');if(_ledgerStudent)openStudentLedger(_ledgerStudent.id);}};
+
+/* ------------------------------------------------------------------ student form: guide only for PhD, documents by course level */
+function courseLevel(c){c=String(c||'').toLowerCase().replace(/[^a-z]/g,'');
+  if(/^phd|doctor/.test(c))return 'PHD';
+  if(/^(m(a|sc|com|tech|ba|ca|ed|phil|pharm|e|s|d|lib|sw|des|arch|pt|plan|fa|voc)|master|pg|llm|postgrad)/.test(c))return 'PG';
+  return 'UG';}
+var DOC_LEVEL=[[/graduation|bachelor|\bug\b|degree certificate/i,'PG'],[/\bpg\b|post ?grad|master|m\.?phil/i,'PHD']];
+function applyCourseRules(){
+  var lvl=courseLevel(v('f-course')),showAll=!!window._docShowAll;
+  var g=$('f-guide');if(g){var fg=g.closest('.fg');if(fg)fg.style.display=lvl==='PHD'?'':'none';if(lvl!=='PHD')g.value='';}
+  document.querySelectorAll('#td .doc-row').forEach(function(row){var c=row.querySelector('input[data-doc]');if(!c)return;var name=c.getAttribute('data-doc');var need='UG';
+    DOC_LEVEL.forEach(function(d){if(d[0].test(name))need=d[1];});var order={UG:1,PG:2,PHD:3};var show=showAll||order[lvl]>=order[need]||c.checked;row.style.display=show?'':'none';});
+  var t=$('doc-level-note');if(!t){var grid=document.querySelector('#td .doc-grid');if(grid){t=el('<div id="doc-level-note" class="cm" style="margin-bottom:10px"></div>');grid.parentNode.insertBefore(t,grid);}}
+  if(t)t.innerHTML='Showing documents for a <b>'+({UG:'UG',PG:'PG',PHD:'Ph.D'}[lvl])+'</b> course'+(v('f-course')?' ('+escH(v('f-course'))+')':'')+'. <a href="#" onclick="window._docShowAll=!window._docShowAll;applyCourseRules();return false" style="color:var(--sky);font-weight:700">'+(showAll?'Show only needed':'Show all documents')+'</a>';
+}
+(function(){var c=$('f-course');if(c)c.addEventListener('change',applyCourseRules);})();
+var _es3=editStudent;editStudent=async function(){var r=await _es3.apply(this,arguments);applyCourseRules();return r;};
+var _rf3=resetForm;resetForm=function(){var r=_rf3.apply(this,arguments);window._docShowAll=false;setTimeout(applyCourseRules,0);return r;};
+
+/* ------------------------------------------------------------------ fees visible in student portal */
+var _opl=openPortalLogin;
+openPortalLogin=async function(id){
+  await _opl.apply(this,arguments);
+  var f=await api('GET','/students/'+id+'/portal-fees');if(!f)return;var body=document.querySelector('#m-portal .sx-body');if(!body)return;
+  var cur=f.show_fees===null||f.show_fees===undefined?'':(f.show_fees?'1':'0');
+  body.insertAdjacentHTML('beforeend','<div style="border-top:1px solid var(--bd);margin-top:14px;padding-top:12px"><label class="fl">Fees in Student Portal</label><select class="fs" id="pa-fees" onchange="savePortalFees('+id+')"><option value="">Institute setting ('+(f.effective&&cur===''?'shown':'hidden')+')</option><option value="1">Show fees to this student</option><option value="0">Hide fees from this student</option></select><div class="cm" style="margin-top:4px">When hidden, the student sees no Fees section anywhere in the portal.</div></div>');
+  $('pa-fees').value=cur;
+};
+window.savePortalFees=async function(id){var val=v('pa-fees');var r=await api('PUT','/students/'+id+'/portal-fees',{show_fees:val===''?null:val==='1'});if(r)toast(r.effective?'Fees are visible to this student':'Fees are hidden from this student','ok');};
+var _ls4=loadSettings;
+loadSettings=async function(){var r=await _ls4.apply(this,arguments);var box=$('sx-sp-login');if(!box||$('sp-fees'))return r;
+  var st=await api('GET','/student-portal/settings');if(!st)return r;
+  box.insertAdjacentHTML('afterbegin','<label class="chk" style="margin-bottom:6px"><input type="checkbox" id="sp-fees" '+(st.student_fees_default?'checked':'')+' onchange="saveSpFees()"> Show fee details to all students in their portal <span class="tip" data-tip="Leave this off to keep fees private. You can still show fees to one student: open the student › Portal Login › Fees in Student Portal.">i</span></label>');
+  return r;};
+window.saveSpFees=async function(){var r=await api('PUT','/student-portal/settings',{student_fees_default:$('sp-fees').checked});if(r)toast(r.student_fees_default?'Fees shown to students':'Fees hidden from students','ok');};
+
+/* ------------------------------------------------------------------ receipt pop-up only when wanted */
+function autoReceipt(){try{return localStorage.getItem('sx_auto_receipt')==='1';}catch(e){return false;}}
+var _srOff=showReceipt;
+showReceipt=function(s_,amt,type,mode,receiptNo,payDate){
+  if(window._forceReceipt||autoReceipt()){window._forceReceipt=false;return _srOff.apply(this,arguments);}
+  var args=arguments;window._lastReceiptArgs=args;
+  toast('Payment saved'+(receiptNo?' · Receipt '+receiptNo:''),'ok');
+  return;
+};
+window.openLastReceipt=function(){if(window._lastReceiptArgs){window._forceReceipt=true;showReceipt.apply(null,window._lastReceiptArgs);}};
+function receiptToggle(){
+  var m=$('m-qfee');if(!m||$('qf-autorcpt'))return;var ft=m.querySelector('.form-footer')||m.querySelector('.modal-ft');if(!ft)return;
+  ft.insertAdjacentHTML('afterbegin','<label class="chk" style="margin-right:auto;font-size:12px"><input type="checkbox" id="qf-autorcpt" '+(autoReceipt()?'checked':'')+' onchange="try{localStorage.setItem(\'sx_auto_receipt\',this.checked?\'1\':\'0\')}catch(e){}"> Show receipt after saving</label>');
+}
+
+/* ------------------------------------------------------------------ university payments: paid to third-party account + screenshot */
+function uppFields(){
+  var rem=$('upp-rem');if(!rem||$('upp-paidto'))return;var form=$('upp-form');if(!form)return;
+  form.insertAdjacentHTML('afterend','<div id="upp-extra" style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end;padding:0 24px 14px">'+
+    '<div><label class="fl">Paid To</label><select class="fs" id="upp-paidto" onchange="document.getElementById(\'upp-pt-wrap\').style.display=this.value===\'Third Party\'?\'\':\'none\'" style="min-width:200px"><option value="University">University account</option><option value="Third Party">Third-party account (university asked)</option></select></div>'+
+    '<div id="upp-pt-wrap" style="display:none"><label class="fl">Account holder name</label><input class="fi" id="upp-ptname" placeholder="Name on the account" style="min-width:220px"></div>'+
+    '<div><label class="fl">Transaction Screenshot</label><input class="fi" type="file" id="upp-proof" accept=".jpg,.jpeg,.png,.webp,.pdf" style="padding:6px"></div></div>');
+}
+var _sup=saveUpayPayment;
+saveUpayPayment=async function(){
+  var amt=parseFloat(v('upp-amt'))||0;if(amt<=0){toast('Enter an amount','er');return;}
+  var to=v('upp-paidto')||'University',nm=(v('upp-ptname')||'').trim();if(to==='Third Party'&&!nm){toast('Enter the account holder name','er');return;}
+  var f=$('upp-proof')&&$('upp-proof').files[0];if(f&&f.size>5*1024*1024){toast('Screenshot must be under 5 MB','er');return;}
+  var r=await api('POST','/accounts/university-payables/'+_upayPayId+'/payments',{amount:amt,pay_date:v('upp-date'),pay_mode:v('upp-mode'),ref_no:v('upp-ref'),remarks:v('upp-rem'),paid_to:to,paid_to_name:nm});
+  if(!r||r.error)return;
+  if(f&&r.new_id){var fd=new FormData();fd.append('file',f);await apiUpload('/accounts/university-payment-entries/'+r.new_id+'/proof',fd);}
+  toast('Payment saved','ok');if($('upp-proof'))$('upp-proof').value='';if($('upp-ptname'))$('upp-ptname').value='';if($('upp-paidto')){$('upp-paidto').value='University';$('upp-pt-wrap').style.display='none';}
+  await openUpayPayments(_upayPayId);loadAccounts();if(_detailStudent)showStudentDetail(_detailStudent.id);
+};
+var _oup=openUpayPayments;
+openUpayPayments=async function(pid){
+  uppFields();
+  var r=await _oup.apply(this,arguments);
+  var d=await api('GET','/accounts/university-payables/'+pid+'/payments');if(!d||!d.payments)return r;var canManage=canManageAccounts();
+  var trs=document.querySelectorAll('#upp-table tr');
+  (d.payments||[]).forEach(function(e,i){var tr=trs[i];if(!tr||tr.children.length<5)return;var cell=tr.children[4];var extra='';
+    if(e.paid_to==='Third Party')extra+='<div style="color:var(--gold,#B45309);font-weight:600">Paid to third-party account: '+escH(e.paid_to_name||'')+'</div>';
+    if(e.proof_url)extra+='<a class="btn btn-g btn-sm" style="margin-top:3px" target="_blank" href="'+e.proof_url+'">&#128206; Screenshot'+(e.proof_from_fee?' (from student payment)':'')+'</a>';
+    else if(canManage)extra+='<label class="btn btn-g btn-sm" style="margin-top:3px;cursor:pointer">&#128206; Attach<input type="file" accept=".jpg,.jpeg,.png,.webp,.pdf" style="display:none" onchange="attachUnivProof('+e.id+',this.files[0])"></label>';
+    if(extra)cell.insertAdjacentHTML('beforeend',extra);});
+  return r;
+};
+window.attachUnivProof=async function(eid,f){if(!f)return;var fd=new FormData();fd.append('file',f);if(await apiUpload('/accounts/university-payment-entries/'+eid+'/proof',fd)){toast('Screenshot attached','ok');openUpayPayments(_upayPayId);}};
+
 /* ------------------------------------------------------------------ start */
-function start(){wireLogin();wireForgot();univDupButton();buildCalendar();buildAnnouncements();wireDup();var b=document.querySelector('.l-logo h1');}
+function start(){wireLogin();wireForgot();univDupButton();payerFields('qf');payerFields('fr');receiptToggle();buildCalendar();buildAnnouncements();wireDup();var b=document.querySelector('.l-logo h1');}
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start);else start();
 })();

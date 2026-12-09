@@ -238,7 +238,7 @@ button.secondary:hover{background:var(--bg);color:var(--ink)}
           <div class="sub">Complete your profile to track your progress.</div>
           <button class="primary sm" onclick="switchDashTab('profile')">Complete Profile &#8594;</button>
         </div>
-        <div class="card">
+        <div class="card" id="ov-phd-card">
           <h2>Quick Look — PhD Progress</h2>
           <div class="sub">Latest stage status</div>
           <ul class="stepper" id="stepListMini"></ul>
@@ -282,6 +282,8 @@ button.secondary:hover{background:var(--bg);color:var(--ink)}
 
           <div id="ptab-personal">
             <div class="grid2">
+              <div><label>Mobile Number</label><input id="p-mobile" readonly style="background:#F1F5F9" title="To change your mobile number, please contact your institute"></div>
+              <div><label>Email</label><input id="p-email" readonly style="background:#F1F5F9" title="To change your email, please contact your institute"></div>
               <div><label>Father's Name *</label><input id="p-father"></div>
               <div><label>Mother's Name</label><input id="p-mother"></div>
               <div><label>Date of Birth *</label><input id="p-dob" type="date"></div>
@@ -448,7 +450,8 @@ function switchTab(t){
   document.getElementById('loginForm').classList.toggle('hidden', t!=='login');
 }
 function switchDashTab(t){
-  if(t==='fees'){ loadFees(); }
+  if(t==='fees'){ if(window._meShowFees===false){ t='overview'; } else loadFees(); }
+  if(t==='progress' && window._meIsPhd===false){ t='overview'; }
   if(t==='notifications'){ api('POST','/api/student/notifications/read-all').then(function(){ document.getElementById('notifWarnDot').classList.add('hidden'); }).catch(function(){}); }
   document.querySelectorAll('#sideNav .nav-item').forEach(function(n){ n.classList.toggle('active', n.dataset.tab===t); });
   document.querySelectorAll('.tab-panel').forEach(function(p){ p.classList.toggle('active', p.id === 'tab-'+t); });
@@ -795,6 +798,13 @@ async function loadDashboard(){
   var secCode = document.getElementById('sec-code'); if(secCode) secCode.textContent = me.student_code || me.name || '—';
   document.getElementById('pw-warn-card').classList.toggle('hidden', !me.must_change_password);
 
+  // what this student may see: fees only when the institute allows it, PhD sections only for PhD students
+  var showTab=function(t,on){var b=document.querySelector('#sideNav .nav-item[data-tab="'+t+'"]');if(b)b.classList.toggle('hidden',!on);};
+  showTab('fees', !!me.show_fees); showTab('progress', !!me.is_phd);
+  var gb=document.querySelector('#sideNav .nav-item[data-tab="guide"]');if(gb)gb.innerHTML='<span class="ic">🎓</span>'+(me.is_phd?'Guide / University':'University');
+  window._meShowFees=!!me.show_fees; window._meIsPhd=!!me.is_phd;
+  var opc=document.getElementById('ov-phd-card');if(opc)opc.classList.toggle('hidden',!me.is_phd);
+  var pm=document.getElementById('p-mobile');if(pm)pm.value=me.mobile||'';var pe=document.getElementById('p-email');if(pe)pe.value=me.email||'';
   var steps = me.phd_progress || [];
   // Compute completion % from the actual field values every time, instead of
   // trusting the backend's profile_complete flag blindly — that flag can be
