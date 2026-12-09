@@ -1004,3 +1004,88 @@ def calendar_events():
                        'amount': round(num(r['amount']) - num(r['paid_amount']), 2), 'student_id': r['student_id'], 'payable_id': r['id']})
     ev.sort(key=lambda e: (e['date'], e['type']))
     return jsonify({'from': str(d_from), 'to': str(d_to), 'events': ev})
+
+
+# --------------------------------------------------------------------------- multi import: extra sheets
+def _v(row, *names):
+    for n in names:
+        for k, val in row.items():
+            if str(k).strip().rstrip('*').strip().lower() == n.lower() and str(val or '').strip():
+                return str(val).strip()
+    return ''
+
+
+def import_extra(t_id, uid, sheets, stats, errors):
+    """Parties, Expenses, Document Register and Leads sheets of the multi-import workbook."""
+    pick = lambda *names: next((sheets[n] for n in names if sheets.get(n)), [])
+    for key in ('parties', 'expenses', 'documents', 'leads'):
+        stats.setdefault(key, 0)
+    for idx, raw in enumerate(pick('parties', 'party khata', 'mediators & providers'), start=2):
+        try:
+            kind = _v(raw, 'Kind', 'Type').lower()
+            kind = 'Mediator' if kind.startswith(('med', 'uni', 'ass')) else 'Provider' if kind.startswith(('pro', 'adm', 'ref')) else None
+            name = _v(raw, 'Name', 'Party Name')
+            if not kind or not name:
+                errors.append({'sheet': 'Parties', 'row': idx, 'error': 'Kind (Mediator / Provider) and Name are required'}); continue
+            if q("SELECT 1 FROM parties WHERE tenant_id=%s AND kind=%s AND LOWER(name)=LOWER(%s)", (t_id, kind, name), one=True):
+                stats['duplicates_skipped'] += 1; continue
+            q("""INSERT INTO parties (tenant_id,kind,name,phone,email,universities,notes,opening_balance,created_by) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+              (t_id, kind, name[:120], _v(raw, 'Phone', 'Mobile') or None, _v(raw, 'Email').lower() or None, _v(raw, 'Universities', 'University') or None,
+               _v(raw, 'Notes', 'Remarks') or None, core.parse_amount(_v(raw, 'Opening Balance', 'Opening')), uid), commit=True)
+            stats['parties'] += 1
+        except Exception as ex:
+            core.get_db().rollback(); errors.append({'sheet': 'Parties', 'row': idx, 'error': str(ex)[:180]})
+    for idx, raw in enumerate(pick('expenses'), start=2):
+        try:
+            amt = core.parse_amount(_v(raw, 'Amount'))
+            if amt <= 0:
+                errors.append({'sheet': 'Expenses', 'row': idx, 'error': 'Amount is required'}); continue
+            d = core.parse_date_value(_v(raw, 'Date', 'Expense Date')) or date.today().isoformat()
+            cat = _v(raw, 'Category') or 'Office'; to = _v(raw, 'Paid To')
+            if q("SELECT 1 FROM expenses WHERE tenant_id=%s AND expense_date=%s AND amount=%s AND LOWER(COALESCE(category,''))=LOWER(%s) AND LOWER(COALESCE(paid_to,''))=LOWER(%s)",
+                 (t_id, d, amt, cat, to), one=True):
+                stats['duplicates_skipped'] += 1; continue
+            q("INSERT INTO expenses (tenant_id,created_by,expense_date,category,amount,pay_mode,paid_to,remarks) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+              (t_id, uid, d, cat, amt, _v(raw, 'Payment Mode', 'Mode') or 'Cash', to or None, _v(raw, 'Remarks', 'Notes') or None), commit=True)
+            stats['expenses'] += 1
+        except Exception as ex:
+            core.get_db().rollback(); errors.append({'sheet': 'Expenses', 'row': idx, 'error': str(ex)[:180]})
+    for idx, raw in enumerate(pick('document register', 'documents'), start=2):
+        try:
+            st = core.find_student_for_import(raw)
+            doc = _v(raw, 'Document Type', 'Document', 'Doc Type')
+            if not st or not doc:
+                errors.append({'sheet': 'Document Register', 'row': idx, 'error': 'Existing student and Document Type are required'}); continue
+            dr = _v(raw, 'Direction').lower()
+            direction = 'from_university' if ('from' in dr and 'univ' in dr) or dr.startswith('univ') else 'to_university'
+            row = {'doc_type': doc[:120], 'copy_type': (_v(raw, 'Copy', 'Copy Type') or 'Original')[:20],
+                   'received_date': core.parse_date_value(_v(raw, 'Received Date', 'Received On')) or date.today().isoformat(),
+                   'received_from': _v(raw, 'Received From') or None, 'sent_date': core.parse_date_value(_v(raw, 'Sent Date', 'Given Date', 'Submitted Date')),
+                   'sent_to': _v(raw, 'Sent To', 'Given To') or None, 'sent_via': _v(raw, 'Sent Via', 'Via') or None,
+                   'returned_date': core.parse_date_value(_v(raw, 'Returned Date')), 'ref_no': _v(raw, 'Ref No', 'Reference No') or None, 'remarks': _v(raw, 'Remarks') or None}
+            if q("SELECT 1 FROM documents WHERE student_id=%s AND direction=%s AND LOWER(doc_type)=LOWER(%s) AND COALESCE(received_date,'1900-01-01')=COALESCE(%s::date,'1900-01-01')",
+                 (st['id'], direction, doc, row['received_date']), one=True):
+                stats['duplicates_skipped'] += 1; continue
+            q(f"""INSERT INTO documents (tenant_id,student_id,student,university,direction,status,issue_date,delivered_to,uploaded_by,{','.join(DOC_FIELDS)})
+                  VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,{','.join(['%s'] * len(DOC_FIELDS))})""",
+              [t_id, st['id'], st['name'], st.get('university'), direction, doc_status(direction, row),
+               row.get('sent_date') if direction == 'from_university' else row.get('received_date'), row.get('sent_to'), uid] + [row[k] for k in DOC_FIELDS], commit=True)
+            stats['documents'] += 1
+        except Exception as ex:
+            core.get_db().rollback(); errors.append({'sheet': 'Document Register', 'row': idx, 'error': str(ex)[:180]})
+    for idx, raw in enumerate(pick('leads'), start=2):
+        try:
+            name = _v(raw, 'Name', 'Lead Name')
+            if not name:
+                errors.append({'sheet': 'Leads', 'row': idx, 'error': 'Name is required'}); continue
+            mob = _v(raw, 'Mobile', 'Phone')
+            if mob and q("SELECT 1 FROM leads WHERE tenant_id=%s AND RIGHT(regexp_replace(COALESCE(mobile,''),'\\D','','g'),10)=RIGHT(regexp_replace(%s,'\\D','','g'),10)", (t_id, mob), one=True):
+                stats['duplicates_skipped'] += 1; continue
+            q("""INSERT INTO leads (tenant_id,created_by,name,mobile,email,course,university,source,status,remarks,follow_up_date)
+                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+              (t_id, uid, name[:120], mob or None, _v(raw, 'Email') or None, _v(raw, 'Course') or None, _v(raw, 'University') or None,
+               _v(raw, 'Source') or 'Import', _v(raw, 'Status') or 'New', _v(raw, 'Remarks', 'Notes') or None,
+               core.parse_date_value(_v(raw, 'Follow-up Date', 'Follow Up Date', 'Next Date'))), commit=True)
+            stats['leads'] += 1
+        except Exception as ex:
+            core.get_db().rollback(); errors.append({'sheet': 'Leads', 'row': idx, 'error': str(ex)[:180]})

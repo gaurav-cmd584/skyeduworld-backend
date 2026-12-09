@@ -4628,30 +4628,28 @@ def download_backup():
     all_tenants = system and is_super_admin() and not requested_tenant
     data = {'generated_at': datetime.now().isoformat(timespec='seconds'), 'scope': 'system' if system else 'mine', 'user_id': uid, 'tenant_id': None if all_tenants else tenant_id, 'tables': {}}
     def rows(sql, params=()): return [serialize(r) for r in q(sql, params)]
-    if system:
-        table_names=['users','universities','academic_sessions','courses','subjects','fee_types','document_types','students','fee_payments','fee_installments','university_payables','expenses','associates','references_','documents','leads','follow_ups','activity_logs','login_history']
-        for t in table_names:
-            try:
-                if all_tenants:
-                    data['tables'][t]=rows(f"SELECT * FROM {t} ORDER BY id")
-                elif t == 'users':
-                    data['tables'][t]=rows("SELECT * FROM users WHERE tenant_id=%s ORDER BY id", (tenant_id,))
-                elif t in ('activity_logs','login_history'):
-                    data['tables'][t]=rows(f"SELECT * FROM {t} WHERE tenant_id=%s ORDER BY id", (tenant_id,))
-                else:
-                    data['tables'][t]=rows(f"SELECT * FROM {t} WHERE tenant_id=%s ORDER BY id", (tenant_id,))
-            except Exception as ex: data['tables'][t]={'error':str(ex)[:120]}
-    else:
-        data['tables']['students']=rows("SELECT * FROM students WHERE tenant_id=%s ORDER BY id", (tenant_id,))
-        data['tables']['fee_payments']=rows("SELECT * FROM fee_payments WHERE tenant_id=%s ORDER BY id", (tenant_id,))
-        data['tables']['fee_installments']=rows("SELECT * FROM fee_installments WHERE tenant_id=%s ORDER BY id", (tenant_id,))
-        data['tables']['university_payables']=rows("SELECT * FROM university_payables WHERE tenant_id=%s ORDER BY id", (tenant_id,))
-        data['tables']['expenses']=rows("SELECT * FROM expenses WHERE tenant_id=%s ORDER BY id", (tenant_id,))
-        data['tables']['associates']=rows("SELECT * FROM associates WHERE tenant_id=%s ORDER BY id", (tenant_id,))
-        data['tables']['references_']=rows("SELECT * FROM references_ WHERE tenant_id=%s ORDER BY id", (tenant_id,))
-        data['tables']['documents']=rows("SELECT * FROM documents WHERE tenant_id=%s ORDER BY id", (tenant_id,))
-        data['tables']['leads']=rows("SELECT * FROM leads WHERE tenant_id=%s ORDER BY id", (tenant_id,))
-        data['tables']['follow_ups']=rows("SELECT * FROM follow_ups WHERE tenant_id=%s ORDER BY id", (tenant_id,))
+    # every table that belongs to a client, found automatically, so new features are always in the backup
+    skip = {'file_store', 'active_sessions'}
+    logs = {'activity_logs', 'login_history', 'email_log', 'reminder_log', 'backup_history', 'users'}
+    names = sorted(r['table_name'] for r in q("""SELECT DISTINCT c.table_name FROM information_schema.columns c
+              JOIN information_schema.tables t ON t.table_name=c.table_name AND t.table_schema=c.table_schema
+              WHERE c.table_schema='public' AND c.column_name='tenant_id' AND t.table_type='BASE TABLE'"""))
+    names = [t for t in names if t not in skip and (system or t not in logs)]
+    if system and 'users' not in names: names.append('users')
+    for t in names:
+        try:
+            if all_tenants:
+                data['tables'][t]=rows(f'SELECT * FROM "{t}" ORDER BY 1')
+            else:
+                data['tables'][t]=rows(f'SELECT * FROM "{t}" WHERE tenant_id=%s ORDER BY 1', (tenant_id,))
+        except Exception as ex:
+            get_db().rollback(); data['tables'][t]={'error':str(ex)[:120]}
+    for t, rs_ in data['tables'].items():
+        if isinstance(rs_, list):
+            for r in rs_:
+                for k in list(r.keys()):
+                    if isinstance(r[k], (bytes, memoryview)) or k in ('otp_hash', 'otp_token', 'smtp_pass'): r.pop(k, None)
+    data['table_counts'] = {t: (len(v) if isinstance(v, list) else 0) for t, v in data['tables'].items()}
     payload=json.dumps(data, ensure_ascii=False, indent=2)
     fname=f"sky_backup_{data['scope']}_{datetime.now().strftime('%Y%m%d_%H%M')}.json"
     try:
@@ -4692,8 +4690,8 @@ def import_multi():
     fee_structure_rows = [clean_row(r) for r in (sheets.get('student fee structure') or sheets.get('fee structure') or sheets.get('fee installments') or [])]
     fee_rows = [clean_row(r) for r in (sheets.get('student payments') or sheets.get('fee payments') or [])]
     univ_rows = [clean_row(r) for r in (sheets.get('university payments') or sheets.get('university payables') or [])]
-    associate_rows = [clean_row(r) for r in (sheets.get('associates') or sheets.get('associate incentives') or [])]
-    reference_rows = [clean_row(r) for r in (sheets.get('references') or sheets.get('reference incentives') or [])]
+    associate_rows = [clean_row(r) for r in (sheets.get('associates') or sheets.get('associate incentives') or sheets.get('university mediators') or sheets.get('mediator commission') or sheets.get('mediators') or [])]
+    reference_rows = [clean_row(r) for r in (sheets.get('references') or sheets.get('reference incentives') or sheets.get('admission providers') or sheets.get('provider commission') or sheets.get('providers') or [])]
 
     ensure_student_import_columns()
     active_sess = get_active_session()
@@ -4938,7 +4936,7 @@ def import_multi():
 
         for idx, raw in enumerate(associate_rows, start=2):
             try:
-                name = first_val(raw,'Associate Name','Name')
+                name = first_val(raw,'Associate Name','Mediator Name','Mediator','Name')
                 decided = parse_amount(first_val(raw,'Decided Amount','Amount','Associate Amount'))
                 paid = parse_amount(first_val(raw,'Paid Amount','Paid'))
                 student_name = first_val(raw,'Student Name','Student')
@@ -4961,7 +4959,7 @@ def import_multi():
 
         for idx, raw in enumerate(reference_rows, start=2):
             try:
-                name = first_val(raw,'Reference Name','Reference','Name')
+                name = first_val(raw,'Reference Name','Provider Name','Provider','Reference','Name')
                 decided = parse_amount(first_val(raw,'Decided Amount','Amount','Reference Amount'))
                 paid = parse_amount(first_val(raw,'Paid Amount','Paid'))
                 student_name = first_val(raw,'Student Name','Student')
@@ -4982,6 +4980,8 @@ def import_multi():
                 get_db().rollback()
                 errors.append({'sheet':'References','row':idx,'error':str(ex)[:180]})
 
+        if sys.modules.get('khata'):
+            sys.modules['khata'].import_extra(tid, uid, sheets, stats, errors)
         get_db().commit()
     except Exception as ex:
         get_db().rollback()
