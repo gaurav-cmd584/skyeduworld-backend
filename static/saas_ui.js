@@ -812,6 +812,27 @@ window.addCommissionFor=function(id){
   var pre=incTab==='associate'?'ma':'mr';setTimeout(function(){if($(pre+'-name'))$(pre+'-name').value=p.name||'';if($(pre+'-phone'))$(pre+'-phone').value=p.phone||'';if($(pre+'-email'))$(pre+'-email').value=p.email||'';var s=$(pre+'-s');if(s)s.focus();},50);
 };
 
+/* ------------------------------------------------------------------ multi import: new sheets and names */
+(function(){
+  if(typeof MULTI_IMPORT_SHEETS==='undefined')return;
+  var S=MULTI_IMPORT_SHEETS,old={a:S['Associates'],r:S['References']};
+  delete S['Associates'];delete S['References'];
+  S['University Mediators']={headers:['Mediator Name *','Phone','Student Name','Work Done','Decided Amount *','Paid Amount','Payment Date','Payment Mode','UTR','Remarks'],example:['Preetam','9999999999','Bansude Rahul','Admission','25000','10000','2026-05-20','Online','','Part paid']};
+  S['Admission Providers']={headers:['Provider Name *','Phone','Student Name','University','Decided Amount *','Paid Amount','Payment Date','Payment Mode','UTR','Remarks'],example:['Ravi Agent','9999999998','Bansude Rahul','Sikkim Alpine University','15000','5000','2026-05-20','Online','','Part paid']};
+  S['Parties']={headers:['Kind *','Name *','Phone','Email','Universities','Opening Balance','Notes'],example:['Mediator','Preetam','9999999999','preetam@example.com','Sikkim Alpine University','0','University side']};
+  S['Expenses']={headers:['Date','Category *','Amount *','Paid To','Payment Mode','Remarks'],example:['2026-05-01','Office Rent','15000','Landlord','Bank Transfer','May rent']};
+  S['Document Register']={headers:['Student ID','Student Name *','Mobile','Direction *','Document Type *','Copy','Received Date','Received From','Sent Date','Sent To','Sent Via','Returned Date','Ref No','Remarks'],example:['317','Bansude Rahul','','To University','10th Marksheet','Original','2026-05-12','Student','2026-05-15','University office','Courier','','','']};
+  S['Leads']={headers:['Name *','Mobile','Email','Course','University','Source','Status','Follow-up Date','Remarks'],example:['Amit Kumar','9876543210','','PhD','Sikkim Alpine University','Walk-in','New','2026-05-25','Interested in Physics']};
+  window._sxOldSheets=old;
+})();
+// accept workbooks that still use the old sheet names "Associates" / "References"
+var _pam=parseAndPreviewMulti;
+parseAndPreviewMulti=function(wb){
+  var map={'Associates':'University Mediators','References':'Admission Providers','Associate Incentives':'University Mediators','Reference Incentives':'Admission Providers'};
+  Object.keys(map).forEach(function(o){if(wb.Sheets[o]&&!wb.Sheets[map[o]]){wb.Sheets[map[o]]=wb.Sheets[o];if(wb.SheetNames.indexOf(map[o])===-1)wb.SheetNames.push(map[o]);}});
+  return _pam.apply(this,arguments);
+};
+
 /* ------------------------------------------------------------------ start */
 function start(){wireLogin();wireForgot();buildCalendar();buildAnnouncements();wireDup();var b=document.querySelector('.l-logo h1');}
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start);else start();
