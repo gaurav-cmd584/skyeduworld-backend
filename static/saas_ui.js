@@ -1065,8 +1065,32 @@ openUpayPayments=async function(pid){
     if(e.paid_to==='Third Party')extra+='<div style="color:var(--gold,#B45309);font-weight:600">Paid to third-party account: '+escH(e.paid_to_name||'')+'</div>';
     if(e.proof_url)extra+='<a class="btn btn-g btn-sm" style="margin-top:3px" target="_blank" href="'+e.proof_url+'">&#128206; Screenshot'+(e.proof_from_fee?' (from student payment)':'')+'</a>';
     else if(canManage)extra+='<label class="btn btn-g btn-sm" style="margin-top:3px;cursor:pointer">&#128206; Attach<input type="file" accept=".jpg,.jpeg,.png,.webp,.pdf" style="display:none" onchange="attachUnivProof('+e.id+',this.files[0])"></label>';
-    if(extra)cell.insertAdjacentHTML('beforeend',extra);});
+    if(extra)cell.insertAdjacentHTML('beforeend',extra);
+    var last=tr.children[tr.children.length-1];if(canManage&&last)last.insertAdjacentHTML('afterbegin','<button class="btn btn-g btn-sm" style="margin-right:4px" onclick="editUnivEntry('+e.id+')">Edit</button>');
+    if(last)last.style.whiteSpace='nowrap';});
+  window._uppRows=d.payments||[];
   return r;
+};
+window.editUnivEntry=function(eid){
+  var e=(window._uppRows||[]).find(function(x){return x.id===eid;});if(!e)return;
+  var linked=!!(e.fee_payment_id||e.party_payment_id),third=e.paid_to==='Third Party';
+  modal('m-upe','Edit University Payment',
+    (linked?'<div class="sx-banner sx-blue" style="font-weight:500">'+(e.fee_payment_id?'This entry comes from the student’s fee payment. Change the amount from the student’s Fee Ledger.':'This entry is part of a bulk payment in Party Khata. Change the amount there.')+'</div>':'')+
+    '<div class="form-grid" style="padding:0"><div class="fg"><label class="fl">Amount *</label><input class="fi" type="number" id="ue-amt" value="'+(e.amount||'')+'"'+(linked?' readonly style="background:var(--slate-lt)"':'')+'></div>'+
+    '<div class="fg"><label class="fl">Date</label><input class="fi" type="date" id="ue-date" value="'+d10(e.pay_date)+'"></div>'+
+    '<div class="fg"><label class="fl">Mode</label><select class="fs" id="ue-mode"'+(linked?' disabled':'')+'>'+['Cash','UPI','Bank Transfer','Cheque','NEFT','RTGS','IMPS','Online'].concat(e.pay_mode&&['Cash','UPI','Bank Transfer','Cheque','NEFT','RTGS','IMPS','Online'].indexOf(e.pay_mode)===-1?[e.pay_mode]:[]).map(function(m){return '<option'+(m===e.pay_mode?' selected':'')+'>'+escH(m)+'</option>';}).join('')+'</select></div>'+
+    '<div class="fg"><label class="fl">Ref / UTR</label><input class="fi" id="ue-ref" value="'+escH(e.ref_no||'')+'"></div>'+
+    '<div class="fg"><label class="fl">Paid To</label><select class="fs" id="ue-to" onchange="document.getElementById(\'ue-nm-wrap\').style.display=this.value===\'Third Party\'?\'\':\'none\'"><option value="University">University account</option><option value="Third Party"'+(third?' selected':'')+'>Third-party account</option></select></div>'+
+    '<div class="fg" id="ue-nm-wrap" style="'+(third?'':'display:none')+'"><label class="fl">Account holder name</label><input class="fi" id="ue-nm" value="'+escH(e.paid_to_name||'')+'"></div>'+
+    '<div class="fg full"><label class="fl">Remarks</label><input class="fi" id="ue-rem" value="'+escH(e.remarks||'')+'"></div>'+
+    '<div class="fg full"><label class="fl">Transaction Screenshot</label>'+(e.proof_url?'<a class="btn btn-g btn-sm" target="_blank" href="'+e.proof_url+'">&#128206; View current</a> ':'')+'<input class="fi" type="file" id="ue-proof" accept=".jpg,.jpeg,.png,.webp,.pdf" style="padding:6px;margin-top:6px"></div></div>',
+    '<button class="btn btn-g" onclick="closeM(\'m-upe\')">Cancel</button><button class="btn btn-p" onclick="saveUnivEntry('+eid+')">Save</button>',560);
+};
+window.saveUnivEntry=async function(eid){
+  var r=await api('PUT','/accounts/university-payment-entries/'+eid,{amount:v('ue-amt'),pay_date:v('ue-date'),pay_mode:v('ue-mode'),ref_no:v('ue-ref'),remarks:v('ue-rem'),paid_to:v('ue-to'),paid_to_name:v('ue-nm')});
+  if(!r||!r.success)return;
+  var f=$('ue-proof').files[0];if(f){var fd=new FormData();fd.append('file',f);await apiUpload('/accounts/university-payment-entries/'+eid+'/proof',fd);}
+  closeM('m-upe');toast('Payment updated','ok');await openUpayPayments(_upayPayId);loadAccounts();
 };
 window.attachUnivProof=async function(eid,f){if(!f)return;var fd=new FormData();fd.append('file',f);if(await apiUpload('/accounts/university-payment-entries/'+eid+'/proof',fd)){toast('Screenshot attached','ok');openUpayPayments(_upayPayId);}};
 
