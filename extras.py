@@ -404,6 +404,9 @@ def student_pay_info():
     st = student_session()
     if not st:
         return jsonify({'error': 'Student login required'}), 401
+    sp_ = sys.modules.get('student_portal')
+    if sp_ and not sp_.fees_visible(st):
+        return jsonify({'error': 'Fee details are not available. Please contact your institute.', 'fees_hidden': True}), 403
     t = tenant_row(st.get('tenant_id'))
     reqs = q("SELECT id, amount, utr, pay_date, status, remarks, created_at FROM payment_requests WHERE student_id=%s ORDER BY id DESC LIMIT 20", (st['id'],))
     pays = q("SELECT receipt_no, amount, pay_date, pay_mode, fee_type FROM fee_payments WHERE student_id=%s AND COALESCE(cheque_status,'')<>'Bounced' ORDER BY pay_date DESC, id DESC LIMIT 50", (st['id'],))
@@ -422,6 +425,9 @@ def student_payment_request():
     st = student_session()
     if not st:
         return jsonify({'error': 'Student login required'}), 401
+    sp_ = sys.modules.get('student_portal')
+    if sp_ and not sp_.fees_visible(st):
+        return jsonify({'error': 'Fee details are not available. Please contact your institute.', 'fees_hidden': True}), 403
     d = request.form if request.form else (request.json or {})
     amount = core.parse_amount(d.get('amount'))
     utr = re.sub(r'\s', '', str(d.get('utr') or ''))

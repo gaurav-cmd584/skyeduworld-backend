@@ -2120,6 +2120,10 @@ def add_payment(sid):
             except Exception: pass
             extra = {'warning': f'Payment saved, but the provider/university part failed: {ex}'}
     updated = q("SELECT * FROM students WHERE id=%s", (sid,), one=True)
+    if d.get('paid_by') or d.get('payer_name'):
+        pb = d.get('paid_by') if d.get('paid_by') in ('Student', 'Parent', 'Third Party') else 'Third Party'
+        q("UPDATE fee_payments SET paid_by=%s, payer_name=%s, payer_relation=%s WHERE id=%s",
+          (pb, (d.get('payer_name') or '').strip()[:120] or None, (d.get('payer_relation') or '').strip()[:60] or None, res['payment_id']), commit=True)
     return jsonify({'success':True,**extra,'new_paid':res['new_paid'],'payment_id':res['payment_id'],'receipt_no':res['receipt_no'],
                     'pay_date':d.get('pay_date') or date.today().isoformat(),'student':serialize(updated)})
 
@@ -2176,6 +2180,29 @@ def payment_item(sid, pid):
                diff_rows(old, new_row or {}, ['amount','fee_type','pay_mode','ref_no','pay_date','remarks']))
     updated=q("SELECT * FROM students WHERE id=%s", (sid,), one=True)
     return jsonify({'success':True,'student':serialize(updated)})
+
+@app.route('/api/payments/<int:pid>/proof', methods=['GET', 'POST'])
+@login_required
+def payment_proof(pid):
+    """Transaction screenshot / proof attached to a fee payment."""
+    uid = session['user_id']; fs, fp = student_filter(uid, 's')
+    pay = q(f"SELECT fp.id, fp.tenant_id, fp.proof_path, fp.student_id FROM fee_payments fp JOIN students s ON s.id=fp.student_id WHERE fp.id=%s {fs}", [pid]+list(fp), one=True)
+    if not pay: return jsonify({'error':'Payment not found'}), 404
+    if request.method == 'GET':
+        if not pay.get('proof_path'): return jsonify({'error':'No proof attached'}), 404
+        return send_upload(pay['proof_path'])
+    if not (is_super_admin() or get_user_perms(uid).get('can_add_payment')): return jsonify({'error':'Permission denied: can_add_payment'}), 403
+    file = request.files.get('file')
+    if not file or not file.filename or not re.search(r'\.(jpe?g|png|webp|pdf)$', file.filename, re.I):
+        return jsonify({'error':'Attach a JPG, PNG, WEBP or PDF file'}), 400
+    file.seek(0, os.SEEK_END); size = file.tell(); file.seek(0)
+    if size > 5*1024*1024: return jsonify({'error':'File must be under 5 MB'}), 400
+    fname = f"payproof_{pid}_{uuid.uuid4().hex[:8]}." + file.filename.rsplit('.',1)[-1].lower()
+    path = store_upload(file, fname, pay['tenant_id'])
+    if pay.get('proof_path'): delete_upload(pay['proof_path'])
+    q("UPDATE fee_payments SET proof_path=%s WHERE id=%s", (path, pid), commit=True)
+    log_action('Upload','Payment Proof',pay['student_id'],fname)
+    return jsonify({'success':True})
 
 @app.route('/api/payments/<int:pid>/cheque-status', methods=['PUT'])
 @login_required
@@ -4472,23 +4499,62 @@ def _payable_for_user(pid):
 def university_payable_payments(pid):
     up = _payable_for_user(pid)
     if not up: return jsonify({'error': 'Record not found'}), 404
+    new_e = None
     if request.method == 'POST':
         if not has_any_perm('can_manage_accounts'): return jsonify({'error': 'Permission denied: can_manage_accounts'}), 403
         d = request.json or {}
         amt = parse_amount(d.get('amount'))
         if amt <= 0: return jsonify({'error': 'A valid amount is required'}), 400
-        q_ret("""INSERT INTO university_payment_entries (tenant_id,payable_id,student_id,amount,pay_date,pay_mode,ref_no,remarks,created_by)
-                 VALUES (%s,%s,%s,%s,COALESCE(%s::date,CURRENT_DATE),%s,%s,%s,%s) RETURNING id""",
+        paid_to = 'Third Party' if d.get('paid_to') == 'Third Party' else 'University'
+        if paid_to == 'Third Party' and not (d.get('paid_to_name') or '').strip():
+            return jsonify({'error': 'Enter the name of the account the university asked you to pay'}), 400
+        new_e = q_ret("""INSERT INTO university_payment_entries (tenant_id,payable_id,student_id,amount,pay_date,pay_mode,ref_no,remarks,created_by,paid_to,paid_to_name)
+                 VALUES (%s,%s,%s,%s,COALESCE(%s::date,CURRENT_DATE),%s,%s,%s,%s,%s,%s) RETURNING id""",
               (up['tenant_id'], pid, up.get('student_id'), amt, parse_date_value(d.get('pay_date')), d.get('pay_mode') or 'Cash',
-               d.get('ref_no'), d.get('remarks'), session['user_id']))
+               d.get('ref_no'), d.get('remarks'), session['user_id'], paid_to, (d.get('paid_to_name') or '').strip()[:120] or None))
         recompute_univ_payable(pid)
         log_action('Payment', 'University Payable', pid, f"Rs{amt}")
     elif not has_any_perm('can_view_accounts'):
         return jsonify({'error': 'Permission denied: can_view_accounts'}), 403
-    rows = q("""SELECT pe.*, u.full_name AS by_name FROM university_payment_entries pe LEFT JOIN users u ON u.id=pe.created_by
+    rows = q("""SELECT pe.*, u.full_name AS by_name, fp.proof_path AS fee_proof_path, fp.payer_name AS fee_payer_name
+                FROM university_payment_entries pe LEFT JOIN users u ON u.id=pe.created_by LEFT JOIN fee_payments fp ON fp.id=pe.fee_payment_id
                 WHERE pe.payable_id=%s ORDER BY pe.pay_date, pe.id""", (pid,))
+    out = []
+    for r in rows:
+        sr = serialize(r)
+        sr['proof_url'] = (f"/api/accounts/university-payment-entries/{r['id']}/proof" if r.get('proof_path') else
+                           (f"/api/payments/{r['fee_payment_id']}/proof" if r.get('fee_proof_path') and r.get('fee_payment_id') else None))
+        sr['proof_from_fee'] = bool(not r.get('proof_path') and r.get('fee_proof_path'))
+        sr.pop('fee_proof_path', None)
+        out.append(sr)
     fresh = q("SELECT * FROM university_payables WHERE id=%s", (pid,), one=True)
-    return jsonify({'payable': serialize(fresh), 'payments': [serialize(r) for r in rows]}), (201 if request.method == 'POST' else 200)
+    res = {'payable': serialize(fresh), 'payments': out}
+    if request.method == 'POST': res['new_id'] = new_e['id'] if new_e else None
+    return jsonify(res), (201 if request.method == 'POST' else 200)
+
+
+@app.route('/api/accounts/university-payment-entries/<int:eid>/proof', methods=['GET', 'POST'])
+@login_required
+def university_entry_proof(eid):
+    e = q("SELECT * FROM university_payment_entries WHERE id=%s", (eid,), one=True)
+    if not e or not _payable_for_user(e['payable_id']): return jsonify({'error': 'Entry not found'}), 404
+    if request.method == 'GET':
+        if e.get('proof_path'): return send_upload(e['proof_path'])
+        if e.get('fee_payment_id'):
+            fp_ = q("SELECT proof_path FROM fee_payments WHERE id=%s", (e['fee_payment_id'],), one=True)
+            if fp_ and fp_.get('proof_path'): return send_upload(fp_['proof_path'])
+        return jsonify({'error': 'No screenshot attached'}), 404
+    if not has_any_perm('can_manage_accounts'): return jsonify({'error': 'Permission denied: can_manage_accounts'}), 403
+    file = request.files.get('file')
+    if not file or not file.filename or not re.search(r'\.(jpe?g|png|webp|pdf)$', file.filename, re.I):
+        return jsonify({'error': 'Attach a JPG, PNG, WEBP or PDF file'}), 400
+    file.seek(0, os.SEEK_END); size = file.tell(); file.seek(0)
+    if size > 5*1024*1024: return jsonify({'error': 'File must be under 5 MB'}), 400
+    fname = f"univproof_{eid}_{uuid.uuid4().hex[:8]}." + file.filename.rsplit('.',1)[-1].lower()
+    path = store_upload(file, fname, e['tenant_id'])
+    if e.get('proof_path'): delete_upload(e['proof_path'])
+    q("UPDATE university_payment_entries SET proof_path=%s WHERE id=%s", (path, eid), commit=True)
+    return jsonify({'success': True})
 
 @app.route('/api/accounts/university-payment-entries/<int:eid>', methods=['DELETE'])
 @login_required

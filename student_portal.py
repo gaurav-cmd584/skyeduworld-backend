@@ -320,10 +320,28 @@ def student_public_payload(s):
     # response, so the frontend's completion check could never reach 100%
     # even after the student filled everything in — the profile status
     # never showed as complete no matter what.
-    profile = {f: s.get(f) for f in PROFILE_FIELDS}
+    profile = {f: (s.get(f).isoformat() if hasattr(s.get(f), 'isoformat') else s.get(f)) for f in PROFILE_FIELDS}
     payload['profile'] = profile
     payload.update(profile)  # also flat, for callers that read fields directly
+    payload['show_fees'] = fees_visible(s)
+    payload['is_phd'] = is_phd_course(s.get('course'))
     return payload
+
+
+def is_phd_course(course):
+    c = re.sub(r'[^a-z]', '', str(course or '').lower())
+    return c.startswith('phd') or 'doctor' in c
+
+
+def fees_visible(s):
+    """Fees are shown to a student only when the institute switches it on (for everyone, or for that student)."""
+    if s.get('show_fees') is not None:
+        return bool(s['show_fees'])
+    try:
+        t = core.q("SELECT COALESCE(student_fees_default, FALSE) AS v FROM tenants WHERE id=%s", (s.get('tenant_id'),), one=True)
+        return bool(t and t['v'])
+    except Exception:
+        core.get_db().rollback(); return False
 
 
 def student_login_required(f):
@@ -1128,13 +1146,33 @@ def student_portal_settings():
     if request.method == 'PUT':
         if not core.is_admin():
             return jsonify({'error': 'Only an Admin can change this.'}), 403
-        core.q("UPDATE tenants SET auto_portal_login=%s WHERE id=%s", (bool((request.json or {}).get('auto_portal_login')), tid), commit=True)
-    t = core.q("SELECT COALESCE(auto_portal_login, TRUE) AS auto FROM tenants WHERE id=%s", (tid,), one=True) or {'auto': True}
+        d_ = request.json or {}
+        if 'auto_portal_login' in d_:
+            core.q("UPDATE tenants SET auto_portal_login=%s WHERE id=%s", (bool(d_.get('auto_portal_login')), tid), commit=True)
+        if 'student_fees_default' in d_:
+            core.q("UPDATE tenants SET student_fees_default=%s WHERE id=%s", (bool(d_.get('student_fees_default')), tid), commit=True)
+    t = core.q("SELECT COALESCE(auto_portal_login, TRUE) AS auto, COALESCE(student_fees_default, FALSE) AS fees FROM tenants WHERE id=%s", (tid,), one=True) or {'auto': True, 'fees': False}
     c = core.q("""SELECT COUNT(*) FILTER (WHERE student_password IS NOT NULL) AS active,
                          COUNT(*) FILTER (WHERE student_password IS NULL AND LENGTH(regexp_replace(COALESCE(mobile,''),'\\D','','g'))>=10) AS pending,
                          COUNT(*) FILTER (WHERE student_password IS NULL AND LENGTH(regexp_replace(COALESCE(mobile,''),'\\D','','g'))<10) AS no_mobile
                   FROM students WHERE tenant_id=%s""", (tid,), one=True)
-    return jsonify({'auto_portal_login': bool(t['auto']), 'active': c['active'], 'pending': c['pending'], 'no_mobile': c['no_mobile']})
+    return jsonify({'auto_portal_login': bool(t['auto']), 'student_fees_default': bool(t['fees']), 'active': c['active'], 'pending': c['pending'], 'no_mobile': c['no_mobile']})
+
+
+@student_bp.route('/api/students/<int:sid>/portal-fees', methods=['GET', 'PUT'])
+@core.login_required
+def student_portal_fees(sid):
+    """Show / hide the Fees section in one student's portal. show_fees: true, false or null (= institute setting)."""
+    st = _portal_student(sid)
+    if not st:
+        return jsonify({'error': 'Student not found'}), 404
+    if request.method == 'PUT':
+        if not (core.is_admin() or core.get_user_perms(session['user_id']).get('can_edit_student')):
+            return jsonify({'error': 'You do not have permission for this action.'}), 403
+        v = (request.json or {}).get('show_fees')
+        core.q("UPDATE students SET show_fees=%s WHERE id=%s", (None if v is None else bool(v), sid), commit=True)
+    row = core.q("SELECT id, tenant_id, show_fees FROM students WHERE id=%s", (sid,), one=True)
+    return jsonify({'show_fees': row['show_fees'], 'effective': fees_visible(row)})
 
 
 @student_bp.route('/api/student-portal/activate-all', methods=['POST'])
