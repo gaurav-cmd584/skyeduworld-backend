@@ -493,20 +493,28 @@ def public_student_login():
     if not candidates and client_code and not core.q("SELECT 1 FROM tenants WHERE LOWER(client_code)=LOWER(%s)", (client_code,), one=True):
         return jsonify({'error': 'Institute code not found. Clear the code and try again.', 'bad_client_code': True}), 401
     if not candidates:
+        exists = core.q("""SELECT 1 FROM students s WHERE ((%s <> '' AND RIGHT(regexp_replace(COALESCE(s.mobile,''),'\\D','','g'),10)=RIGHT(%s,10))
+                              OR LOWER(s.email)=LOWER(%s)) LIMIT 1""", (digits, digits, identifier), one=True)
+        if exists:
+            return jsonify({'error': 'Your portal login has not been activated yet. Please ask your institute to activate it (Student › Portal Login).',
+                            'not_activated': True}), 401
         return jsonify({'error': 'No account found with this phone number or email. Please register first.'}), 401
 
     now = datetime.now()
     unlocked = [c for c in candidates if not (c.get('student_locked_until') and c['student_locked_until'] > now)]
     if not unlocked:
         return jsonify({'error': f'Too many wrong attempts. The account is locked for {STUDENT_LOCK_MINUTES} minutes.'}), 403
-    matches = [c for c in unlocked if core.verify_pw(c['student_password'], password)]
+    pw_digits = re.sub(r'\D', '', password)
+    alt = pw_digits[-10:] if (len(pw_digits) >= 10 and re.fullmatch(r'[\d\s+\-]+', password)) else None
+    matches = [c for c in unlocked if core.verify_pw(c['student_password'], password)
+               or (alt and c.get('student_must_change_password') and core.verify_pw(c['student_password'], alt))]
     if not matches:
         for c in unlocked:
             fails = int(c.get('student_failed_logins') or 0) + 1
             lock = now + timedelta(minutes=STUDENT_LOCK_MINUTES) if fails >= STUDENT_MAX_FAILED else None
             core.q("UPDATE students SET student_failed_logins=%s, student_locked_until=%s WHERE id=%s",
                    (0 if lock else fails, lock, c['id']), commit=True)
-        return jsonify({'error': 'Wrong password. If you have not changed it yet, your password is your registered phone number. Forgot it? Ask your institute to reset it.'}), 401
+        return jsonify({'error': 'Wrong password. If you have not changed it yet, your temporary password is your 10-digit mobile number. Forgot it? Ask your institute to reset it.'}), 401
     if len(matches) > 1:
         # Same phone/email registered with more than one institute.
         return jsonify({'error': 'This phone/email is registered with more than one institute. Please enter the Institute Code.',
@@ -1095,6 +1103,52 @@ def unassigned_candidates():
 def _portal_student(sid):
     fs, fp = core.student_filter(session['user_id'])
     return core.q(f"SELECT id, name, mobile, email, tenant_id, student_password FROM students WHERE id=%s {fs}", [sid] + list(fp), one=True)
+
+
+def auto_portal_login(sid):
+    """Give a staff-added student a portal login straight away (temporary password = 10-digit mobile, must change)."""
+    try:
+        st = core.q("""SELECT s.id, s.mobile, s.student_password, s.status, COALESCE(t.auto_portal_login, TRUE) AS auto
+                       FROM students s LEFT JOIN tenants t ON t.id=s.tenant_id WHERE s.id=%s""", (sid,), one=True)
+        if not st or not st['auto'] or st.get('student_password'):
+            return False
+        mob = re.sub(r'\D', '', st.get('mobile') or '')[-10:]
+        if len(mob) != 10:
+            return False
+        core.q("UPDATE students SET student_password=%s, student_must_change_password=TRUE WHERE id=%s", (core.hash_pw(mob), sid), commit=True)
+        return True
+    except Exception as ex:
+        core.get_db().rollback(); print('auto portal login skipped:', ex); return False
+
+
+@student_bp.route('/api/student-portal/settings', methods=['GET', 'PUT'])
+@core.login_required
+def student_portal_settings():
+    tid = core.current_tenant_id()
+    if request.method == 'PUT':
+        if not core.is_admin():
+            return jsonify({'error': 'Only an Admin can change this.'}), 403
+        core.q("UPDATE tenants SET auto_portal_login=%s WHERE id=%s", (bool((request.json or {}).get('auto_portal_login')), tid), commit=True)
+    t = core.q("SELECT COALESCE(auto_portal_login, TRUE) AS auto FROM tenants WHERE id=%s", (tid,), one=True) or {'auto': True}
+    c = core.q("""SELECT COUNT(*) FILTER (WHERE student_password IS NOT NULL) AS active,
+                         COUNT(*) FILTER (WHERE student_password IS NULL AND LENGTH(regexp_replace(COALESCE(mobile,''),'\\D','','g'))>=10) AS pending,
+                         COUNT(*) FILTER (WHERE student_password IS NULL AND LENGTH(regexp_replace(COALESCE(mobile,''),'\\D','','g'))<10) AS no_mobile
+                  FROM students WHERE tenant_id=%s""", (tid,), one=True)
+    return jsonify({'auto_portal_login': bool(t['auto']), 'active': c['active'], 'pending': c['pending'], 'no_mobile': c['no_mobile']})
+
+
+@student_bp.route('/api/student-portal/activate-all', methods=['POST'])
+@core.login_required
+def student_portal_activate_all():
+    if not core.is_admin():
+        return jsonify({'error': 'Only an Admin can do this.'}), 403
+    tid = core.current_tenant_id(); n = 0
+    for r in core.q("SELECT id, mobile FROM students WHERE tenant_id=%s AND student_password IS NULL", (tid,)):
+        mob = re.sub(r'\D', '', r.get('mobile') or '')[-10:]
+        if len(mob) == 10:
+            core.q("UPDATE students SET student_password=%s, student_must_change_password=TRUE WHERE id=%s", (core.hash_pw(mob), r['id']), commit=True); n += 1
+    core.log_action('Edit', 'Student', None, f'Portal login activated for {n} students')
+    return jsonify({'success': True, 'activated': n})
 
 
 @student_bp.route('/api/students/<int:sid>/portal-access', methods=['GET', 'POST'])

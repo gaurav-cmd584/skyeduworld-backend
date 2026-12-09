@@ -1877,6 +1877,8 @@ def add_student():
     log_action('Add','Student',row['id'] if row else None, d.get('name'))
     if row: row = q('SELECT * FROM students WHERE id=%s', (row['id'],), one=True)
     out = serialize(row); out['warnings'] = warnings
+    sp_ = sys.modules.get('student_portal')
+    if sp_ and out.get('id') and not partial: sp_.auto_portal_login(out['id'])
     return jsonify(out), 201
 
 @app.route('/api/students/<int:sid>', methods=['GET'])
@@ -2372,6 +2374,8 @@ def add_followup(sid):
     if not q(f"SELECT id FROM students s WHERE s.id=%s {fs}", [sid]+list(fp), one=True): return jsonify({'error':'Not found or access denied'}), 404
     row = q_ret("INSERT INTO follow_ups (tenant_id,created_by,student_id,note,follow_type,next_date) VALUES (%s,%s,%s,%s,%s,%s) RETURNING *",
                 (current_tenant_id(),session['user_id'],sid,d.get('note'),d.get('follow_type','Call'),d.get('next_date') or None))
+    sp_ = sys.modules.get('student_portal')
+    if sp_ and (row.get('status') or '') != 'Draft': sp_.auto_portal_login(sid)
     return jsonify(serialize(row)), 201
 
 @app.route('/api/followups/upcoming')

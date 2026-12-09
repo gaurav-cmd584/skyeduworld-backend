@@ -74,6 +74,7 @@ def ensure_schema():
         "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS idle_timeout_min INTEGER DEFAULT 0",
         "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS closure_requested_at TIMESTAMP",
         "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS closure_reason TEXT",
+        "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS auto_portal_login BOOLEAN DEFAULT TRUE",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS twofa_enabled BOOLEAN DEFAULT FALSE",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS otp_hash TEXT",
