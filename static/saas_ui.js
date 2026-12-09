@@ -1094,6 +1094,30 @@ window.saveUnivEntry=async function(eid){
 };
 window.attachUnivProof=async function(eid,f){if(!f)return;var fd=new FormData();fd.append('file',f);if(await apiUpload('/accounts/university-payment-entries/'+eid+'/proof',fd)){toast('Screenshot attached','ok');openUpayPayments(_upayPayId);}};
 
+/* ------------------------------------------------------------------ documents step: show files already uploaded */
+async function showUploadedDocs(sid){
+  var box=$('sx-doc-uploaded');
+  document.querySelectorAll('#td .sx-doc-have').forEach(function(x){x.remove();});
+  if(!sid){if(box)box.innerHTML='';return;}
+  var docs=await api('GET','/documents?student_id='+sid)||[];if(!Array.isArray(docs))docs=[];
+  docs=docs.filter(function(d){return d.file_path;});
+  var used={};
+  document.querySelectorAll('#td .doc-row').forEach(function(row){var c=row.querySelector('input[data-doc]');if(!c)return;var name=(c.getAttribute('data-doc')||'').trim().toLowerCase();
+    var mine=docs.filter(function(d){return (d.doc_type||'').trim().toLowerCase()===name;});if(!mine.length)return;
+    mine.forEach(function(d){used[d.id]=1;});c.checked=true;
+    var i=(c.id||'').replace('dc-',''),note=$('doc-note-'+i)||row;if(note.id&&/No file selected/.test(note.textContent))note.textContent='Already uploaded';
+    note.insertAdjacentHTML('afterend','<div class="sx-doc-have" style="margin-top:4px;font-size:12px">'+mine.map(function(d){return '<span class="tag tgr" style="margin-right:6px">&#10003; Uploaded '+escH(String(d.issue_date||d.created_at||'').slice(0,10))+'</span><a href="'+(d.file_url||('/uploads/'+d.file_path))+'" target="_blank" style="color:var(--sky);font-weight:700;margin-right:10px">View</a>'+(perm('can_delete_document')||isAdm()?'<a href="#" onclick="delUploadedDoc('+d.id+','+sid+');return false" style="color:var(--rose);margin-right:10px">Delete</a>':'');}).join('<br>')+'<span class="cm">Choose a file again to add a newer copy.</span></div>');
+  });
+  var others=docs.filter(function(d){return !used[d.id];});
+  if(!box){var grid=document.querySelector('#td .doc-grid');if(!grid)return;box=el('<div id="sx-doc-uploaded" style="margin-top:14px"></div>');grid.parentNode.appendChild(box);}
+  box.innerHTML=others.length?'<div style="font-weight:700;font-size:13px;margin-bottom:6px">Other uploaded documents</div>'+others.map(function(d){return '<div class="sx-step"><span>&#128196; <b>'+escH(d.doc_type||'Document')+'</b> <span class="cm">'+escH(String(d.issue_date||'').slice(0,10))+'</span></span><a class="btn btn-g btn-sm" style="margin-left:auto" target="_blank" href="'+(d.file_url||('/uploads/'+d.file_path))+'">View</a></div>';}).join(''):'';
+  if(typeof applyCourseRules==='function')applyCourseRules();
+}
+window.delUploadedDoc=async function(id,sid){if(!confirm('Delete this uploaded document?'))return;var r=await api('DELETE','/documents/'+id);if(r&&!r.error){toast('Document deleted','ok');showUploadedDocs(sid);}};
+var _es4=editStudent;editStudent=async function(id){var r=await _es4.apply(this,arguments);showUploadedDocs(id);return r;};
+var _rf4=resetForm;resetForm=function(){var r=_rf4.apply(this,arguments);showUploadedDocs(null);return r;};
+var _usdf2=uploadStudentDocFiles;uploadStudentDocFiles=async function(sid){var r=await _usdf2.apply(this,arguments);for(var i=1;i<=10;i++){var f_=$('doc-file-'+i);if(f_&&f_.files&&f_.files.length)f_.value='';}if(sid)setTimeout(function(){showUploadedDocs(sid);},300);return r;};
+
 /* ------------------------------------------------------------------ start */
 function start(){wireLogin();wireForgot();univDupButton();payerFields('qf');payerFields('fr');receiptToggle();buildCalendar();buildAnnouncements();wireDup();var b=document.querySelector('.l-logo h1');}
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start);else start();
