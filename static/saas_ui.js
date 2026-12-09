@@ -910,6 +910,23 @@ window.addUnivName=async function(i){var x=window._uvd.unknown[i];var r=await _a
     if(u&&u.name!==x.name)await api('POST','/universities/merge',{target_id:u.id,names:[x.name]});toast('Added to the list','ok');openUnivDuplicates();}};
 async function afterUnivChange(){try{await loadUniversities();}catch(e){}try{allStudents=await api('GET','/students')||allStudents;populateDropdowns();}catch(e){}if(typeof renderUniversities==='function')try{renderUniversities();}catch(e){}}
 
+/* ------------------------------------------------------------------ student portal logins (settings) */
+var _ls3=loadSettings;
+loadSettings=async function(){
+  var r=await _ls3.apply(this,arguments);
+  var c=$('sx-link-card');if(!c||c.style.display==='none')return r;
+  var box=$('sx-sp-login');if(!box){box=el('<div id="sx-sp-login" style="border-top:1px solid var(--bd);padding:14px 18px"></div>');c.appendChild(box);}
+  var st=await api('GET','/student-portal/settings');if(!st)return r;
+  box.innerHTML='<div style="font-weight:700;font-size:13px;margin-bottom:6px">Student logins</div>'+
+    '<label class="chk"><input type="checkbox" id="sp-auto" '+(st.auto_portal_login?'checked':'')+' onchange="saveSpAuto()"> Create a portal login automatically when you add a student <span class="tip" data-tip="Login ID = mobile number, temporary password = the same 10-digit mobile number. The student must set a new password at first sign-in.">i</span></label>'+
+    '<div class="sx-grid" style="margin:10px 0"><div><div class="sx-k">Login active</div><div class="sx-v">'+st.active+'</div></div><div><div class="sx-k">Not activated</div><div class="sx-v">'+st.pending+'</div></div><div><div class="sx-k">No mobile number</div><div class="sx-v">'+st.no_mobile+'</div></div></div>'+
+    (st.pending?'<button class="btn btn-p btn-sm" onclick="spActivateAll('+st.pending+')">Activate login for '+st.pending+' student(s)</button> ':'')+'<span class="cm">For one student, open the student and press Portal Login.</span>';
+  return r;
+};
+window.saveSpAuto=async function(){var r=await api('PUT','/student-portal/settings',{auto_portal_login:$('sp-auto').checked});if(r)toast('Saved','ok');};
+window.spActivateAll=async function(n){if(!confirm('Activate the Student Portal login for '+n+' student(s)?\n\nLogin ID: their mobile number\nTemporary password: the same 10-digit mobile number\nThey will be asked to set a new password at first sign-in.'))return;
+  var r=await api('POST','/student-portal/activate-all',{});if(r&&r.success){toast(r.activated+' login(s) activated','ok');loadSettings();}};
+
 /* ------------------------------------------------------------------ start */
 function start(){wireLogin();wireForgot();univDupButton();buildCalendar();buildAnnouncements();wireDup();var b=document.querySelector('.l-logo h1');}
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start);else start();
