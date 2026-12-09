@@ -833,7 +833,84 @@ parseAndPreviewMulti=function(wb){
   return _pam.apply(this,arguments);
 };
 
+/* ------------------------------------------------------------------ student form: photo, student no., keep saved values in dropdowns */
+var _pendingPhoto=null;
+function photoPreview(src){var b=$('sx-photo-prev');if(!b)return;b.innerHTML=src?'<img src="'+src+'" style="width:100%;height:100%;object-fit:cover">':'&#128100;';}
+window.sxPickPhoto=async function(file){
+  if(!file)return;if(file.size>5*1024*1024){toast('Photo must be under 5 MB','er');return;}
+  if(!/\.(jpe?g|png|webp)$/i.test(file.name)){toast('Use a JPG, PNG or WEBP photo','er');return;}
+  var url=URL.createObjectURL(file);photoPreview(url);
+  if(editingId){var fd=new FormData();fd.append('photo',file);var r=await apiUpload('/students/'+editingId+'/photo',fd);if(r){$('sx-photo-note').textContent='Saved';toast('Photo uploaded','ok');}}
+  else{_pendingPhoto=file;$('sx-photo-note').textContent='Will be saved with the student';}
+  $('sx-photo-file').value='';
+};
+var _usdf=uploadStudentDocFiles;
+uploadStudentDocFiles=async function(sid){
+  var r=await _usdf.apply(this,arguments);
+  if(_pendingPhoto&&sid){var f=_pendingPhoto;_pendingPhoto=null;var fd=new FormData();fd.append('photo',f);if(await apiUpload('/students/'+sid+'/photo',fd))$('sx-photo-note').textContent='Saved';}
+  var s=(allStudents||[]).find(function(x){return x.id===sid;});
+  return r;
+};
+function ensureOption(id,val){
+  var sel=$(id);if(!sel||!val)return;if(sel.value===String(val))return;
+  var low=String(val).trim().toLowerCase(),opt=[].find.call(sel.options,function(o){return o.value.trim().toLowerCase()===low||o.textContent.trim().toLowerCase()===low;});
+  if(opt){sel.value=opt.value;return;}
+  var o=document.createElement('option');o.value=val;o.textContent=val+' (not in master list)';sel.appendChild(o);sel.value=val;
+}
+var _es2=editStudent;
+editStudent=async function(id){
+  var r=await _es2.apply(this,arguments);
+  var s=await api('GET','/students/'+id);if(!s||s.error)return r;
+  ensureOption('f-univ',s.university);
+  if(typeof populateGuideSelect==='function'){populateGuideSelect();if(s.guide&&$('f-guide'))$('f-guide').value=s.guide.id;}
+  ensureOption('f-course',s.course);ensureOption('f-subject',s.subject);ensureOption('f-batch',s.batch);
+  _pendingPhoto=null;photoPreview(s.photo_path?'/uploads/'+s.photo_path:null);if($('sx-photo-note'))$('sx-photo-note').textContent='';
+  if($('sx-stu-code'))$('sx-stu-code').textContent=s.student_code||('#'+s.id);
+  if($('pg-title'))$('pg-title').textContent='Edit Student';
+  return r;
+};
+var _rf2=resetForm;resetForm=function(){var r=_rf2.apply(this,arguments);_pendingPhoto=null;photoPreview(null);if($('sx-photo-note'))$('sx-photo-note').textContent='';if($('sx-stu-code'))$('sx-stu-code').textContent='Generated on save';return r;};
+
+/* ------------------------------------------------------------------ universities: duplicate check, merge, loose names */
+var _apiUv=api;
+api=async function(method,path,body){
+  if(method==='POST'&&path==='/universities'&&body&&!body.force){
+    var r=await fetch('/api/universities',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrfToken||''},credentials:'same-origin',body:JSON.stringify(body)});
+    var d=await r.json().catch(function(){return {};});
+    if(r.ok)return d;
+    if(r.status===409&&d.need_confirm){
+      if(!confirm('A similar university is already in your list:\n\n'+d.similar.join('\n')+'\n\nIs "'+body.name+'" a different university? Press OK to add it anyway, or Cancel to use the existing one.'))return null;
+      body=Object.assign({},body,{force:true});return _apiUv.call(this,'POST','/universities',body);
+    }
+    toast(d.error||'Could not add the university','er');return null;
+  }
+  return _apiUv.apply(this,arguments);
+};
+function univDupButton(){var v_=$('view-universities');if(!v_||$('univ-dup-btn'))return;var hd=v_.querySelector('.card-hd');if(!hd)return;var add=hd.querySelector('.btn-p');
+  var wrap=el('<div class="card-acts"></div>');hd.appendChild(wrap);wrap.appendChild(el('<button class="btn btn-g btn-sm" id="univ-dup-btn" onclick="openUnivDuplicates()" title="Find the same university entered with different spellings and merge them">Find duplicates</button>'));if(add)wrap.appendChild(add);}
+window.openUnivDuplicates=async function(){
+  var d=await api('GET','/universities/duplicates');if(!d)return;window._uvd=d;
+  var opts=function(sel){return (d.universities||[]).map(function(u){return '<option value="'+u.id+'"'+(u.name===sel?' selected':'')+'>'+escH(u.name)+'</option>';}).join('');};
+  var g=(d.groups||[]).map(function(grp,gi){return '<div class="sx-step" style="display:block"><div style="font-weight:700;margin-bottom:6px">Looks like the same university</div>'+grp.map(function(u,i){return '<label class="chk" style="display:flex;gap:8px"><input type="radio" name="uvg'+gi+'" value="'+u.id+'" '+(i===0?'checked':'')+'> Keep <b>'+escH(u.name)+'</b> <span class="cm">'+u.students+' student(s)</span></label>';}).join('')+'<div style="text-align:right;margin-top:6px"><button class="btn btn-p btn-sm" onclick="mergeUnivGroup('+gi+')">Merge into the ticked one</button></div></div>';}).join('')||'<div class="cm" style="padding:6px 0 12px">No duplicate universities in your list.</div>';
+  var u=(d.unknown||[]).map(function(x,i){return '<tr><td class="cp">'+escH(x.name)+'</td><td class="cmo">'+x.students+'</td><td><select class="fs" id="uvu-'+i+'" style="min-width:220px"><option value="">Choose university…</option>'+opts(x.suggest)+'</select></td><td style="white-space:nowrap"><button class="btn btn-p btn-sm" onclick="mapUnivName('+i+')">Apply</button> <button class="btn btn-g btn-sm" onclick="addUnivName('+i+')" title="It is a new university: add it to the list">Add to list</button></td></tr>';}).join('');
+  modal('m-uvdup','University names: duplicates and spellings','<div style="font-weight:700;font-size:13px;margin-bottom:8px">Duplicates in the University list</div>'+g+
+    '<div style="font-weight:700;font-size:13px;margin:14px 0 4px">Names on students that are not in the list</div><div class="cm" style="margin-bottom:8px">Pick the right university and press Apply. All students, fees, documents and commissions with that spelling move to it.</div>'+
+    (u?'<div class="tw"><table><thead><tr><th>Name on records</th><th>Students</th><th>Correct university</th><th></th></tr></thead><tbody>'+u+'</tbody></table></div>':'<div class="cm">All students use names from the list.</div>'),
+    '<button class="btn btn-g" onclick="closeM(\'m-uvdup\')">Close</button>',760);
+};
+window.mergeUnivGroup=async function(gi){var grp=window._uvd.groups[gi];var keep=+(document.querySelector('input[name="uvg'+gi+'"]:checked')||{}).value;
+  var others=grp.filter(function(u){return u.id!==keep;});var kn=(grp.find(function(u){return u.id===keep;})||{}).name;
+  if(!confirm('Merge '+others.map(function(u){return '"'+u.name+'"';}).join(', ')+' into "'+kn+'"?\n\nStudents, fees, guides, documents and commissions move to "'+kn+'" and the other names are removed from the list.'))return;
+  var r=await api('POST','/universities/merge',{target_id:keep,ids:others.map(function(u){return u.id;})});
+  if(r&&r.success){toast('Merged, '+r.records_updated+' records updated','ok');await afterUnivChange();openUnivDuplicates();}};
+window.mapUnivName=async function(i){var x=window._uvd.unknown[i],t=+v('uvu-'+i);if(!t){toast('Choose the university','er');return;}
+  var r=await api('POST','/universities/merge',{target_id:t,names:[x.name]});if(r&&r.success){toast(r.records_updated+' records now use "'+r.kept+'"','ok');await afterUnivChange();openUnivDuplicates();}};
+window.addUnivName=async function(i){var x=window._uvd.unknown[i];var r=await _apiUv.call(this,'POST','/universities',{name:x.name,force:true});
+  if(r){await afterUnivChange();var u=(allUnivs||[]).find(function(z){return z.name.trim().toLowerCase()===x.name.trim().toLowerCase();});
+    if(u&&u.name!==x.name)await api('POST','/universities/merge',{target_id:u.id,names:[x.name]});toast('Added to the list','ok');openUnivDuplicates();}};
+async function afterUnivChange(){try{await loadUniversities();}catch(e){}try{allStudents=await api('GET','/students')||allStudents;populateDropdowns();}catch(e){}if(typeof renderUniversities==='function')try{renderUniversities();}catch(e){}}
+
 /* ------------------------------------------------------------------ start */
-function start(){wireLogin();wireForgot();buildCalendar();buildAnnouncements();wireDup();var b=document.querySelector('.l-logo h1');}
+function start(){wireLogin();wireForgot();univDupButton();buildCalendar();buildAnnouncements();wireDup();var b=document.querySelector('.l-logo h1');}
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start);else start();
 })();
