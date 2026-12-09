@@ -4556,6 +4556,29 @@ def university_entry_proof(eid):
     q("UPDATE university_payment_entries SET proof_path=%s WHERE id=%s", (path, eid), commit=True)
     return jsonify({'success': True})
 
+@app.route('/api/accounts/university-payment-entries/<int:eid>', methods=['PUT'])
+@login_required
+@require_perm('can_manage_accounts')
+def update_university_payment_entry(eid):
+    e = q("SELECT * FROM university_payment_entries WHERE id=%s", (eid,), one=True)
+    if not e or not _payable_for_user(e['payable_id']): return jsonify({'error': 'Entry not found'}), 404
+    d = request.json or {}
+    linked = e.get('fee_payment_id') or e.get('party_payment_id')
+    amt = parse_amount(d.get('amount')) if 'amount' in d else float(e['amount'] or 0)
+    if linked and abs(amt - float(e['amount'] or 0)) > 0.001:
+        return jsonify({'error': 'This amount comes from ' + ("the student's fee payment. Change it in the student's Fee Ledger." if e.get('fee_payment_id') else "a bulk payment in Party Khata. Change it there.")}), 400
+    if amt <= 0: return jsonify({'error': 'A valid amount is required'}), 400
+    paid_to = 'Third Party' if d.get('paid_to') == 'Third Party' else 'University'
+    if paid_to == 'Third Party' and not (d.get('paid_to_name') or '').strip():
+        return jsonify({'error': 'Enter the account holder name'}), 400
+    q("""UPDATE university_payment_entries SET amount=%s, pay_date=COALESCE(%s::date,pay_date), pay_mode=%s, ref_no=%s, remarks=%s, paid_to=%s, paid_to_name=%s
+         WHERE id=%s""", (amt, parse_date_value(d.get('pay_date')), e['pay_mode'] if linked else (d.get('pay_mode') or e['pay_mode']), d.get('ref_no'),
+                           d.get('remarks'), paid_to, (d.get('paid_to_name') or '').strip()[:120] or None, eid), commit=True)
+    recompute_univ_payable(e['payable_id'])
+    new = q("SELECT * FROM university_payment_entries WHERE id=%s", (eid,), one=True)
+    log_action('Edit', 'University Payment', e['payable_id'], f"Rs{amt}", diff_rows(e, new, ['amount','pay_date','pay_mode','ref_no','remarks','paid_to','paid_to_name']))
+    return jsonify({'success': True})
+
 @app.route('/api/accounts/university-payment-entries/<int:eid>', methods=['DELETE'])
 @login_required
 @require_perm('can_manage_accounts')
