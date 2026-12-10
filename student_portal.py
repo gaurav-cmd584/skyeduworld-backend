@@ -627,6 +627,16 @@ def student_me():
         try: core.get_db().rollback()
         except Exception: pass
     payload['guide'] = guide or {}
+    # optional: documents still awaited from the university
+    try:
+        t = core.q("SELECT COALESCE(student_doc_pendency,FALSE) AS v FROM tenants WHERE id=%s", (s['tenant_id'],), one=True)
+        kh = sys.modules.get('khata')
+        if t and t['v'] and kh:
+            pr = kh.compute_pendency(s['tenant_id'], [s['id']])
+            payload['doc_pendency'] = {'soft': pr[0]['soft'], 'hard': pr[0]['hard']} if pr else {'soft': [], 'hard': []}
+    except Exception:
+        try: core.get_db().rollback()
+        except Exception: pass
     return jsonify(payload)
 
 

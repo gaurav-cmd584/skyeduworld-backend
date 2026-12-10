@@ -1153,6 +1153,7 @@ PARTNER_PERMS = [
     ('view_photos', 'See student photos', True),
     ('university_documents', 'See university documents and download soft copies', True),
     ('confirm_delivery', 'Confirm when they hand a hard copy to the student', True),
+    ('view_pendency', 'See pending university documents (soft copy and hard copy)', True),
     ('view_phd_topics', 'See Ph.D research topics of their students', False),
 ]
 
@@ -1443,3 +1444,25 @@ def partner_document_delivered(did):
     except Exception:
         core.get_db().rollback()
     return jsonify({'success': True})
+
+
+
+@extras_bp.route('/api/partner/doc-pendency')
+@partner_required
+def partner_doc_pendency():
+    p = g.partner
+    if not partner_perms(p)['view_pendency']:
+        return jsonify({'rows': [], 'totals': {'students': 0, 'soft': 0, 'hard': 0}})
+    kh = sys.modules.get('khata')
+    rows, _ = _partner_commission(p)
+    ids = [s['id'] for s in _partner_students(p, rows)]
+    pend = kh.compute_pendency(p['tenant_id'], ids) if ids else []
+    show_photo = partner_perms(p)['view_photos']
+    out = []
+    for r in pend:
+        x = {k: r[k] for k in ('student_id', 'name', 'course', 'university', 'soft', 'hard', 'required', 'adm_date')}
+        if p['kind'] == 'reference':
+            x['mediator'] = None
+        x['photo_url'] = f"/api/partner/students/{r['student_id']}/photo" if (show_photo and r.get('has_photo')) else None
+        out.append(serialize_deep(x))
+    return jsonify({'rows': out, 'totals': kh.pendency_totals(pend)})
