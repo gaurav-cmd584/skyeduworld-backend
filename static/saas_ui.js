@@ -885,7 +885,7 @@ var _st=saveTenant;saveTenant=async function(){
 
 
 /* ------------------------------------------------------------------ Partner Access: "Portal Access" tab (what each partner can see / do) */
-var PA_SHORT={view_leads:'Leads',view_pendency:'Doc Pendency',university_documents:'Univ. Documents',confirm_delivery:'Confirm Delivery',view_photos:'Photos',view_progress:'Progress',view_phd_topics:'Ph.D Topics',view_students:'Students',add_students:'Add Admissions',upload_documents:'Upload Docs',show_fees:'Student Fees',view_earnings:'Earnings',view_payments:'Payments',view_statement:'Statement',referral_link:'Referral Link',view_announcements:'Announcements'};
+var PA_SHORT={pendency_tools:'Pendency Msg & Excel',view_leads:'Leads',view_pendency:'Doc Pendency',university_documents:'Univ. Documents',confirm_delivery:'Confirm Delivery',view_photos:'Photos',view_progress:'Progress',view_phd_topics:'Ph.D Topics',view_students:'Students',add_students:'Add Admissions',upload_documents:'Upload Docs',show_fees:'Student Fees',view_earnings:'Earnings',view_payments:'Payments',view_statement:'Statement',referral_link:'Referral Link',view_announcements:'Announcements'};
 var PA={perms:[],partners:[],sel:{}};
 function paTabs(){
   var v=$('view-partners');if(!v||$('pa-tabs'))return;
