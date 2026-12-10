@@ -762,7 +762,7 @@ def _partner_students(p, comm_rows):
     sids = [r['student_id'] for r in comm_rows if r.get('student_id')]
     names = [(r['student'] or '').strip().lower() for r in comm_rows if not r.get('student_id') and r.get('student')]
     return q("""SELECT s.id, s.name, s.course, s.university, s.status, s.registration_stage, s.created_at, s.adm_date,
-                       COALESCE(s.total_fee,0) AS total_fee, COALESCE(s.paid,0) AS paid
+                       COALESCE(s.total_fee,0) AS total_fee, COALESCE(s.paid,0) AS paid, s.research_topic, s.photo_path
                 FROM students s WHERE s.tenant_id=%s AND (s.partner_id=%s
                       OR (s.referred_type=%s AND LOWER(COALESCE(s.ref_email,''))=LOWER(%s))
                       OR s.id = ANY(%s) OR LOWER(TRIM(s.name)) = ANY(%s))
@@ -1005,6 +1005,13 @@ def partner_me():
         x.pop('total_fee', None); x.pop('paid', None)
         if show_fees:
             x.update({'total_fee': fee, 'fee_paid': fpaid, 'fee_pending': max(fee - fpaid, 0)})
+        has_photo = bool(x.pop('photo_path', None))
+        if perms['view_photos'] and has_photo:
+            x['photo_url'] = f"/api/partner/students/{s['id']}/photo"
+        topic = x.pop('research_topic', None)
+        x['is_phd'] = core.is_phd_course(x.get('course'))
+        if perms['view_phd_topics'] and x['is_phd']:
+            x['research_topic'] = topic
         out_studs.append(x)
     stats = {'students': len(studs), 'admitted': sum(1 for s in studs if (s.get('status') or '') not in ('Draft', '')),
              'awaiting': sum(1 for s in studs if (s.get('status') or '') == 'Draft')}
@@ -1142,6 +1149,9 @@ PARTNER_PERMS = [
     ('view_statement', 'See their account statement', True),
     ('referral_link', 'Use a referral link and QR code', True),
     ('view_announcements', 'See announcements', True),
+    ('view_progress', "See each student's progress (stage, documents, Ph.D progress)", True),
+    ('view_photos', 'See student photos', True),
+    ('view_phd_topics', 'See Ph.D research topics of their students', False),
 ]
 
 
@@ -1236,6 +1246,8 @@ def partner_add_student():
     except Exception:
         core.get_db().rollback()
     core.notify_tenant_admins(tid_, 'New admission from partner', f"{p['name']} submitted {name} ({mobile}). Open Unregistered Students to review.", 'info')
+    if d.get('research_topic'):
+        core.save_phd_topic(row['id'], {'research_topic': d.get('research_topic'), 'topic_status': 'Proposed'})
     core.log_action('Add', 'Student', row['id'], f"Submitted by partner {p['name']}")
     return jsonify({'success': True, 'id': row['id']}), 201
 
@@ -1261,3 +1273,97 @@ def partner_student_document(sid):
          VALUES (%s,%s,%s,%s,%s,'Uploaded',CURRENT_DATE,%s,%s)""",
       (st['tenant_id'], sid, st['name'], st.get('university'), doc_type, path, f"Uploaded by partner {p['name']}"), commit=True)
     return jsonify({'success': True})
+
+
+# --------------------------------------------------------------------------- Ph.D research topics
+@extras_bp.route('/api/phd-topics')
+@core.login_required
+def phd_topics():
+    uid = session['user_id']
+    fs, fp = core.student_filter(uid, 's')
+    rows = q(f"""SELECT s.id, s.student_code, s.name, s.course, s.subject, s.branch, s.university, s.status, s.adm_date,
+                        s.research_topic, s.topic_status, s.topic_updated_at,
+                        (SELECT g.name FROM guide_students gs JOIN guides g ON g.id=gs.guide_id WHERE gs.student_id=s.id ORDER BY gs.id DESC LIMIT 1) AS guide
+                 FROM students s WHERE TRUE {fs} ORDER BY s.name""", fp)
+    return jsonify([serialize(r) for r in rows if core.is_phd_course(r.get('course'))])
+
+
+@extras_bp.route('/api/students/<int:sid>/phd-topic', methods=['PUT'])
+@core.login_required
+def update_phd_topic(sid):
+    if not core.has_any_perm('can_edit_student', 'can_add_student'):
+        return jsonify({'error': 'You do not have permission for this action.'}), 403
+    uid = session['user_id']
+    fs, fp = core.student_filter(uid, 's')
+    st = q(f"SELECT s.id, s.name, s.course FROM students s WHERE s.id=%s {fs}", [sid] + list(fp), one=True)
+    if not st:
+        return jsonify({'error': 'Not found or access denied'}), 404
+    if not core.is_phd_course(st.get('course')):
+        return jsonify({'error': 'Research topics are kept only for Ph.D students'}), 400
+    d = request.json or {}
+    core.save_phd_topic(sid, {'research_topic': d.get('research_topic') or '', 'topic_status': d.get('topic_status')})
+    core.log_action('Edit', 'PhD Topic', sid, st['name'])
+    r = q("SELECT research_topic, topic_status, topic_updated_at FROM students WHERE id=%s", (sid,), one=True)
+    return jsonify({'success': True, **serialize(r)})
+
+
+# --------------------------------------------------------------------------- partner: one student's progress
+@extras_bp.route('/api/partner/students/<int:sid>')
+@partner_required
+def partner_student_detail(sid):
+    p = g.partner
+    perms = partner_perms(p)
+    if not (perms['view_students'] and perms['view_progress']):
+        return jsonify({'error': 'Student progress is not enabled for your account.'}), 403
+    rows, _ = _partner_commission(p)
+    if sid not in {s['id'] for s in _partner_students(p, rows)}:
+        return jsonify({'error': 'Student not found'}), 404
+    s = q("SELECT * FROM students WHERE id=%s AND tenant_id=%s", (sid, p['tenant_id']), one=True)
+    phd = core.is_phd_course(s.get('course'))
+    out = {'id': s['id'], 'name': s['name'], 'student_code': s.get('student_code'), 'course': s.get('course'), 'subject': s.get('subject'),
+           'university': s.get('university'), 'status': 'Awaiting institute' if s.get('status') == 'Draft' else (s.get('status') or ''),
+           'registration_stage': s.get('registration_stage'), 'adm_date': s.get('adm_date'), 'enroll_no': s.get('enroll_no'),
+           'created_at': s.get('created_at'), 'is_phd': phd,
+           'photo_url': f"/api/partner/students/{sid}/photo" if (perms['view_photos'] and s.get('photo_path')) else None}
+    try:
+        docs = q("SELECT doc_type, status, issue_date, created_at FROM documents WHERE student_id=%s AND tenant_id=%s ORDER BY id", (sid, p['tenant_id']))
+    except Exception:
+        core.get_db().rollback(); docs = []
+    out['documents'] = [{'name': d['doc_type'], 'status': d.get('status') or 'Received', 'date': d.get('issue_date') or d.get('created_at')} for d in docs]
+    if phd:
+        try:
+            out['phd_progress'] = q("SELECT stage_order, stage_name, status, remarks, updated_at FROM student_phd_stages WHERE student_id=%s ORDER BY stage_order", (sid,))
+            out['progress_reports'] = q("SELECT report_no, status, updated_at FROM student_progress_reports WHERE student_id=%s ORDER BY report_no", (sid,))
+            gd = q("SELECT g.name FROM guide_students gs JOIN guides g ON g.id=gs.guide_id WHERE gs.student_id=%s ORDER BY gs.id DESC LIMIT 1", (sid,), one=True)
+        except Exception:
+            core.get_db().rollback(); out['phd_progress'] = []; out['progress_reports'] = []; gd = None
+        out['guide'] = gd['name'] if gd else None
+        out['extension_status'] = s.get('extension_status')
+        if perms['view_phd_topics']:
+            out['research_topic'] = s.get('research_topic')
+            out['topic_status'] = s.get('topic_status')
+    if perms['show_fees']:
+        fee, fpaid = float(s.get('total_fee') or 0), float(s.get('paid') or 0)
+        out.update({'total_fee': fee, 'fee_paid': fpaid, 'fee_pending': max(fee - fpaid, 0)})
+    return jsonify(serialize_deep(out))
+
+
+@extras_bp.route('/api/partner/students/<int:sid>/photo')
+@partner_required
+def partner_student_photo(sid):
+    p = g.partner
+    perms = partner_perms(p)
+    if not (perms['view_students'] and perms['view_photos']):
+        return jsonify({'error': 'Not allowed'}), 403
+    rows, _ = _partner_commission(p)
+    if sid not in {s['id'] for s in _partner_students(p, rows)}:
+        return jsonify({'error': 'Not found'}), 404
+    st = q("SELECT photo_path FROM students WHERE id=%s AND tenant_id=%s", (sid, p['tenant_id']), one=True)
+    if not st or not st.get('photo_path'):
+        return jsonify({'error': 'Not found'}), 404
+    resp = core.send_upload(st['photo_path'])
+    try:
+        resp.headers['Cache-Control'] = 'private, max-age=3600'
+    except Exception:
+        pass
+    return resp

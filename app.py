@@ -997,6 +997,9 @@ def init_db():
               "ALTER TABLE students ADD COLUMN IF NOT EXISTS pincode TEXT",
               "ALTER TABLE students ADD COLUMN IF NOT EXISTS branch TEXT",
               "ALTER TABLE students ADD COLUMN IF NOT EXISTS apaar_id TEXT",
+              "ALTER TABLE students ADD COLUMN IF NOT EXISTS research_topic TEXT",
+              "ALTER TABLE students ADD COLUMN IF NOT EXISTS topic_status TEXT",
+              "ALTER TABLE students ADD COLUMN IF NOT EXISTS topic_updated_at TIMESTAMP",
               "ALTER TABLE universities ADD COLUMN IF NOT EXISTS tenant_id INTEGER",
               "ALTER TABLE academic_sessions ADD COLUMN IF NOT EXISTS tenant_id INTEGER",
               "ALTER TABLE fee_types ADD COLUMN IF NOT EXISTS tenant_id INTEGER",
@@ -1867,6 +1870,7 @@ def add_student():
         conn.commit()
     if row:
         assign_student_code(row['id'])
+        save_phd_topic(row['id'], d)
         row = q('SELECT * FROM students WHERE id=%s', (row['id'],), one=True)
     warnings = []
     if row and isinstance(d.get('fee_components'), list):
@@ -1980,10 +1984,32 @@ def update_student(sid):
         refresh_student_univ_fee(sid)
     if isinstance(d.get('commissions'), dict):
         warnings += _sync_commissions(sid, d['commissions'])
+    save_phd_topic(sid, d)
     row = q('SELECT * FROM students WHERE id=%s', (sid,), one=True)
     log_action('Edit','Student',sid,row.get('name'), diff_rows(existing, row, ['name','father','mother','dob','gender','mobile','email','aadhar','address','state','district','pincode','course','branch','subject','university','batch','enroll_no','roll_no','adm_date','status','total_fee','univ_fee','apaar_id','remarks']))
     out = serialize(row); out['warnings'] = warnings
     return jsonify(out)
+
+
+TOPIC_STATUSES = ('Proposed', 'Submitted', 'Approved', 'Changed', 'Rejected')
+
+def is_phd_course(course):
+    c = re.sub(r'[^a-z]', '', str(course or '').lower())
+    return c.startswith('phd') or 'doctor' in c
+
+def save_phd_topic(sid, d):
+    """Research topic is kept only for Ph.D students."""
+    if 'research_topic' not in d and 'topic_status' not in d:
+        return
+    st = q("SELECT course, research_topic, topic_status FROM students WHERE id=%s", (sid,), one=True)
+    if not st or not is_phd_course(st.get('course')):
+        return
+    topic = re.sub(r'\s+', ' ', str(d.get('research_topic') if 'research_topic' in d else (st.get('research_topic') or ''))).strip()[:500] or None
+    status = d.get('topic_status') if 'topic_status' in d else st.get('topic_status')
+    status = status if status in TOPIC_STATUSES else (('Proposed' if topic else None) if not st.get('topic_status') else st.get('topic_status'))
+    if topic == st.get('research_topic') and status == st.get('topic_status'):
+        return
+    q("UPDATE students SET research_topic=%s, topic_status=%s, topic_updated_at=NOW() WHERE id=%s", (topic, status if topic else None, sid), commit=True)
 
 @app.route('/api/students/<int:sid>', methods=['DELETE'])
 @login_required
