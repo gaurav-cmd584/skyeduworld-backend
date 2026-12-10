@@ -48,6 +48,10 @@ table{width:100%;border-collapse:collapse;font-size:13px}th{text-align:left;font
 @media(max-width:600px){.top{flex-wrap:wrap;padding:12px 16px}.top>div{flex-basis:100%}.top .btn{padding:7px 10px;font-size:12px}.wrap{padding:14px}}
 @media(max-width:900px){.stats{grid-template-columns:repeat(2,1fr)}.ref{grid-template-columns:1fr}.qr{max-width:200px}}
 .ann-box{margin-bottom:16px}.ann{background:#EFF6FF;border:1px solid #BFDBFE;border-left:4px solid #1A6CF6;border-radius:12px;padding:12px 14px;margin-bottom:10px;font-size:13.5px;color:#0F172A}.ann b{font-size:14.5px}.ann .ad{color:#64748B;font-size:11.5px;margin-left:6px}.ann p{white-space:pre-wrap;margin:6px 0 0;line-height:1.55}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}@media(max-width:600px){.grid2{grid-template-columns:1fr}}
+select,textarea{width:100%;padding:10px 12px;border:1.5px solid var(--bd);border-radius:9px;font-size:14px;font-family:inherit;outline:none;background:#fff}
+.modal.wide{max-width:720px;max-height:90vh;overflow:auto}.docrow{display:flex;gap:10px;align-items:center;padding:8px 0;border-bottom:1px solid var(--bd);font-size:13px}.docrow span{flex:1}
+.addbar{display:flex;align-items:center;gap:12px;justify-content:space-between;flex-wrap:wrap}
 </style>
 </head>
 <body>
@@ -89,6 +93,7 @@ table{width:100%;border-collapse:collapse;font-size:13px}th{text-align:left;font
       </div>
     </div>
     <div class="ann-box" id="ann-box"></div>
+    <div class="card hidden" id="add-card"><div class="addbar"><div><h2 style="margin:0">Submit a New Admission</h2><div class="sub">Fill in the student's details and documents. The institute reviews it and confirms the admission.</div></div><button class="btn p" onclick="openAdd()">+ Add Student</button></div></div>
     <div class="card">
       <div class="tabs"><div class="tab on" data-t="students" onclick="showTab('students')">Students</div><div class="tab" data-t="commission" onclick="showTab('commission')">Commission</div><div class="tab" data-t="payouts" onclick="showTab('payouts')">Payouts</div><div class="tab hidden" data-t="khata" id="tab-btn-khata" onclick="showTab('khata')">Account Statement</div></div>
       <div class="tw" id="tab-students"></div>
@@ -98,6 +103,36 @@ table{width:100%;border-collapse:collapse;font-size:13px}th{text-align:left;font
     </div>
   </div>
 </div>
+
+<div class="modal-bg hidden" id="add-modal"><div class="modal wide">
+  <h1 style="font-size:18px">New Admission</h1>
+  <div id="add-step1">
+  <div class="grid2">
+    <div><label>Student Name *</label><input id="a-name"></div>
+    <div><label>Mobile Number *</label><input id="a-mobile" inputmode="numeric" maxlength="13"></div>
+    <div><label>Email</label><input id="a-email" type="email"></div>
+    <div><label>Father's Name</label><input id="a-father"></div>
+    <div><label>Mother's Name</label><input id="a-mother"></div>
+    <div><label>Date of Birth</label><input id="a-dob" type="date"></div>
+    <div><label>Gender</label><select id="a-gender"><option value="">Select</option><option>Male</option><option>Female</option><option>Other</option></select></div>
+    <div><label>Aadhaar No.</label><input id="a-aadhar" inputmode="numeric" maxlength="14"></div>
+    <div><label>University</label><select id="a-university"></select></div>
+    <div><label>Course</label><select id="a-course"></select></div>
+    <div><label>State</label><input id="a-state"></div>
+    <div><label>District</label><input id="a-district"></div>
+    <div><label>Pincode</label><input id="a-pincode" inputmode="numeric" maxlength="6"></div>
+  </div>
+  <label>Address</label><textarea id="a-address" rows="2"></textarea>
+  <label>Remarks for the institute</label><textarea id="a-remarks" rows="2"></textarea>
+  <div style="display:flex;gap:8px;margin-top:18px"><button class="btn" onclick="closeAdd()">Cancel</button><button class="btn p" id="a-save" onclick="saveAdd()" style="flex:1;justify-content:center">Submit &amp; add documents &#8594;</button></div>
+  </div>
+  <div id="add-step2" class="hidden">
+    <div class="sub" id="a-done"></div>
+    <div id="a-docs"></div>
+    <div style="display:flex;gap:8px;margin-top:18px"><button class="btn p" onclick="closeAdd()" style="flex:1;justify-content:center">Done</button></div>
+  </div>
+  <div class="msg" id="a-msg"></div>
+</div></div>
 
 <div class="modal-bg hidden" id="pw-modal"><div class="modal">
   <h1 style="font-size:18px">Change Password</h1>
@@ -125,8 +160,36 @@ async function doLogin(){
 }
 async function doLogout(){await api('POST','/api/partner/logout').catch(function(){});location.reload();}
 function renderAnnouncements(list){var b=document.getElementById('ann-box');if(!b)return;b.innerHTML=(list||[]).map(function(a){return '<div class="ann">&#128227; <b>'+esc(a.title)+'</b><span class="ad">'+esc(String(a.created_at||'').slice(0,10))+'</span>'+(a.body?'<p>'+esc(a.body)+'</p>':'')+'</div>';}).join('');}
+var OPTS=null,ADD_ID=null;
+async function loadOpts(){if(OPTS)return OPTS;try{OPTS=await api('GET','/api/partner/options');}catch(e){OPTS={can_add_students:false};}return OPTS;}
+async function openAdd(){
+  var o=await loadOpts();ADD_ID=null;msg('a-msg','',true);
+  document.getElementById('a-university').innerHTML='<option value="">Select university</option>'+(o.universities||[]).map(function(u){return '<option>'+esc(u)+'</option>';}).join('');
+  document.getElementById('a-course').innerHTML='<option value="">Select course</option>'+(o.courses||[]).map(function(u){return '<option>'+esc(u)+'</option>';}).join('');
+  ['name','mobile','email','father','mother','dob','gender','aadhar','state','district','pincode','address','remarks'].forEach(function(k){document.getElementById('a-'+k).value='';});
+  document.getElementById('add-step1').classList.remove('hidden');document.getElementById('add-step2').classList.add('hidden');
+  document.getElementById('add-modal').classList.remove('hidden');document.getElementById('a-name').focus();
+}
+function closeAdd(){document.getElementById('add-modal').classList.add('hidden');if(ADD_ID)load();}
+async function saveAdd(){
+  var b={};['name','mobile','email','father','mother','dob','gender','aadhar','university','course','state','district','pincode','address','remarks'].forEach(function(k){b[k]=document.getElementById('a-'+k).value.trim();});
+  if(!b.name){msg('a-msg','Enter the student name',false);return;}
+  if(b.mobile.replace(/\D/g,'').length<10){msg('a-msg','Enter a valid 10-digit mobile number',false);return;}
+  var btn=document.getElementById('a-save');btn.disabled=true;
+  try{var r=await api('POST','/api/partner/students',b);ADD_ID=r.id;msg('a-msg','',true);
+    document.getElementById('add-step1').classList.add('hidden');document.getElementById('add-step2').classList.remove('hidden');
+    document.getElementById('a-done').innerHTML='<b style="color:#047857">'+esc(b.name)+' has been sent to the institute.</b> Upload the documents below (JPG, PNG or PDF, up to 5 MB each). You can also skip this.';
+    var o=await loadOpts();document.getElementById('a-docs').innerHTML=(o.documents||[]).map(function(d,i){return '<div class="docrow"><span>'+esc(d)+'</span><em id="ad-st-'+i+'" style="font-size:12px;color:#64748B"></em><label class="btn" style="margin:0;cursor:pointer">Upload<input type="file" accept=".jpg,.jpeg,.png,.webp,.pdf" style="display:none" onchange="upDoc('+i+',this.files[0])"></label></div>';}).join('');
+  }catch(e){msg('a-msg',e.message,false);}
+  btn.disabled=false;
+}
+async function upDoc(i,f){if(!f||!ADD_ID)return;var st=document.getElementById('ad-st-'+i);if(f.size>5*1024*1024){st.textContent='Too large (max 5 MB)';return;}
+  st.textContent='Uploading…';var fd=new FormData();fd.append('file',f);fd.append('doc_type',OPTS.documents[i]);
+  var r=await fetch('/api/partner/students/'+ADD_ID+'/documents',{method:'POST',credentials:'same-origin',body:fd});var j=await r.json().catch(function(){return {};});
+  st.textContent=r.ok?'✓ Uploaded':(j.error||'Upload failed');st.style.color=r.ok?'#047857':'#E11D48';}
 async function load(){
   ME=await api('GET','/api/partner/me');
+  loadOpts().then(function(o){document.getElementById('add-card').classList.toggle('hidden',!o.can_add_students);});
   api('GET','/api/partner/announcements').then(renderAnnouncements).catch(function(){});
   document.getElementById('auth').classList.add('hidden');document.getElementById('app').classList.remove('hidden');
   document.getElementById('t-inst').textContent=ME.institute||'';document.title='Partner Portal - '+(ME.institute||'');
@@ -138,7 +201,7 @@ async function load(){
   document.getElementById('wa-share').href='https://wa.me/?text='+encodeURIComponent('Register for admission with '+(ME.institute||'us')+': '+ME.link);
   document.getElementById('clicks').textContent='Link opened '+(ME.clicks||0)+' time(s)';
   var q=document.getElementById('qr');if(typeof qrcode==='function'){var qq=qrcode(0,'M');qq.addData(ME.link);qq.make();q.innerHTML=qq.createSvgTag({cellSize:4,margin:2,scalable:true});}
-  document.getElementById('tab-students').innerHTML=ME.students.length?'<table><tr><th>Student</th><th>Course</th><th>University</th><th>Status</th><th>Registered</th></tr>'+ME.students.map(function(r){var st=r.status==='Draft'?'Registered':(r.status||'—');return '<tr><td><b>'+esc(r.name)+'</b></td><td>'+esc(r.course||'—')+'</td><td>'+esc(r.university||'—')+'</td><td><span class="pill '+(st==='Active'?'ok':'')+'">'+esc(st)+'</span></td><td>'+fdate(r.created_at)+'</td></tr>';}).join('')+'</table>':'<div class="empty">No students yet. Share your referral link to get started.</div>';
+  document.getElementById('tab-students').innerHTML=ME.students.length?'<table><tr><th>Student</th><th>Course</th><th>University</th><th>Status</th><th>Registered</th></tr>'+ME.students.map(function(r){var st=r.status==='Draft'?'Awaiting institute':(r.status||'—');return '<tr><td><b>'+esc(r.name)+'</b></td><td>'+esc(r.course||'—')+'</td><td>'+esc(r.university||'—')+'</td><td><span class="pill '+(st==='Active'?'ok':'')+'">'+esc(st)+'</span></td><td>'+fdate(r.created_at)+'</td></tr>';}).join('')+'</table>':'<div class="empty">No students yet. Share your referral link to get started.</div>';
   document.getElementById('tab-commission').innerHTML=ME.commission.length?'<table><tr><th>Student</th><th>Details</th><th>Date</th><th class="num">Commission</th><th class="num">Received</th><th class="num">Pending</th><th>Status</th></tr>'+ME.commission.map(function(r){var p=Math.max(Number(r.amount||0)-Number(r.paid_amount||0),0);return '<tr><td>'+esc(r.student||'—')+'</td><td>'+esc(r.detail||'')+'</td><td>'+fdate(r.pay_date)+'</td><td class="num">'+inr(r.amount)+'</td><td class="num">'+inr(r.paid_amount)+'</td><td class="num">'+inr(p)+'</td><td><span class="pill '+(p>0?'warn':'ok')+'">'+(p>0?'Pending':'Paid')+'</span></td></tr>';}).join('')+'</table>':'<div class="empty">No commission entries yet.</div>';
   renderKhata(ME.khata);
   document.getElementById('tab-payouts').innerHTML=ME.payouts.length?'<table><tr><th>Date</th><th>Mode</th><th>Remarks</th><th class="num">Amount</th></tr>'+ME.payouts.map(function(r){return '<tr><td>'+fdate(r.pay_date)+'</td><td>'+esc(r.pay_mode||'—')+'</td><td>'+esc(r.remarks||'')+'</td><td class="num">'+inr(r.amount)+'</td></tr>';}).join('')+'</table>':'<div class="empty">No payouts recorded yet.</div>';

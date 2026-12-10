@@ -1118,6 +1118,29 @@ var _es4=editStudent;editStudent=async function(id){var r=await _es4.apply(this,
 var _rf4=resetForm;resetForm=function(){var r=_rf4.apply(this,arguments);showUploadedDocs(null);return r;};
 var _usdf2=uploadStudentDocFiles;uploadStudentDocFiles=async function(sid){var r=await _usdf2.apply(this,arguments);for(var i=1;i<=10;i++){var f_=$('doc-file-'+i);if(f_&&f_.files&&f_.files.length)f_.value='';}if(sid)setTimeout(function(){showUploadedDocs(sid);},300);return r;};
 
+/* ------------------------------------------------------------------ partner access: full name list + "can submit admissions" */
+ptNames=async function(){
+  var kind=v('pt-kind');var rows=kind==='associate'?(await api('GET','/associates')||[]):(await api('GET','/references')||[]);
+  var parties=await api('GET','/parties?kind='+(kind==='associate'?'Mediator':'Provider'))||[];if(!Array.isArray(parties))parties=[];
+  var seen={},list=[];
+  parties.concat(rows).forEach(function(x){var k=(x.name||'').trim().toLowerCase();if(!k||seen[k])return;seen[k]=1;list.push({name:x.name.trim(),email:x.email,phone:x.phone});});
+  list.sort(function(a,b){return a.name.localeCompare(b.name);});window._ptPeople=list;
+  $('pt-names').innerHTML=list.map(function(x){return '<option value="'+escH(x.name)+'">';}).join('');
+  var sel=$('pt-name-pick');
+  if(!sel){var nm=$('pt-name');sel=el('<select class="fs" id="pt-name-pick" style="margin-bottom:6px" onchange="if(this.value){document.getElementById(\'pt-name\').value=this.value;ptPick();}"></select>');nm.parentNode.insertBefore(sel,nm);}
+  sel.innerHTML='<option value="">'+(list.length?'Choose from your '+(kind==='associate'?'mediators':'providers')+' ('+list.length+')…':'No '+(kind==='associate'?'mediators':'providers')+' yet - type a name below')+'</option>'+list.map(function(x){return '<option>'+escH(x.name)+'</option>';}).join('');
+  sel.style.display=v('pt-id')?'none':'';
+  if($('pt-addst')&&!v('pt-id'))$('pt-addst').checked=true;
+  if(!$('pt-addst')){var w=$('pt-send-wrap')||$('pt-active-wrap');if(w)w.insertAdjacentHTML('afterend','<div class="fg full"><label class="chk"><input type="checkbox" id="pt-addst" checked> Allow this partner to submit new admissions from the Partner Portal</label></div>');}
+};
+var _ptEdit=editPartner;editPartner=function(id){_ptEdit.apply(this,arguments);var p=(window._partners||[]).find(function(x){return x.id===id;})||{};
+  if(!$('pt-addst'))ptNames();setTimeout(function(){if($('pt-addst'))$('pt-addst').checked=p.can_add_students!==false;if($('pt-name-pick'))$('pt-name-pick').style.display='none';},50);};
+var _apiPt=api;
+api=async function(method,path,body){
+  if(body&&typeof body==='object'&&((method==='POST'&&path==='/partners')||(method==='PUT'&&/^\/partners\/\d+$/.test(path)))&&$('pt-addst')&&$('m-partner-acc')&&$('m-partner-acc').classList.contains('open'))body.can_add_students=$('pt-addst').checked;
+  return _apiPt.apply(this,arguments);
+};
+
 /* ------------------------------------------------------------------ start */
 function start(){wireLogin();wireForgot();univDupButton();payerFields('qf');payerFields('fr');receiptToggle();buildCalendar();buildAnnouncements();wireDup();var b=document.querySelector('.l-logo h1');}
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start);else start();
