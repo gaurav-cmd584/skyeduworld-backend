@@ -1155,6 +1155,7 @@ PARTNER_PERMS = [
     ('confirm_delivery', 'Confirm when they hand a hard copy to the student', True),
     ('view_pendency', 'See pending documents: from students, and from the university (soft and hard copy)', True),
     ('view_leads', 'See and manage leads assigned to them', False),
+    ('pendency_tools', 'Send pending-document messages to their students and download the pending list', False),
     ('view_phd_topics', 'See Ph.D research topics of their students', False),
 ]
 
@@ -1462,12 +1463,14 @@ def partner_doc_pendency():
     out = []
     for r in pend:
         x = {k: r.get(k) for k in ('student_id', 'name', 'course', 'university', 'soft', 'hard', 'required', 'student', 'student_required', 'adm_date')}
-        x['mobile'] = r.get('mobile')
+        if partner_perms(p)['pendency_tools']:
+            x['mobile'] = r.get('mobile')
         if p['kind'] == 'reference':
             x['mediator'] = None
         x['photo_url'] = f"/api/partner/students/{r['student_id']}/photo" if (show_photo and r.get('has_photo')) else None
         out.append(serialize_deep(x))
-    return jsonify({'rows': out, 'totals': kh.pendency_totals(pend)})
+    return jsonify({'rows': out, 'totals': kh.pendency_totals(pend), 'can_tools': partner_perms(p)['pendency_tools'],
+                    'institute': (tenant_row(p['tenant_id']) or {}).get('name')})
 
 
 
