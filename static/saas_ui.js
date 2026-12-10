@@ -4,7 +4,7 @@
 'use strict';
 var $=function(id){return document.getElementById(id);};
 var MOD_NAV={leads:['leads'],accounts:['accounts','expenses','wallets'],khata:['khata'],commission:['associates','references'],partner_portal:['partners'],
-  upi:['payverify'],reminders:['reminders'],documents:['docs-issued','docs-uploaded'],phd:['guides','phdext'],reports:['reports'],calendar:['calendar']};
+  upi:['payverify'],reminders:['reminders'],documents:['docs-issued','docs-uploaded'],phd:['guides','phdext','phdtopics'],reports:['reports'],calendar:['calendar']};
 function hasMod(m){var u=currentUser||{};return !u.modules||u.modules.indexOf(m)!==-1;}
 function isOwner(){return isSA()&&!(currentUser&&currentUser.impersonating);}
 function inr(n){return '₹'+(Number(n)||0).toLocaleString('en-IN',{maximumFractionDigits:2});}
@@ -885,7 +885,7 @@ var _st=saveTenant;saveTenant=async function(){
 
 
 /* ------------------------------------------------------------------ Partner Access: "Portal Access" tab (what each partner can see / do) */
-var PA_SHORT={view_students:'Students',add_students:'Add Admissions',upload_documents:'Upload Docs',show_fees:'Student Fees',view_earnings:'Earnings',view_payments:'Payments',view_statement:'Statement',referral_link:'Referral Link',view_announcements:'Announcements'};
+var PA_SHORT={view_photos:'Photos',view_progress:'Progress',view_phd_topics:'Ph.D Topics',view_students:'Students',add_students:'Add Admissions',upload_documents:'Upload Docs',show_fees:'Student Fees',view_earnings:'Earnings',view_payments:'Payments',view_statement:'Statement',referral_link:'Referral Link',view_announcements:'Announcements'};
 var PA={perms:[],partners:[],sel:{}};
 function paTabs(){
   var v=$('view-partners');if(!v||$('pa-tabs'))return;
@@ -912,6 +912,43 @@ window.paSet=async function(ids,key,on){var perms={};if(key==='*')PA.perms.forEa
   var r=await api('POST','/partners/access',{ids:ids,perms:perms});if(r&&r.success){toast('Access updated'+(ids.length>1?' for '+ids.length+' partners':''),'ok');}await paLoad();};
 window.paBulk=function(on){var ids=Object.keys(PA.sel).map(Number);if(!ids.length)return;paSet(ids,$('pa-bk').value,on);};
 var _lp=loadPartners;loadPartners=async function(){var r=await _lp.apply(this,arguments);paTabs();if($('pa-access-card')&&$('pa-access-card').style.display!=='none')paLoad();return r;};
+
+
+/* ------------------------------------------------------------------ Ph.D research topics: field in the student form + PhD Topics page */
+var TOPIC_ST=['Proposed','Submitted','Approved','Changed','Rejected'];
+function topicFields(){
+  if($('f-topic'))return;var g=$('f-guide');if(!g)return;var fg=g.closest('.fg');
+  fg.insertAdjacentHTML('afterend','<div class="fg full" id="fg-topic"><label class="fl">Ph.D Research Topic <span class="tip" data-tip="Kept only for Ph.D students. Partners can see it only if you allow Ph.D Topics in Partner Access › Portal Access.">i</span></label><textarea class="ft" id="f-topic" maxlength="500" style="min-height:60px" placeholder="Title of the research topic"></textarea></div><div class="fg" id="fg-topic-st"><label class="fl">Topic Status</label><select class="fs" id="f-topic-st"><option value="">Select</option>'+TOPIC_ST.map(function(x){return '<option>'+x+'</option>';}).join('')+'</select></div>');
+}
+var _acr=applyCourseRules;applyCourseRules=function(){topicFields();_acr.apply(this,arguments);var phd=courseLevel(v('f-course'))==='PHD';['fg-topic','fg-topic-st'].forEach(function(id){if($(id))$(id).style.display=phd?'':'none';});};
+var _es4=editStudent;editStudent=async function(id){var r=await _es4.apply(this,arguments);topicFields();
+  var s=(allStudents||[]).find(function(x){return x.id===id;});if(!s||s.research_topic===undefined)s=await api('GET','/students/'+id)||{};
+  if($('f-topic'))$('f-topic').value=s.research_topic||'';if($('f-topic-st'))$('f-topic-st').value=s.topic_status||'';applyCourseRules();return r;};
+var _rf4=resetForm;resetForm=function(){var r=_rf4.apply(this,arguments);topicFields();if($('f-topic'))$('f-topic').value='';if($('f-topic-st'))$('f-topic-st').value='';return r;};
+var _apiT=api;api=async function(method,path,body){
+  if(body&&typeof body==='object'&&((method==='POST'&&path==='/students')||(method==='PUT'&&/^\/students\/\d+$/.test(path)))&&$('f-topic')&&courseLevel(body.course||v('f-course'))==='PHD'){
+    body.research_topic=v('f-topic');body.topic_status=v('f-topic-st')||(v('f-topic')?'Proposed':'');}
+  return _apiT.apply(this,arguments);};
+function buildTopics(){
+  if($('view-phdtopics'))return;var anchor=$('view-phdext');if(!anchor)return;
+  anchor.parentNode.insertBefore(el('<div class="view" id="view-phdtopics"><div class="card"><div class="card-hd"><div><div class="card-title">Ph.D Research Topics <span class="tip" data-tip="Topics of all Ph.D students. Add or change a topic here or in the student form (Academic step).">i</span></div><div class="card-sub" id="tp-sub">Research topics of Ph.D students</div></div><div class="card-acts"><input class="fi" id="tp-q" placeholder="Search student, topic, guide…" style="width:240px" oninput="renderTopics()"><select class="fs" id="tp-f" style="width:auto" onchange="renderTopics()"><option value="">All</option><option value="__none">No topic yet</option>'+TOPIC_ST.map(function(x){return '<option>'+x+'</option>';}).join('')+'</select><button class="btn btn-g btn-sm" onclick="exportTopics()">Excel</button></div></div><div class="tw"><table><thead><tr><th>Student</th><th>University</th><th>Guide</th><th style="min-width:280px">Research Topic</th><th>Status</th><th>Updated</th><th></th></tr></thead><tbody id="tp-body"></tbody></table></div></div></div>'),anchor.nextSibling);
+  var b=navBtn('phdext');if(b&&!navBtn('phdtopics'))b.insertAdjacentElement('afterend',el('<button class="nv" onclick="nav(\'phdtopics\',this)"><span class="ni"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg></span>PhD Topics</button>'));
+  if(typeof TITLES==='object')TITLES.phdtopics='PhD Topics';
+}
+var _tp=[];
+window.loadTopics=async function(){_tp=await api('GET','/phd-topics')||[];renderTopics();};
+window.renderTopics=function(){var qv=(v('tp-q')||'').toLowerCase(),f=v('tp-f');
+  var rows=_tp.filter(function(r){if(f==='__none'&&r.research_topic)return false;if(f&&f!=='__none'&&r.topic_status!==f)return false;return !qv||[r.name,r.research_topic,r.guide,r.university,r.student_code].join(' ').toLowerCase().indexOf(qv)!==-1;});
+  var withT=_tp.filter(function(r){return r.research_topic;}).length;$('tp-sub').textContent=_tp.length+' Ph.D students · '+withT+' with a topic · '+(_tp.length-withT)+' without';
+  var cls={Approved:'tg',Rejected:'tr',Changed:'ta',Submitted:'tb',Proposed:'tsl'};
+  $('tp-body').innerHTML=rows.length?rows.map(function(r){return '<tr><td><b>'+escH(r.name)+'</b><div class="cm" style="font-size:11.5px">'+escH(r.student_code||'')+'</div></td><td>'+escH(r.university||'—')+'</td><td>'+escH(r.guide||'—')+'</td><td style="white-space:normal">'+(r.research_topic?escH(r.research_topic):'<span class="cm">Not added</span>')+'</td><td>'+(r.topic_status?'<span class="tag '+(cls[r.topic_status]||'tsl')+'">'+escH(r.topic_status)+'</span>':'—')+'</td><td>'+(r.topic_updated_at?fmtDay(String(r.topic_updated_at).slice(0,10)):'—')+'</td><td><button class="btn btn-g btn-sm" onclick="editTopic('+r.id+')">'+(r.research_topic?'Edit':'+ Add')+'</button></td></tr>';}).join(''):'<tr><td colspan="7" style="text-align:center;padding:20px" class="cm">No Ph.D students found.</td></tr>';};
+window.editTopic=function(id){var r=_tp.find(function(x){return x.id===id;})||{};
+  modal('m-topic','Research Topic · '+escH(r.name||''),'<div class="form-grid" style="padding:0"><div class="fg full"><label class="fl">Research Topic</label><textarea class="ft" id="tp-t" maxlength="500" style="min-height:90px">'+escH(r.research_topic||'')+'</textarea></div><div class="fg"><label class="fl">Status</label><select class="fs" id="tp-s">'+TOPIC_ST.map(function(x){return '<option'+(x===(r.topic_status||'Proposed')?' selected':'')+'>'+x+'</option>';}).join('')+'</select></div></div>',
+    '<button class="btn btn-g" onclick="closeM(\'m-topic\')">Cancel</button><button class="btn btn-p" onclick="saveTopic('+id+')">Save</button>',560);};
+window.saveTopic=async function(id){var r=await api('PUT','/students/'+id+'/phd-topic',{research_topic:v('tp-t'),topic_status:v('tp-s')});if(r&&r.success){closeM('m-topic');toast('Topic saved','ok');loadTopics();}};
+window.exportTopics=function(){if(!_tp.length){toast('No data to export','er');return;}dlExcel(['Student','Student No.','University','Guide','Research Topic','Status','Updated'],_tp.map(function(r){return [r.name,r.student_code||'',r.university||'',r.guide||'',r.research_topic||'',r.topic_status||'',String(r.topic_updated_at||'').slice(0,10)];}),'PhD_Topics.xlsx','PhD Topics');};
+buildTopics();
+var _navT=nav;nav=function(id,btn){buildTopics();var r=_navT.apply(this,arguments);if(id==='phdtopics')loadTopics();return r;};
 
 })();
 // accept workbooks that still use the old sheet names "Associates" / "References"

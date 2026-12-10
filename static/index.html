@@ -3186,7 +3186,7 @@ function partnerLink(id){var p=(window._partners||[]).find(function(x){return x.
   document.getElementById('pl-wa').onclick=function(){window.open('https://wa.me/'+(waNum(p.phone)||'')+'?text='+encodeURIComponent('Your referral link for '+tenantName()+': '+p.link),'_blank');};openM('m-partner-link');}
 function downloadPartnerQr(){var svg=document.querySelector('#pl-qr svg');if(!svg)return;var img=new Image();img.onload=function(){var c=document.createElement('canvas');c.width=c.height=600;var x=c.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,600,600);x.drawImage(img,20,20,560,560);var a=document.createElement('a');a.download='referral-qr.png';a.href=c.toDataURL('image/png');a.click();};img.src='data:image/svg+xml;base64,'+btoa(unescape(encodeURIComponent(new XMLSerializer().serializeToString(svg))));}
 async function partnerStatementView(id){var d=await api('GET','/partners/'+id+'/statement');if(!d||d.error)return;var c=d.commission||[];
-  function st(a,p){if(a<=0)return 'Not fixed yet';if(p>=a)return 'Paid';if(p>0)return 'Partly paid';return 'Due';}
+  function st(a,p){if(a<=0)return 'No payment';if(p>=a)return 'Paid';if(p>0)return 'Partly paid';return 'Due';}
   var td=0,tp=0,rows=c.map(function(r){var a=Number(r.amount||0),p=Number(r.paid_amount||0);td+=a;tp+=p;return [fmtD(r.pay_date||r.created_at)||'—',r.student||'—',r.detail||'—',a>0?fmt(a):'—',fmt(p),fmt(Math.max(a-p,0)),st(a,p)];});
   if(rows.length)rows.push(['Total','','',fmt(td),fmt(tp),fmt(Math.max(td-tp,0)),'']);
   var n=(d.students||[]).length;
