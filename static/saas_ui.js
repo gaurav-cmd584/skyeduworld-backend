@@ -824,6 +824,65 @@ window.addCommissionFor=function(id){
   S['Document Register']={headers:['Student ID','Student Name *','Mobile','Direction *','Document Type *','Copy','Received Date','Received From','Sent Date','Sent To','Sent Via','Returned Date','Ref No','Remarks'],example:['317','Bansude Rahul','','To University','10th Marksheet','Original','2026-05-12','Student','2026-05-15','University office','Courier','','','']};
   S['Leads']={headers:['Name *','Mobile','Email','Course','University','Source','Status','Follow-up Date','Remarks'],example:['Amit Kumar','9876543210','','PhD','Sikkim Alpine University','Walk-in','New','2026-05-25','Interested in Physics']};
   window._sxOldSheets=old;
+
+/* ------------------------------------------------------------------ owner: create a client's Admin login in one step */
+function adminFormHtml(px){
+  return '<div class="form-grid" style="padding:0"><div class="fg"><label class="fl">Admin Name *</label><input class="fi" id="'+px+'-name" placeholder="e.g. Nimish Sharma"></div>'+
+    '<div class="fg"><label class="fl">Username * <span class="tip" data-tip="Login ID for the client. The client can also sign in with just the Client Code and password.">i</span></label><input class="fi" id="'+px+'-user" placeholder="e.g. nimish" autocomplete="off"></div>'+
+    '<div class="fg"><label class="fl">Mobile <span class="tip" data-tip="If you leave Password blank, this mobile number becomes the password.">i</span></label><input class="fi" id="'+px+'-mob" inputmode="numeric" maxlength="14" placeholder="10-digit mobile"></div>'+
+    '<div class="fg"><label class="fl">Email <span class="tip" data-tip="Used for Forgot password and sign-in codes.">i</span></label><input class="fi" id="'+px+'-email" type="email" autocomplete="off"></div>'+
+    '<div class="fg full"><label class="fl">Password <span class="tip" data-tip="Leave blank to use the mobile number as the password. The client should change it after the first sign-in.">i</span></label><input class="fi" id="'+px+'-pw" type="text" autocomplete="new-password" placeholder="Blank = mobile number"></div></div>';
+}
+function adminFormVals(px){var g=function(k){var el=$(px+'-'+k);return el?el.value.trim():'';};
+  return {full_name:g('name'),username:g('user'),mobile:g('mob'),email:g('email'),password:g('pw')};}
+function adminCredsHtml(t,r,mobile){
+  var msg='Your '+(t.name||'')+' login details:\nLink: '+location.origin+'/\nClient Code: '+(r.client_code||t.client_code||'-')+'\nUsername: '+r.username+'\nPassword: '+r.password+(r.password_is_mobile?' (your mobile number)':'')+'\n\nYou can sign in with Client Code + Password, or Username + Password. Please change the password after signing in.';
+  window._admMsg=msg;var wa=(mobile||'').replace(/\D/g,'').slice(-10);
+  return '<div class="cred-box" style="margin-top:12px"><div class="cp" style="margin-bottom:6px">Admin login created. Share these details with the client:</div><pre>'+escH(msg)+'</pre></div><div style="display:flex;gap:8px;margin-top:8px"><button class="btn btn-g btn-sm" onclick="navigator.clipboard.writeText(window._admMsg);toast(\'Copied\',\'ok\')">Copy</button><a class="btn btn-wa btn-sm" target="_blank" href="https://wa.me/'+(wa?'91'+wa:'')+'?text='+encodeURIComponent(msg)+'">Send on WhatsApp</a></div>';
+}
+window.openTenantAdmin=function(tid){
+  var t=(allTenants||[]).find(function(x){return x.id===tid;})||{};
+  modal('m-tadmin','Create Admin Login · '+escH(t.name||''),
+    '<p class="cm" style="margin:0 0 12px">This is the client’s main login. After signing in, the client creates logins for their own staff from Settings › Users.</p>'+
+    (t.client_code?'':'<div class="sx-banner sx-gold" style="font-weight:500">This client has no Client Code yet. Set one with Edit so they can sign in with the code.</div>')+
+    adminFormHtml('ta')+'<div id="ta-out"></div>',
+    '<button class="btn btn-g" onclick="closeM(\'m-tadmin\')">Close</button><button class="btn btn-p" id="ta-save" onclick="saveTenantAdmin('+tid+')">Create Login</button>',680);
+};
+window.saveTenantAdmin=async function(tid){
+  var b=adminFormVals('ta');if(!b.full_name||!b.username){toast('Enter the admin name and username','er');return;}
+  if(!b.password&&!b.mobile){toast('Enter a mobile number or a password','er');return;}
+  var r=await api('POST','/saas/tenants/'+tid+'/admin',b);if(!r||!r.success)return;
+  var t=(allTenants||[]).find(function(x){return x.id===tid;})||{};
+  $('ta-out').innerHTML=adminCredsHtml(t,r,b.mobile);$('ta-save').style.display='none';
+  toast('Admin login created','ok');if(typeof loadTenants==='function')loadTenants();
+};
+// "+ Admin" button and the Users window's "+ Add User" open the simple form
+openTenantUser=function(id){if(isOwner())return openTenantAdmin(id);};
+var _otl=openTenantLogins;window.openTenantLogins=async function(tid){
+  await _otl(tid);var body=document.querySelector('#m-logins tbody');
+  if(body&&/No users/.test(body.textContent))body.innerHTML='<tr><td colspan="5" style="text-align:center;padding:16px"><div class="cm" style="margin-bottom:8px">This client has no login yet.</div><button class="btn btn-p btn-sm" onclick="closeM(\'m-logins\');openTenantAdmin('+tid+')">+ Create Admin Login</button></td></tr>';
+  else if(body){var m=document.querySelector('#m-logins .tw');if(m&&!document.getElementById('lg-addadm'))m.insertAdjacentHTML('afterend','<div style="margin-top:8px"><button id="lg-addadm" class="btn btn-g btn-sm" onclick="closeM(\'m-logins\');openTenantAdmin('+tid+')">+ Add another Admin</button></div>');}
+};
+(function(){var b=document.querySelector('#m-tenant-users button[onclick^="openTenantUser"]');if(b)b.textContent='+ Add Admin';})();
+var _otu2=openTenantUsers;openTenantUsers=async function(id){var r=await _otu2.apply(this,arguments);var tb=$('tenant-users-table');
+  if(tb&&/No users yet/.test(tb.textContent))tb.innerHTML='<tr><td colspan="6" style="text-align:center;padding:18px"><div class="cm" style="margin-bottom:8px">No login yet. Create the client’s Admin login — the client then adds their own staff.</div><button class="btn btn-p btn-sm" onclick="closeM(\'m-tenant-users\');openTenantAdmin('+id+')">+ Create Admin Login</button></td></tr>';return r;};
+// Add Client: optional admin login section, created right after the client is saved
+var _otm=openTenantModal;openTenantModal=function(){_otm.apply(this,arguments);var w=$('tc-admin-wrap');
+  if(!w){var g=document.querySelector('#m-tenant .form-grid');if(!g)return;g.insertAdjacentHTML('afterend','<div id="tc-admin-wrap" style="padding:0 18px 6px"><div style="font-size:13px;font-weight:700;margin:6px 0 8px">Client Admin Login <span class="tip" data-tip="Creates the client’s main login together with the client. You can also do it later with + Admin.">i</span></div>'+adminFormHtml('tc')+'</div>');w=$('tc-admin-wrap');}
+  w.style.display='';['name','user','mob','email','pw'].forEach(function(k){var el=$('tc-'+k);if(el)el.value='';});};
+var _et=editTenant;editTenant=function(){var r=_et.apply(this,arguments);var w=$('tc-admin-wrap');if(w)w.style.display='none';return r;};
+var _st=saveTenant;saveTenant=async function(){
+  var isNew=!$('tenant-id').value,w=$('tc-admin-wrap'),b=(isNew&&w&&w.style.display!=='none')?adminFormVals('tc'):null,name=$('tenant-name').value.trim();
+  if(b&&(b.full_name||b.username||b.mobile||b.password)){
+    if(!b.full_name||!b.username){toast('Enter the admin name and username, or leave the Admin Login section empty','er');return;}
+    if(!b.password&&!b.mobile){toast('Enter the admin mobile number or a password','er');return;}
+  }else b=null;
+  await _st.apply(this,arguments);
+  if(!b)return;var t=(allTenants||[]).find(function(x){return (x.name||'').toLowerCase()===name.toLowerCase();});if(!t)return;
+  var r=await api('POST','/saas/tenants/'+t.id+'/admin',b);if(!r||!r.success){toast('Client saved, but the admin login was not created. Use + Admin.','er');return;}
+  modal('m-tadmin','Client Created · '+escH(t.name),adminCredsHtml(t,r,b.mobile),'<button class="btn btn-p" onclick="closeM(\'m-tadmin\')">Done</button>',640);loadTenants();
+};
+
 })();
 // accept workbooks that still use the old sheet names "Associates" / "References"
 var _pam=parseAndPreviewMulti;

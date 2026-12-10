@@ -60,7 +60,7 @@ select,textarea{width:100%;padding:10px 12px;border:1.5px solid var(--bd);border
     <div class="logo">&#129309;</div>
     <h1>Partner Portal</h1>
     <div class="sub">For university mediators and admission providers</div>
-    <label>Email</label><input id="l-email" type="email" autocomplete="username">
+    <label>Email or Mobile Number</label><input id="l-email" type="text" autocomplete="username" placeholder="you@example.com or 10-digit mobile">
     <label>Password</label><input id="l-pass" type="password" autocomplete="current-password">
     <div id="l-code-wrap" class="hidden"><label>Institute Code</label><input id="l-code"></div>
     <button class="btn p full" id="l-btn" onclick="doLogin()">Sign in &#8594;</button>
@@ -223,7 +223,7 @@ function downloadQr(){
   img.src='data:image/svg+xml;base64,'+btoa(unescape(encodeURIComponent(xml)));
 }
 var PW_FORCED=false;
-function openPw(forced){PW_FORCED=!!forced;document.getElementById('pw-note').textContent=forced?'Please replace the temporary password you received.':'';document.getElementById('pw-cancel').classList.toggle('hidden',PW_FORCED);document.getElementById('pw-modal').classList.remove('hidden');}
+function openPw(forced){PW_FORCED=!!forced;document.getElementById('pw-note').textContent=forced?'For your security, please set a new password. Your current password is your mobile number.':'';document.getElementById('pw-cancel').classList.toggle('hidden',PW_FORCED);document.getElementById('pw-modal').classList.remove('hidden');}
 function closePw(){if(!PW_FORCED)document.getElementById('pw-modal').classList.add('hidden');}
 async function changePw(){
   var n=document.getElementById('pw-new').value;if(n!==document.getElementById('pw-cf').value){msg('pw-msg','Passwords do not match',false);return;}

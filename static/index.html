@@ -3166,17 +3166,17 @@ async function savePartner(){
 }
 function showPartnerCreds(p,pw,emailed){
   document.getElementById('pt-save').style.display='none';var box=document.getElementById('pt-creds');box.style.display='block';
-  var text='Partner Portal: '+location.origin+'/partner\nLogin email: '+p.email+'\nTemporary password: '+pw+(currentUser&&currentUser.client_code?'\nInstitute code: '+currentUser.client_code:'')+'\nYour referral link: '+p.link;
+  var text='Partner Portal: '+location.origin+'/partner\nLogin: '+p.email+(p.phone?' or '+p.phone:'')+'\nPassword: '+pw+(/^\d{10}$/.test(String(pw))?' (your mobile number)':'')+(currentUser&&currentUser.client_code?'\nInstitute code: '+currentUser.client_code:'')+'\nYour referral link: '+p.link;
   window._ptCredText=text;window._ptCredPhone=p.phone;
   box.innerHTML='<div class="cred-box"><div class="cp" style="margin-bottom:6px">Login created. Share these details with '+escH(p.name)+':</div><pre>'+escH(text)+'</pre>'
     +(emailed?(emailed.ok?'<div class="cm" style="color:var(--em)">Emailed to '+escH(p.email)+'</div>':'<div class="cm" style="color:var(--rose)">Email not sent: '+escH(emailed.error||'')+'</div>'):'')
-    +'<div style="display:flex;gap:6px;margin-top:8px"><button class="btn btn-g btn-sm" onclick="navigator.clipboard.writeText(window._ptCredText);toast(\'Copied\',\'ok\')">Copy</button>'+(waNum(p.phone)?'<button class="btn btn-sm btn-wa" onclick="window.open(\'https://wa.me/'+waNum(p.phone)+'?text=\'+encodeURIComponent(window._ptCredText),\'_blank\')">'+waIcon()+' Send on WhatsApp</button>':'')+'</div><div class="cm" style="margin-top:6px">The password is shown only once.</div></div>';
+    +'<div style="display:flex;gap:6px;margin-top:8px"><button class="btn btn-g btn-sm" onclick="navigator.clipboard.writeText(window._ptCredText);toast(\'Copied\',\'ok\')">Copy</button>'+(waNum(p.phone)?'<button class="btn btn-sm btn-wa" onclick="window.open(\'https://wa.me/'+waNum(p.phone)+'?text=\'+encodeURIComponent(window._ptCredText),\'_blank\')">'+waIcon()+' Send on WhatsApp</button>':'')+'</div><div class="cm" style="margin-top:6px">Ask the partner to change this password after the first login.</div></div>';
 }
 function editPartner(id){var p=(window._partners||[]).find(function(x){return x.id===id;});if(!p)return;
   document.getElementById('pt-kind').innerHTML='<option value="'+p.kind+'">'+(p.kind==='associate'?'Mediator':'Provider')+'</option>';document.getElementById('pt-kind').disabled=true;
   document.getElementById('pt-id').value=id;document.getElementById('pt-name').value=p.name;document.getElementById('pt-email').value=p.email;document.getElementById('pt-phone').value=p.phone||'';document.getElementById('pt-active').value=p.is_active?'1':'0';
   document.getElementById('pt-active-wrap').style.display='';document.getElementById('pt-send-wrap').style.display='none';document.getElementById('pt-title').textContent='Edit Partner';document.getElementById('pt-creds').style.display='none';document.getElementById('pt-save').style.display='';openM('m-partner-acc');}
-async function resetPartnerPw(id){var p=(window._partners||[]).find(function(x){return x.id===id;});if(!p||!confirm('Reset the password for '+p.name+'? Their current password will stop working.'))return;
+async function resetPartnerPw(id){var p=(window._partners||[]).find(function(x){return x.id===id;});if(!p||!confirm('Reset the password for '+p.name+'? It will be set back to their mobile number'+(p.phone?' ('+p.phone+')':'')+' and the current password will stop working.'))return;
   var ps=await paySettings();var r=await api('POST','/partners/'+id+'/reset-password',{send_email:!!ps.email_ready});if(!r||r.error)return;
   document.getElementById('pt-title').textContent='New Password';['pt-id','pt-name','pt-email','pt-phone'].forEach(function(i){document.getElementById(i).value='';});
   openM('m-partner-acc');showPartnerCreds(p,r.password,r.emailed);}
