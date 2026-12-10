@@ -885,7 +885,7 @@ var _st=saveTenant;saveTenant=async function(){
 
 
 /* ------------------------------------------------------------------ Partner Access: "Portal Access" tab (what each partner can see / do) */
-var PA_SHORT={view_photos:'Photos',view_progress:'Progress',view_phd_topics:'Ph.D Topics',view_students:'Students',add_students:'Add Admissions',upload_documents:'Upload Docs',show_fees:'Student Fees',view_earnings:'Earnings',view_payments:'Payments',view_statement:'Statement',referral_link:'Referral Link',view_announcements:'Announcements'};
+var PA_SHORT={university_documents:'Univ. Documents',confirm_delivery:'Confirm Delivery',view_photos:'Photos',view_progress:'Progress',view_phd_topics:'Ph.D Topics',view_students:'Students',add_students:'Add Admissions',upload_documents:'Upload Docs',show_fees:'Student Fees',view_earnings:'Earnings',view_payments:'Payments',view_statement:'Statement',referral_link:'Referral Link',view_announcements:'Announcements'};
 var PA={perms:[],partners:[],sel:{}};
 function paTabs(){
   var v=$('view-partners');if(!v||$('pa-tabs'))return;
@@ -949,6 +949,58 @@ window.saveTopic=async function(id){var r=await api('PUT','/students/'+id+'/phd-
 window.exportTopics=function(){if(!_tp.length){toast('No data to export','er');return;}dlExcel(['Student','Student No.','University','Guide','Research Topic','Status','Updated'],_tp.map(function(r){return [r.name,r.student_code||'',r.university||'',r.guide||'',r.research_topic||'',r.topic_status||'',String(r.topic_updated_at||'').slice(0,10)];}),'PhD_Topics.xlsx','PhD Topics');};
 buildTopics();
 var _navT=nav;nav=function(id,btn){buildTopics();var r=_navT.apply(this,arguments);if(id==='phdtopics')loadTopics();return r;};
+
+
+/* ------------------------------------------------------------------ Document Register: university documents, soft copy then hard copy */
+DR_STATUS.from_university=['Soft copy received','Soft copy shared','Hard copy received','Hard copy with Provider','Delivered to Student'];
+var DSTEPS=[['soft_received','Soft copy received','Received from',''],['soft_shared','Soft copy shared','Shared with','Via (WhatsApp / Email)'],['hard_received','Hard copy received','Received from',''],['hard_to_provider','Hard copy sent to provider','Provider','Via (courier, hand) / tracking no.'],['hard_to_student','Hard copy handed to student','Handed by','']];
+var DCOL={soft_received:['soft_received_date','soft_received_from'],soft_shared:['soft_shared_date','soft_shared_to','soft_shared_via'],hard_received:['hard_received_date','hard_received_from'],hard_to_provider:['hard_to_provider_date','hard_to_provider','hard_via'],hard_to_student:['hard_to_student_date','hard_to_student_by']};
+function d10s(x){return x?fmtDay(String(x).slice(0,10)):'';}
+function drFromRender(){
+  var p=(currentUser&&currentUser.permissions)||{},canEdit=isSA()||p.can_issue_document||p.can_upload_document;
+  var st=v('dr-status'),all=(window._docs||[]).filter(function(d){return (d.direction||'from_university')==='from_university';});
+  var rows=all.filter(function(d){return !st||d.status===st;});
+  $('dr-stats').style.gridTemplateColumns='repeat(5,1fr)';
+  $('dr-head').innerHTML='<tr><th>'+(canEdit?'<input type="checkbox" onchange="drAll(this)">':'')+'</th><th>Student</th><th>Document</th><th>Soft copy <span class="tip" data-tip="Scan / PDF from the mediator, shared with the provider or student">i</span></th><th>Hard copy <span class="tip" data-tip="Original from the mediator → sent to the provider → handed to the student">i</span></th><th>Status</th><th>File</th><th></th></tr>';
+  function cell(dt,txt,cls){return dt?'<div><span class="tag '+cls+'">'+txt+'</span> <span class="cm">'+d10s(dt)+'</span></div>':'';}
+  $('docreg-table').innerHTML=rows.map(function(d){
+    var soft=cell(d.soft_received_date,'Received','tb')+(d.soft_received_from?'<div class="cm" style="font-size:11px">from '+escH(d.soft_received_from)+'</div>':'')+cell(d.soft_shared_date,'Shared','tg')+(d.soft_shared_to?'<div class="cm" style="font-size:11px">to '+escH(d.soft_shared_to)+(d.soft_shared_via?' · '+escH(d.soft_shared_via):'')+'</div>':'');
+    var hrd=cell(d.hard_received_date||(!d.soft_received_date&&d.received_date),'Received','tb')+((d.hard_received_from||(!d.soft_received_date&&d.received_from))?'<div class="cm" style="font-size:11px">from '+escH(d.hard_received_from||d.received_from)+'</div>':'')+cell(d.hard_to_provider_date,'To provider','ta')+(d.hard_to_provider?'<div class="cm" style="font-size:11px">'+escH(d.hard_to_provider)+(d.hard_via?' · '+escH(d.hard_via):'')+'</div>':'')+cell(d.hard_to_student_date||d.sent_date,'To student','tgr');
+    var stc=/Delivered/.test(d.status||'')?'tgr':(/Provider/.test(d.status||'')?'ta':(/shared/.test(d.status||'')?'tg':'tb'));
+    var file=d.file_url?'<a class="tag tg" href="'+d.file_url+'" target="_blank">Soft copy</a>':'<span class="cm">—</span>';
+    var up=canEdit?'<input type="file" id="dru-'+d.id+'" style="display:none" onchange="uploadSoft('+d.id+',this.files[0])"><button class="btn btn-g btn-sm" title="Attach soft copy" onclick="document.getElementById(\'dru-'+d.id+'\').click()">&#128206;</button>':'';
+    var del=(isSA()||p.can_delete_document)?'<button class="btn btn-r btn-sm" onclick="deleteDoc('+d.id+')">&#128465;</button>':'';
+    return '<tr class="db-row"><td>'+(canEdit?'<input type="checkbox" '+(_drSel.has(d.id)?'checked':'')+' onchange="drToggle('+d.id+',this.checked)">':'')+'</td><td><div class="cp">'+escH(d.student||d.student_name||'—')+'</div><div class="cm">'+escH(d.university||'')+'</div></td><td>'+escH(d.doc_type||'')+(d.ref_no?'<div class="cm">'+escH(d.ref_no)+'</div>':'')+'</td><td style="min-width:150px">'+(soft||'<span class="cm">Awaited</span>')+'</td><td style="min-width:170px">'+(hrd||'<span class="cm">Awaited</span>')+'</td><td><span class="tag '+stc+'">'+escH(d.status||'')+'</span></td><td>'+file+'</td><td><div style="display:flex;gap:4px">'+(canEdit?'<button class="btn btn-p btn-sm" onclick="openDocTrack('+d.id+')">Update</button>':'')+up+del+'</div></td></tr>';
+  }).join('')||'<tr><td colspan="8" style="text-align:center;padding:22px;color:var(--slate)">No documents</td></tr>';
+  var b=$('dr-bulk-sent');if(b){var n=_drSel.size;b.style.display=n?'':'none';b.textContent='Update step ('+n+')';b.onclick=openDocStepBulk;}
+}
+var _ldr=loadDocRegister;loadDocRegister=async function(){var r=await _ldr.apply(this,arguments);var b=$('dr-bulk-sent');
+  if(_drDir==='from_university')drFromRender();else{$('dr-stats').style.gridTemplateColumns='repeat(3,1fr)';if(b)b.onclick=function(){openDrBulk('sent');};}return r;};
+var _dsu=drSelUI;drSelUI=function(){_dsu.apply(this,arguments);if(_drDir==='from_university'){var b=$('dr-bulk-sent'),n=_drSel.size;if(b){b.style.display=n?'':'none';b.textContent='Update step ('+n+')';b.onclick=openDocStepBulk;}}};
+window.uploadSoft=async function(id,f){if(!f)return;var fd=new FormData();fd.append('file',f);var r=await apiUpload('/documents/'+id+'/upload',fd);if(!r)return;
+  var d=(window._docs||[]).find(function(x){return x.id===id;})||{};if(!d.soft_received_date)await api('POST','/doc-register/track',{ids:[id],step:'soft_received'});toast('Soft copy attached','ok');loadDocRegister();};
+window.openDocTrack=async function(id){var d=(window._docs||[]).find(function(x){return x.id===id;});if(!d)return;
+  var sp=d.student_id?(await api('GET','/students/'+d.student_id+'/parties')||{}):{};
+  var hint={soft_received:sp.mediator||d.university,hard_received:sp.mediator||d.university,soft_shared:sp.provider||'Student',hard_to_provider:sp.provider||'',hard_to_student:sp.provider||'Institute'};
+  modal('m-doctrack',escH(d.doc_type||'Document')+' · '+escH(d.student||''),
+    '<div class="cm" style="margin-bottom:10px">Fill the date when each step happens. Leave a date blank if it has not happened yet.'+(sp.mediator||sp.provider?' Mediator: <b>'+escH(sp.mediator||'—')+'</b> · Provider: <b>'+escH(sp.provider||'—')+'</b>':'')+'</div>'+
+    '<table style="width:100%"><thead><tr><th style="text-align:left">Step</th><th style="text-align:left">Date</th><th style="text-align:left">Party</th><th style="text-align:left">Via / note</th></tr></thead><tbody>'+DSTEPS.map(function(s){var c=DCOL[s[0]],dt=d[c[0]]||(s[0]==='hard_to_student'?d.sent_date:''),pt=d[c[1]]||'';
+      return '<tr><td style="padding:6px 8px 6px 0;font-weight:600;font-size:13px;white-space:nowrap">'+(s[0]==='soft_received'?'<div class="cm" style="font-size:10.5px;text-transform:uppercase;letter-spacing:.05em">Soft copy</div>':s[0]==='hard_received'?'<div class="cm" style="font-size:10.5px;text-transform:uppercase;letter-spacing:.05em;margin-top:6px">Hard copy</div>':'')+s[1]+'</td><td style="padding:4px"><input class="fi" type="date" id="dt-'+s[0]+'-d" value="'+String(dt||'').slice(0,10)+'"></td><td style="padding:4px"><input class="fi" id="dt-'+s[0]+'-p" value="'+escH(pt)+'" placeholder="'+escH(hint[s[0]]||s[2])+'"></td><td style="padding:4px">'+(s[3]?'<input class="fi" id="dt-'+s[0]+'-v" value="'+escH(d[c[2]]||'')+'" placeholder="'+escH(s[3])+'">':'')+'</td></tr>';}).join('')+'</tbody></table>'+
+    '<div style="margin-top:10px;display:flex;gap:8px;align-items:center">'+(d.file_url?'<a class="btn btn-g btn-sm" href="'+d.file_url+'" target="_blank">Open soft copy</a>':'<span class="cm">No soft copy attached yet.</span>')+'<label class="btn btn-g btn-sm" style="cursor:pointer">'+(d.file_url?'Replace':'Attach')+' soft copy<input type="file" style="display:none" onchange="closeM(\'m-doctrack\');uploadSoft('+id+',this.files[0])"></label></div>',
+    '<button class="btn btn-g" onclick="closeM(\'m-doctrack\')">Cancel</button><button class="btn btn-g" onclick="closeM(\'m-doctrack\');openDocRegEdit('+id+')">Other details</button><button class="btn btn-p" onclick="saveDocTrack('+id+')">Save</button>',760);
+  window._dtHint=hint;};
+window.saveDocTrack=async function(id){var steps={};DSTEPS.forEach(function(s){var k=s[0],dt=v('dt-'+k+'-d');steps[k]={date:dt||null,party:v('dt-'+k+'-p')||(dt?(window._dtHint||{})[k]||'':''),via:$('dt-'+k+'-v')?v('dt-'+k+'-v'):undefined};});
+  var r=await api('PUT','/doc-register/'+id+'/track',{steps:steps});if(r&&!r.error){closeM('m-doctrack');toast('Saved','ok');loadDocRegister();}};
+window.openDocStepBulk=function(){var n=_drSel.size;if(!n)return;
+  modal('m-docstep','Update '+n+' document'+(n>1?'s':''),'<div class="form-grid" style="padding:0"><div class="fg full"><label class="fl">Step</label><select class="fs" id="ds-step">'+DSTEPS.map(function(s){return '<option value="'+s[0]+'">'+s[1]+'</option>';}).join('')+'</select></div><div class="fg"><label class="fl">Date</label><input class="fi" type="date" id="ds-date" value="'+iso(new Date())+'"></div><div class="fg"><label class="fl">Party <span class="tip" data-tip="Leave blank to use each student’s own mediator or provider.">i</span></label><input class="fi" id="ds-party" placeholder="Automatic"></div><div class="fg full"><label class="fl">Via / note</label><input class="fi" id="ds-via" placeholder="WhatsApp, Email, courier name and tracking no."></div></div>',
+    '<button class="btn btn-g" onclick="closeM(\'m-docstep\')">Cancel</button><button class="btn btn-p" onclick="saveDocStepBulk()">Save</button>',480);};
+window.saveDocStepBulk=async function(){var r=await api('POST','/doc-register/track',{ids:[..._drSel],step:v('ds-step'),date:v('ds-date'),party:v('ds-party'),via:v('ds-via')});if(r&&r.success){closeM('m-docstep');toast(r.updated+' document(s) updated','ok');_drSel.clear();loadDocRegister();}};
+// Record Documents: what was received (soft / hard / both), and the mediator filled in automatically
+var _ddc=draDirChange;draDirChange=async function(){_ddc.apply(this,arguments);var fromU=v('dra-dir')==='from_university';
+  var w=$('dra-copy-wrap');if(!w){var f=$('dra-from');if(f){f.closest('.fg').insertAdjacentHTML('afterend','<div class="fg" id="dra-copy-wrap"><label class="fl">What did you receive?</label><select class="fs" id="dra-copy"><option value="soft">Soft copy (scan / PDF)</option><option value="hard">Hard copy (original)</option><option value="both">Both</option></select></div>');w=$('dra-copy-wrap');}}
+  if(w)w.style.display=fromU?'':'none';
+  if(fromU&&v('dra-student')&&!v('dra-from')){var sp=await api('GET','/students/'+v('dra-student')+'/parties');if(sp&&sp.mediator&&!v('dra-from'))$('dra-from').value=sp.mediator;}};
+var _apiD=api;api=async function(method,path,body){if(method==='POST'&&path==='/doc-register'&&body&&body.direction==='from_university'&&$('dra-copy'))body.received_copy=v('dra-copy');return _apiD.apply(this,arguments);};
 
 })();
 // accept workbooks that still use the old sheet names "Associates" / "References"

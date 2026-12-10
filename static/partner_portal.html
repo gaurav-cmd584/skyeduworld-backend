@@ -98,8 +98,9 @@ select,textarea{width:100%;padding:10px 12px;border:1.5px solid var(--bd);border
     <div class="ann-box" id="ann-box"></div>
     <div class="card hidden" id="add-card"><div class="addbar"><div><h2 style="margin:0">Submit a New Admission</h2><div class="sub">Fill in the student's details and documents. The institute reviews it and confirms the admission.</div></div><button class="btn p" onclick="openAdd()">+ Add Student</button></div></div>
     <div class="card">
-      <div class="tabs" id="tabs"><div class="tab on" data-t="students" onclick="showTab('students')">Students</div><div class="tab" data-t="commission" onclick="showTab('commission')">Earnings</div><div class="tab" data-t="payouts" onclick="showTab('payouts')">Payments Received</div><div class="tab hidden" data-t="khata" id="tab-btn-khata" onclick="showTab('khata')">Account Statement</div></div>
+      <div class="tabs" id="tabs"><div class="tab on" data-t="students" onclick="showTab('students')">Students</div><div class="tab hidden" data-t="docs" id="tab-btn-docs" onclick="showTab('docs')">Documents <span id="docs-badge" class="pill due hidden" style="margin-left:4px;padding:1px 7px"></span></div><div class="tab" data-t="commission" onclick="showTab('commission')">Earnings</div><div class="tab" data-t="payouts" onclick="showTab('payouts')">Payments Received</div><div class="tab hidden" data-t="khata" id="tab-btn-khata" onclick="showTab('khata')">Account Statement</div></div>
       <div class="tw" id="tab-students"></div>
+      <div class="tw hidden" id="tab-docs"></div>
       <div class="tw hidden" id="tab-commission"></div>
       <div class="tw hidden" id="tab-payouts"></div>
       <div class="tw hidden" id="tab-khata"></div>
@@ -209,9 +210,10 @@ async function load(){
   if(ME.show_fees)cards.push(['Student Fees Pending',inr(s.fee_pending||0),(s.fee_pending||0)>0?'a':'g']);
   document.getElementById('stats').innerHTML=cards.map(function(x){return '<div class="stat '+x[2]+'"><div class="l">'+x[0]+'</div><div class="v">'+x[1]+'</div></div>';}).join('');
   renderOverview();
+  loadDocs();
   document.getElementById('ref-card').classList.toggle('hidden',!ME.link);
   ['students','commission','payouts'].forEach(function(t){var k={students:'view_students',commission:'view_earnings',payouts:'view_payments'}[t];var b=document.querySelector('.tab[data-t="'+t+'"]');if(b)b.classList.toggle('hidden',PM[k]===false);});
-  var first=['students','commission','payouts','khata'].find(function(t){var b=document.querySelector('.tab[data-t="'+t+'"]');return b&&!b.classList.contains('hidden')&&(t!=='khata'||ME.khata);});
+  var first=['students','docs','commission','payouts','khata'].find(function(t){var b=document.querySelector('.tab[data-t="'+t+'"]');return b&&!b.classList.contains('hidden')&&(t!=='khata'||ME.khata);});
   if(!ME.link){}else{
   document.getElementById('ref-link').value=ME.link;
   document.getElementById('wa-share').href='https://wa.me/?text='+encodeURIComponent('Register for admission with '+(ME.institute||'us')+': '+ME.link);
@@ -244,9 +246,33 @@ async function openStudent(id){
     h+='<div class="sec">Ph.D Progress</div><div class="tl">'+d.phd_progress.map(function(s,i){var dn=/complete|done|approved|cleared/i.test(s.status||'');return '<div class="it '+(dn?'done':(i===pc?'now':''))+'"><b>'+esc(s.stage_name)+'</b><small>'+esc(s.status||'Pending')+(s.updated_at&&dn?' · '+fdate(s.updated_at):'')+'</small></div>';}).join('')+'</div>';}
   if(d.is_phd&&(d.progress_reports||[]).length)h+='<div class="sec">Progress Reports</div><div style="display:flex;gap:8px;flex-wrap:wrap">'+d.progress_reports.map(function(r){var ok=/submit|approved|complete/i.test(r.status||'');return '<span class="pill '+(ok?'ok':'due')+'">Report '+r.report_no+': '+esc(r.status||'Pending')+'</span>';}).join('')+'</div>';
   if(d.is_phd&&d.extension_status&&d.extension_status!=='Not Requested')h+='<div class="sec">Extension</div><div>'+esc(d.extension_status)+'</div>';
-  h+='<div class="sec">Documents with the institute</div>'+((d.documents||[]).length?d.documents.map(function(x){return '<div class="docrow"><span>'+esc(x.name)+'</span><em style="font-size:12px;color:#64748B">'+esc(x.status)+(x.date?' · '+fdate(x.date):'')+'</em></div>';}).join(''):'<div class="sub">No documents recorded yet.</div>');
+  if((d.university_documents||[]).length)h+='<div class="sec">Documents from the university</div><table style="font-size:13px"><tr><th>Document</th><th>Soft copy</th><th>Hard copy</th><th>Status</th><th></th></tr>'+d.university_documents.map(function(x){return docRow(x,false);}).join('')+'</table>';
+  if((d.documents||[]).length)h+='<div class="sec">Documents with the institute</div>'+d.documents.map(function(x){return '<div class="docrow"><span>'+esc(x.name)+'</span><em style="font-size:12px;color:#64748B">'+esc(x.status)+(x.date?' · '+fdate(x.date):'')+'</em></div>';}).join('');
+  if(!(d.documents||[]).length&&!(d.university_documents||[]).length)h+='<div class="sec">Documents</div><div class="sub">No documents recorded yet.</div>';
   b.innerHTML=h;
 }
+var DOCS=[];
+function docSteps(d){var prov=ME.kind==='reference';return [
+  ['Soft copy received',d.soft_received],['Soft copy shared',d.soft_shared,d.soft_shared_to],
+  ['Hard copy received',d.hard_received],[prov?'Hard copy sent to you':'Hard copy sent to provider',d.hard_to_provider,(d.hard_via?'via '+d.hard_via:'')],
+  ['Handed to student',d.hard_to_student]];}
+function docStage(d){if(d.hard_to_student)return ['Delivered to student','ok'];if(d.hard_to_provider)return [ME.kind==='reference'?'Hard copy with you':'Hard copy with provider','due'];if(d.hard_received)return ['Hard copy at institute','part'];if(d.soft_shared)return ['Soft copy shared','part'];if(d.soft_received)return ['Soft copy received','part'];return ['Awaited','nf'];}
+function docRow(d,withStudent){var st=docStage(d);
+  return '<tr><td>'+(withStudent?'<b>'+esc(d.student||'')+'</b><div style="color:var(--slate);font-size:12px">'+esc(d.name||'')+'</div>':'<b>'+esc(d.name||'')+'</b>')+(d.ref_no?'<div style="color:var(--slate);font-size:12px">Ref '+esc(d.ref_no)+'</div>':'')+'</td>'+
+    '<td>'+(d.soft_received?'<span class="pill ok">Received '+fdate(d.soft_received)+'</span>':'<span class="pill nf">Awaited</span>')+(d.soft_url?' <a class="btn" style="padding:4px 10px;font-size:12px;margin-left:4px" href="'+esc(d.soft_url)+'">Download</a>':'')+'</td>'+
+    '<td>'+(d.hard_to_student?'<span class="pill ok">Handed to student '+fdate(d.hard_to_student)+'</span>':d.hard_to_provider?'<span class="pill due">'+(ME.kind==='reference'?'With you since ':'Sent to provider ')+fdate(d.hard_to_provider)+'</span>':d.hard_received?'<span class="pill part">At institute since '+fdate(d.hard_received)+'</span>':'<span class="pill nf">Awaited</span>')+(d.from_you?'<div style="color:var(--slate);font-size:12px;margin-top:3px">Provided by you</div>':'')+'</td>'+
+    '<td><span class="pill '+st[1]+'">'+st[0]+'</span></td>'+
+    '<td>'+(d.can_confirm?'<button class="btn p" style="padding:6px 12px;font-size:12.5px;white-space:nowrap" onclick="confirmDoc('+d.id+')">Handed to student</button>':'')+'</td></tr>';}
+async function loadDocs(){var PM=ME.perms||{},btn=document.getElementById('tab-btn-docs');
+  if(PM.university_documents===false){btn.classList.add('hidden');return;}
+  try{DOCS=await api('GET','/api/partner/documents');}catch(e){DOCS=[];}
+  btn.classList.toggle('hidden',!DOCS.length);var pend=DOCS.filter(function(d){return d.can_confirm;}).length,bd=document.getElementById('docs-badge');bd.textContent=pend;bd.classList.toggle('hidden',!pend);
+  document.getElementById('tab-docs').innerHTML=(ME.kind==='reference'?'<div class="sub" style="margin:0 0 8px">Documents issued by the university for your students. Download the soft copy, and click <b>Handed to student</b> when you give the hard copy.</div>':'<div class="sub" style="margin:0 0 8px">Documents issued by the university for your students, and where each copy is now.</div>')+
+    '<table><tr><th>Student / Document</th><th>Soft copy</th><th>Hard copy</th><th>Status</th><th></th></tr>'+DOCS.map(function(d){return docRow(d,true);}).join('')+'</table>';
+  if(pend&&!document.getElementById('docs-alert')){var c=document.getElementById('overview');c.insertAdjacentHTML('beforebegin','<div id="docs-alert" class="ann" style="cursor:pointer;margin-bottom:16px" onclick="showTab(\'docs\');document.getElementById(\'tabs\').scrollIntoView({behavior:\'smooth\'})">&#128230; <b>'+pend+' hard cop'+(pend===1?'y is':'ies are')+' with you.</b> Hand them to the students and mark them as handed.</div>');}
+  else if(!pend){var a=document.getElementById('docs-alert');if(a)a.remove();}
+}
+async function confirmDoc(id){if(!confirm('Confirm that you have handed this document to the student?'))return;try{await api('POST','/api/partner/documents/'+id+'/delivered',{});await loadDocs();showTab('docs');}catch(e){alert(e.message);}}
 function earnStatus(a,pd){if(a<=0)return ['No payment','nf'];if(pd>=a)return ['Paid','ok'];if(pd>0)return ['Partly paid','part'];return ['Due','due'];}
 function renderOverview(){
   var PM=ME.perms||{},s=ME.stats,L=[],R=[];
@@ -273,7 +299,7 @@ function renderKhata(k){
   if((k.open_university||[]).length)h+='<h4 style="margin:18px 0 6px">University fees still to be paid</h4><table><tr><th>Student</th><th>Fee</th><th>Due</th><th class="num">Balance</th></tr>'+k.open_university.map(function(r){return '<tr><td>'+esc(r.student||'')+'</td><td>'+esc((r.university||'')+' - '+(r.fee_type||''))+'</td><td>'+fdate(r.due_date)+'</td><td class="num">'+inr(r.balance)+'</td></tr>';}).join('')+'</table>';
   document.getElementById('tab-khata').innerHTML=h;
 }
-function showTab(t){document.querySelectorAll('.tab').forEach(function(x){x.classList.toggle('on',x.dataset.t===t);});['students','commission','payouts','khata'].forEach(function(k){document.getElementById('tab-'+k).classList.toggle('hidden',k!==t);});}
+function showTab(t){document.querySelectorAll('.tab').forEach(function(x){x.classList.toggle('on',x.dataset.t===t);});['students','docs','commission','payouts','khata'].forEach(function(k){document.getElementById('tab-'+k).classList.toggle('hidden',k!==t);});}
 function copyLink(){var i=document.getElementById('ref-link');i.select();try{navigator.clipboard.writeText(i.value);}catch(e){document.execCommand('copy');}var b=event.target;b.textContent='Copied';setTimeout(function(){b.textContent='Copy';},1500);}
 function downloadQr(){
   var svg=document.querySelector('#qr svg');if(!svg)return;var xml=new XMLSerializer().serializeToString(svg);var img=new Image();
