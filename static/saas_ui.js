@@ -1143,6 +1143,41 @@ window.pxWhatsApp=function(){var k=v('px-k'),n=v('px-n'),inc=pxInc();if(!n)retur
   var withPh=rs.find(function(r){return r[k+'_phone'];});
   t+='\nPlease arrange them at the earliest.\n'+tenantName();window.open(waLink(withPh?withPh[k+'_phone']:'',t),'_blank');};
 
+
+/* ------------------------------------------------------------------ student form: Documents step built from Masters + Required Documents (course-wise) */
+function dKey(n){return String(n||'').toLowerCase().replace(/[^a-z0-9]/g,'');}
+window._stuRules=null;
+window.loadStuRules=async function(){var r=await _apiT('GET','/doc-pendency/rules');if(r&&!r.error){window._stuRules=r.student||null;window._univRules=r;}applyCourseRules();};
+function stuReq(course){var r=window._stuRules;if(!r)return null;var c=String(course||'').trim().toLowerCase();
+  var ov=Object.keys(r.courses||{}).find(function(x){return x.trim().toLowerCase()===c;});if(ov)return r.courses[ov];return r[courseLevel(course)]||[];}
+function studentDocNames(){var seen={},out=[];var add=function(n){n=String(n||'').trim();var k=dKey(n);if(!n||seen[k])return;seen[k]=1;out.push(n);};
+  (allDocTypes||[]).filter(function(x){return x.is_active!==false&&(x.category||'Student')==='Student';}).forEach(function(x){add(x.name);});
+  var r=window._stuRules;if(r){['UG','PG','PHD'].forEach(function(k){(r[k]||[]).forEach(add);});Object.values(r.courses||{}).forEach(function(l){l.forEach(add);});}
+  if(!out.length)['Aadhar Card','10th Marksheet','12th Marksheet','Graduation Certificate','Passport Photos','Transfer Certificate'].forEach(add);
+  return out;}
+window.buildDocGrid=function(force){var grid=document.querySelector('#td .doc-grid');if(!grid)return;var names=studentDocNames(),sig=names.map(dKey).join('|');
+  var busy=[].some.call(grid.querySelectorAll('input[type=file]'),function(f){return f.files&&f.files.length;});
+  if(!force&&(grid.dataset.sig===sig||busy))return;grid.dataset.sig=sig;
+  grid.innerHTML=names.map(function(n,i){i=i+1;var e=escH(n);return '<div class="doc-row"><input type="checkbox" id="dc-'+i+'" data-doc="'+e+'"><div><label class="fl" for="dc-'+i+'" style="margin:0;cursor:pointer">'+e+'</label><div class="cm" id="doc-note-'+i+'">No file selected</div></div><label class="doc-upload" for="doc-file-'+i+'">Choose File</label><input type="file" id="doc-file-'+i+'" data-doc="'+e+'" accept=".jpg,.jpeg,.png,.webp,.pdf,.doc,.docx" style="display:none" onchange="handleStudentDocFile('+i+',this)"><div class="doc-file" id="doc-preview-'+i+'"></div></div>';}).join('');};
+function docRowCount(){return document.querySelectorAll('#td .doc-grid .doc-row').length;}
+resetStudentDocUploads=function(){for(var i=1;i<=docRowCount();i++){var c=$('dc-'+i),f=$('doc-file-'+i),n=$('doc-note-'+i),p=$('doc-preview-'+i);if(c)c.checked=false;if(f)f.value='';if(n)n.textContent='No file selected';if(p)p.innerHTML='';}};
+uploadStudentDocFiles=async function(studentId,studentName,university){var uploaded=0;
+  for(var i=1;i<=docRowCount();i++){var input=$('doc-file-'+i),chk=$('dc-'+i);var file=input&&input.files&&input.files[0];if(!file)continue;
+    if(file.size>DOC_UPLOAD_MAX){toast('Document '+i+' is larger than 5 MB','er');continue;}
+    var docType=(input.getAttribute('data-doc')||(chk&&chk.getAttribute('data-doc'))||'Document');
+    var dr=await api('POST','/documents',{student_id:studentId,student:studentName,doc_type:docType,university:university,issue_date:new Date().toISOString().slice(0,10),status:'Uploaded',delivered_to:''});
+    if(dr&&dr.id){var fd=new FormData();fd.append('file',file);var up=await apiUpload('/documents/'+dr.id+'/upload',fd);if(up){uploaded++;var note=$('doc-note-'+i);if(note)note.innerHTML='<span class="doc-ok">Uploaded</span> · '+escH(file.name);}}}
+  if(uploaded)toast(uploaded+' document file'+(uploaded>1?'s':'')+' uploaded','ok');};
+var _acr2=applyCourseRules;applyCourseRules=function(){buildDocGrid();_acr2.apply(this,arguments);
+  var course=v('f-course'),req=stuReq(course),showAll=!!window._docShowAll;if(!req||!req.length)return;var want={};req.forEach(function(n){want[dKey(n)]=1;});
+  document.querySelectorAll('#td .doc-row').forEach(function(row){var c=row.querySelector('input[data-doc]');if(!c)return;var f=row.querySelector('input[type=file]');var has=(f&&f.files&&f.files.length)||c.checked||row.querySelector('.sx-doc-have');
+    row.style.display=(showAll||want[dKey(c.getAttribute('data-doc'))]||has)?'':'none';});
+  var t=$('doc-level-note');if(t)t.innerHTML='Showing the <b>'+req.length+'</b> documents required for '+escH(course||courseLevel(course))+' (set in Doc Pendency › Required Documents). <a href="#" onclick="window._docShowAll=!window._docShowAll;applyCourseRules();return false" style="color:var(--sky);font-weight:700">'+(showAll?'Show only required':'Show all documents')+'</a>';};
+var _lm2=loadMasters;loadMasters=async function(){var r=await _lm2.apply(this,arguments);buildDocGrid();return r;};
+var _sdr=saveDocRules;window.saveDocRules=async function(){await _sdr.apply(this,arguments);loadStuRules();};
+setTimeout(function(){if(currentUser)loadStuRules();},2000);
+var _navD=nav;nav=function(id){var r=_navD.apply(this,arguments);if((id==='addstudent'||id==='students')&&!window._stuRules)loadStuRules();return r;};
+
 })();
 // accept workbooks that still use the old sheet names "Associates" / "References"
 var _pam=parseAndPreviewMulti;
