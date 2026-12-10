@@ -955,6 +955,9 @@ def init_db():
               "ALTER TABLE associates ADD COLUMN IF NOT EXISTS email TEXT",
               "ALTER TABLE students ADD COLUMN IF NOT EXISTS tags TEXT",
               "ALTER TABLE leads ADD COLUMN IF NOT EXISTS assigned_to INTEGER",
+              "ALTER TABLE leads ADD COLUMN IF NOT EXISTS assigned_partner_id INTEGER",
+              "ALTER TABLE follow_ups ADD COLUMN IF NOT EXISTS by_partner TEXT",
+              "ALTER TABLE users ADD COLUMN IF NOT EXISTS leads_scope TEXT DEFAULT 'assigned'",
               "ALTER TABLE leads ADD COLUMN IF NOT EXISTS lost_reason TEXT",
               "ALTER TABLE follow_ups ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'Pending'",
               "ALTER TABLE follow_ups ADD COLUMN IF NOT EXISTS done_at TIMESTAMP",
@@ -1482,9 +1485,10 @@ def smart_search():
                    ORDER BY s.id DESC LIMIT 8""", list(fp)+[like,like,like,like,like,like]):
         out.append({'kind':'Student','id':r['id'],'title':r['name'],'sub':f"{r.get('student_code') or ''} | {r.get('course') or ''} | {r.get('university') or ''}",'action':'student'})
     tf,tp = tenant_filter('l', include_super=True)
-    for r in q(f"""SELECT l.id,l.name,l.mobile,l.course,l.university,l.status FROM leads l WHERE TRUE {tf}
+    _lf, _lp = lead_scope_sql('l')
+    for r in q(f"""SELECT l.id,l.name,l.mobile,l.course,l.university,l.status FROM leads l WHERE TRUE {tf}{_lf}
                    AND (l.name ILIKE %s OR l.mobile ILIKE %s OR l.email ILIKE %s OR l.course ILIKE %s)
-                   ORDER BY l.id DESC LIMIT 6""", list(tp)+[like,like,like,like]):
+                   ORDER BY l.id DESC LIMIT 6""", list(tp)+_lp+[like,like,like,like]):
         out.append({'kind':'Lead','id':r['id'],'title':r['name'],'sub':f"{r.get('mobile') or ''} | {r.get('course') or ''} | {r.get('status') or ''}",'action':'lead'})
     for r in q(f"""SELECT fp.id, fp.receipt_no, fp.amount, fp.pay_date, s.id AS student_id, s.name AS student_name
                    FROM fee_payments fp JOIN students s ON s.id=fp.student_id
@@ -1651,7 +1655,8 @@ def work_today():
 @login_required
 def lead_pipeline():
     tf,tp = tenant_filter('l', include_super=True)
-    rows=q(f"SELECT l.* FROM leads l WHERE TRUE {tf} ORDER BY l.id DESC", tp)
+    lf, lp = lead_scope_sql('l')
+    rows=q(f"SELECT l.* FROM leads l WHERE TRUE {tf}{lf} ORDER BY l.id DESC", list(tp)+lp)
     stages=['New','Contacted','Interested','Document Pending','Converted','Lost']
     out={s:[] for s in stages}
     for r in rows:
@@ -2483,10 +2488,12 @@ def followup_done(fid):
 @login_required
 def get_leads():
     uid = session['user_id']; status = request.args.get('status','')
-    sql = """SELECT l.*, u.full_name AS by_name, a.full_name AS assigned_name,
+    sql = """SELECT l.*, u.full_name AS by_name, COALESCE(a.full_name, pt.name) AS assigned_name, pt.name AS assigned_partner_name,
+                    CASE WHEN l.assigned_partner_id IS NOT NULL THEN 'p:'||l.assigned_partner_id ELSE l.assigned_to::text END AS assignee,
                     (SELECT MAX(f.created_at) FROM follow_ups f WHERE f.lead_id=l.id) AS last_followup_at
-             FROM leads l LEFT JOIN users u ON u.id=l.created_by LEFT JOIN users a ON a.id=l.assigned_to
+             FROM leads l LEFT JOIN users u ON u.id=l.created_by LEFT JOIN users a ON a.id=l.assigned_to LEFT JOIN partners pt ON pt.id=l.assigned_partner_id
              WHERE l.tenant_id=%s"""; params = [current_tenant_id()]
+    lf, lp = lead_scope_sql('l'); sql += lf; params += lp
     if status: sql += " AND l.status=%s"; params.append(status)
     if request.args.get('mine') == '1': sql += " AND l.assigned_to=%s"; params.append(uid)
     return jsonify([serialize(r) for r in q(sql+' ORDER BY l.id DESC', params)])
@@ -2499,6 +2506,7 @@ def add_lead():
     if not (d.get('name') or '').strip(): return jsonify({'error':'Name is required'}), 400
     row = q_ret("INSERT INTO leads (tenant_id,created_by,name,mobile,email,course,university,source,status,remarks,follow_up_date,assigned_to,lost_reason) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
                 (current_tenant_id(),session['user_id'],d.get('name'),d.get('mobile'),d.get('email'),d.get('course'),d.get('university'),d.get('source','Walk-in'),d.get('status','New'),d.get('remarks'),d.get('follow_up_date') or None,_tenant_user_id(d.get('assigned_to')),d.get('lost_reason') or None))
+    if row: _set_lead_partner(row['id'], d)
     log_action('Add','Lead',row['id'] if row else None, d.get('name'))
     return jsonify(serialize(row)), 201
 
@@ -2512,8 +2520,63 @@ def update_lead(lid):
     if not old: return jsonify({'error':'Lead not found'}), 404
     row = q_ret("UPDATE leads SET name=%s,mobile=%s,email=%s,course=%s,university=%s,source=%s,status=%s,remarks=%s,follow_up_date=%s,assigned_to=%s,lost_reason=%s WHERE id=%s"+tf+" RETURNING *",
                 (d.get('name'),d.get('mobile'),d.get('email'),d.get('course'),d.get('university'),d.get('source','Walk-in'),d.get('status','New'),d.get('remarks'),d.get('follow_up_date') or None,_tenant_user_id(d.get('assigned_to')),d.get('lost_reason') or None, lid, *tp))
-    log_action('Edit','Lead',lid,row.get('name'), diff_rows(old, row, ['name','mobile','email','course','university','source','status','remarks','follow_up_date','assigned_to','lost_reason']))
+    _set_lead_partner(lid, d)
+    row = q("SELECT * FROM leads WHERE id=%s", (lid,), one=True)
+    log_action('Edit','Lead',lid,row.get('name'), diff_rows(old, row, ['name','mobile','email','course','university','source','status','remarks','follow_up_date','assigned_to','assigned_partner_id','lost_reason']))
     return jsonify(serialize(row))
+
+def leads_restricted():
+    """Staff see only leads assigned to them or added by them, unless the Admin gives them 'All leads'."""
+    if is_admin():
+        return False
+    u = q("SELECT COALESCE(leads_scope,'assigned') AS s FROM users WHERE id=%s", (session.get('user_id'),), one=True)
+    return not (u and u['s'] == 'all')
+
+def lead_scope_sql(alias='l'):
+    if not leads_restricted():
+        return '', []
+    p = f"{alias}." if alias else ''
+    return f" AND ({p}assigned_to=%s OR ({p}created_by=%s AND {p}assigned_to IS NULL AND {p}assigned_partner_id IS NULL))", [session['user_id'], session['user_id']]
+
+def _set_lead_partner(lid, d):
+    """assigned_to may be a staff user id or 'p:<partner id>' (an Admission Provider)."""
+    v = str(d.get('assigned_to') or '')
+    pid = None
+    if v.startswith('p:') and v[2:].isdigit():
+        if q("SELECT 1 FROM partners WHERE id=%s AND tenant_id=%s", (int(v[2:]), current_tenant_id()), one=True):
+            pid = int(v[2:])
+    q("UPDATE leads SET assigned_partner_id=%s, assigned_to=CASE WHEN %s IS NOT NULL THEN NULL ELSE assigned_to END WHERE id=%s", (pid, pid, lid), commit=True)
+
+@app.before_request
+def guard_lead_access():
+    m = re.match(r'^/api/leads/(\d+)(/|$)', request.path or '')
+    if not m or 'user_id' not in session:
+        return None
+    lf, lp = lead_scope_sql('')
+    if lf and not q("SELECT 1 FROM leads WHERE id=%s AND tenant_id=%s" + lf, [int(m.group(1)), current_tenant_id()] + lp, one=True):
+        return jsonify({'error': 'Lead not found'}), 404
+    return None
+
+@app.route('/api/leads/assignees')
+@login_required
+def lead_assignees():
+    users = q("SELECT id, full_name, role FROM users WHERE tenant_id=%s AND is_active=TRUE ORDER BY full_name", (current_tenant_id(),))
+    try:
+        parts = q("SELECT id, name, kind FROM partners WHERE tenant_id=%s AND is_active=TRUE ORDER BY name", (current_tenant_id(),))
+    except Exception:
+        get_db().rollback(); parts = []
+    return jsonify({'users': [serialize(r) for r in users], 'partners': [serialize(r) for r in parts]})
+
+@app.route('/api/users/<int:uid>/leads-scope', methods=['PUT'])
+@login_required
+def set_leads_scope(uid):
+    if not is_admin():
+        return jsonify({'error': 'Only an Admin can change this.'}), 403
+    if not q("SELECT 1 FROM users WHERE id=%s AND tenant_id=%s", (uid, current_tenant_id()), one=True):
+        return jsonify({'error': 'User not found'}), 404
+    scope = 'all' if (request.json or {}).get('scope') == 'all' else 'assigned'
+    q("UPDATE users SET leads_scope=%s WHERE id=%s", (scope, uid), commit=True)
+    return jsonify({'success': True, 'scope': scope})
 
 def _tenant_user_id(v):
     """Only accept a user id that belongs to the current tenant (lead assignment)."""
@@ -2548,7 +2611,7 @@ def lead_history(lid):
     lead = q("SELECT id FROM leads WHERE id=%s"+tf, (lid, *tp), one=True)
     if not lead: return jsonify({'error':'Lead not found'}), 404
     items = []
-    for r in q("SELECT f.*, u.full_name AS by_name FROM follow_ups f LEFT JOIN users u ON u.id=f.created_by WHERE f.lead_id=%s", (lid,)):
+    for r in q("SELECT f.*, COALESCE(u.full_name, f.by_partner) AS by_name FROM follow_ups f LEFT JOIN users u ON u.id=f.created_by WHERE f.lead_id=%s", (lid,)):
         items.append({'kind': 'Follow-up', 'title': r.get('follow_type') or 'Follow-up', 'detail': r.get('note') or '', 'by': r.get('by_name'),
                       'status': r.get('status') or 'Pending', 'next_date': r['next_date'].isoformat() if r.get('next_date') else None,
                       'created_at': r['created_at'].isoformat() if r.get('created_at') else ''})
@@ -3663,7 +3726,7 @@ def get_users():
         tenant_id = current_tenant_id()
     if not is_super_admin() and tenant_id != current_tenant_id():
         return jsonify({'error':'Tenant access denied'}), 403
-    rows = q("SELECT u.id,u.tenant_id,t.name AS tenant_name,u.username,u.full_name,u.role,u.is_active,u.last_login,u.created_at,u.email,u.twofa_enabled FROM users u LEFT JOIN tenants t ON t.id=u.tenant_id WHERE u.tenant_id=%s ORDER BY u.id", (tenant_id,))
+    rows = q("SELECT u.id,u.tenant_id,t.name AS tenant_name,u.username,u.full_name,u.role,u.is_active,u.last_login,u.created_at,u.email,u.twofa_enabled,COALESCE(u.leads_scope,'assigned') AS leads_scope FROM users u LEFT JOIN tenants t ON t.id=u.tenant_id WHERE u.tenant_id=%s ORDER BY u.id", (tenant_id,))
     result = []
     for r in rows:
         sr = serialize(r); sr['permissions'] = get_user_perms(r['id'])

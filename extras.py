@@ -1154,6 +1154,7 @@ PARTNER_PERMS = [
     ('university_documents', 'See university documents and download soft copies', True),
     ('confirm_delivery', 'Confirm when they hand a hard copy to the student', True),
     ('view_pendency', 'See pending university documents (soft copy and hard copy)', True),
+    ('view_leads', 'See and manage leads assigned to them', False),
     ('view_phd_topics', 'See Ph.D research topics of their students', False),
 ]
 
@@ -1466,3 +1467,82 @@ def partner_doc_pendency():
         x['photo_url'] = f"/api/partner/students/{r['student_id']}/photo" if (show_photo and r.get('has_photo')) else None
         out.append(serialize_deep(x))
     return jsonify({'rows': out, 'totals': kh.pendency_totals(pend)})
+
+
+
+# --------------------------------------------------------------------------- partner: leads assigned to them
+LEAD_STATUSES = ('New', 'Contacted', 'Interested', 'Document Pending', 'Converted', 'Lost')
+
+
+def _partner_lead(p, lid):
+    return q("SELECT * FROM leads WHERE id=%s AND tenant_id=%s AND assigned_partner_id=%s", (lid, p['tenant_id'], p['id']), one=True)
+
+
+@extras_bp.route('/api/partner/leads')
+@partner_required
+def partner_leads():
+    p = g.partner
+    if not partner_perms(p)['view_leads']:
+        return jsonify([])
+    rows = q("""SELECT l.id, l.name, l.mobile, l.email, l.course, l.university, l.source, l.status, l.remarks, l.follow_up_date, l.lost_reason, l.created_at,
+                       (SELECT MAX(f.created_at) FROM follow_ups f WHERE f.lead_id=l.id) AS last_followup_at
+                FROM leads l WHERE l.tenant_id=%s AND l.assigned_partner_id=%s ORDER BY (l.status IN ('Converted','Lost')), l.follow_up_date NULLS LAST, l.id DESC""",
+             (p['tenant_id'], p['id']))
+    out = []
+    for r in rows:
+        x = serialize(r)
+        x['followups'] = [serialize(f) for f in q("""SELECT f.note, f.follow_type, f.next_date, f.created_at, COALESCE(u.full_name, f.by_partner) AS by_name
+                                                     FROM follow_ups f LEFT JOIN users u ON u.id=f.created_by WHERE f.lead_id=%s ORDER BY f.created_at DESC LIMIT 20""", (r['id'],))]
+        out.append(x)
+    return jsonify(out)
+
+
+@extras_bp.route('/api/partner/leads/<int:lid>', methods=['PUT'])
+@partner_required
+def partner_update_lead(lid):
+    p = g.partner
+    if not partner_perms(p)['view_leads']:
+        return jsonify({'error': 'Leads are not enabled for your account.'}), 403
+    old = _partner_lead(p, lid)
+    if not old:
+        return jsonify({'error': 'Lead not found'}), 404
+    d = request.json or {}
+    status = d.get('status') if d.get('status') in LEAD_STATUSES else old.get('status')
+    if status == 'Converted' and old.get('status') != 'Converted':
+        status = old.get('status')  # only the institute converts a lead into an admission
+    fu = core.parse_date_value(d.get('follow_up_date')) if d.get('follow_up_date') else None
+    remarks = (d.get('remarks') if 'remarks' in d else old.get('remarks'))
+    lost = ((d.get('lost_reason') or old.get('lost_reason') or '').strip()[:200] or None) if status == 'Lost' else None
+    q("UPDATE leads SET status=%s, remarks=%s, follow_up_date=%s, lost_reason=%s WHERE id=%s",
+      (status, (remarks or '')[:2000] or None, fu if 'follow_up_date' in d else old.get('follow_up_date'), lost, lid), commit=True)
+    q("INSERT INTO activity_logs (tenant_id,action_type,module_name,record_id,detail) VALUES (%s,%s,%s,%s,%s)",
+      (p['tenant_id'], 'Edit', 'Lead', lid, f"Updated by partner {p['name']}: status {old.get('status')} -> {status}"), commit=True)
+    if status != old.get('status') and status in ('Interested', 'Document Pending', 'Lost'):
+        try:
+            core.notify_tenant_admins(p['tenant_id'], 'Lead update', f"{p['name']} marked lead {old['name']} as {status}.")
+        except Exception:
+            core.get_db().rollback()
+    return jsonify({'success': True, 'status': status})
+
+
+@extras_bp.route('/api/partner/leads/<int:lid>/followups', methods=['POST'])
+@partner_required
+def partner_lead_followup(lid):
+    p = g.partner
+    if not partner_perms(p)['view_leads']:
+        return jsonify({'error': 'Leads are not enabled for your account.'}), 403
+    lead = _partner_lead(p, lid)
+    if not lead:
+        return jsonify({'error': 'Lead not found'}), 404
+    d = request.json or {}
+    note = (d.get('note') or '').strip()
+    if not note:
+        return jsonify({'error': 'Write what happened'}), 400
+    nd = core.parse_date_value(d.get('next_date')) if d.get('next_date') else None
+    q("INSERT INTO follow_ups (tenant_id,lead_id,note,follow_type,next_date,by_partner) VALUES (%s,%s,%s,%s,%s,%s)",
+      (p['tenant_id'], lid, note[:2000], (d.get('follow_type') or 'Call')[:30], nd, p['name']), commit=True)
+    if nd:
+        q("UPDATE leads SET follow_up_date=%s WHERE id=%s", (nd, lid), commit=True)
+    if (lead.get('status') or 'New') == 'New':
+        q("UPDATE leads SET status='Contacted' WHERE id=%s", (lid,), commit=True)
+    return jsonify({'success': True}), 201

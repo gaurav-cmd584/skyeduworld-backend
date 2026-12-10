@@ -1071,8 +1071,9 @@ def calendar_events():
                    'detail': f"{r.get('follow_type') or 'Call'}: {r.get('note') or ''}", 'student_id': r['student_id'], 'lead_id': r['lead_id']})
     if core.has_any_perm('can_manage_leads', 'can_view_all_students') or core.is_admin():
         try:
+            _lf, _lp = core.lead_scope_sql('')
             for r in q("""SELECT id, name, mobile, status, follow_up_date AS d FROM leads WHERE tenant_id=%s AND follow_up_date BETWEEN %s AND %s
-                          AND COALESCE(status,'') NOT IN ('Converted','Lost')""", (t_id, d_from, d_to)):
+                          AND COALESCE(status,'') NOT IN ('Converted','Lost')""" + _lf, [t_id, d_from, d_to] + _lp):
                 ev.append({'date': str(r['d']), 'type': 'lead', 'title': r['name'], 'detail': f"Lead call-back ({r.get('status') or 'New'}) {r.get('mobile') or ''}", 'lead_id': r['id']})
         except Exception:
             core.get_db().rollback()
