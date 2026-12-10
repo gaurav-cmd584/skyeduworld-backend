@@ -98,8 +98,9 @@ select,textarea{width:100%;padding:10px 12px;border:1.5px solid var(--bd);border
     <div class="ann-box" id="ann-box"></div>
     <div class="card hidden" id="add-card"><div class="addbar"><div><h2 style="margin:0">Submit a New Admission</h2><div class="sub">Fill in the student's details and documents. The institute reviews it and confirms the admission.</div></div><button class="btn p" onclick="openAdd()">+ Add Student</button></div></div>
     <div class="card">
-      <div class="tabs" id="tabs"><div class="tab on" data-t="students" onclick="showTab('students')">Students</div><div class="tab hidden" data-t="pend" id="tab-btn-pend" onclick="showTab('pend')">Pending Documents <span id="pend-badge" class="pill due hidden" style="margin-left:4px;padding:1px 7px"></span></div><div class="tab hidden" data-t="docs" id="tab-btn-docs" onclick="showTab('docs')">Documents <span id="docs-badge" class="pill due hidden" style="margin-left:4px;padding:1px 7px"></span></div><div class="tab" data-t="commission" onclick="showTab('commission')">Earnings</div><div class="tab" data-t="payouts" onclick="showTab('payouts')">Payments Received</div><div class="tab hidden" data-t="khata" id="tab-btn-khata" onclick="showTab('khata')">Account Statement</div></div>
+      <div class="tabs" id="tabs"><div class="tab on" data-t="students" onclick="showTab('students')">Students</div><div class="tab hidden" data-t="leads" id="tab-btn-leads" onclick="showTab('leads')">Leads <span id="leads-badge" class="pill due hidden" style="margin-left:4px;padding:1px 7px"></span></div><div class="tab hidden" data-t="pend" id="tab-btn-pend" onclick="showTab('pend')">Pending Documents <span id="pend-badge" class="pill due hidden" style="margin-left:4px;padding:1px 7px"></span></div><div class="tab hidden" data-t="docs" id="tab-btn-docs" onclick="showTab('docs')">Documents <span id="docs-badge" class="pill due hidden" style="margin-left:4px;padding:1px 7px"></span></div><div class="tab" data-t="commission" onclick="showTab('commission')">Earnings</div><div class="tab" data-t="payouts" onclick="showTab('payouts')">Payments Received</div><div class="tab hidden" data-t="khata" id="tab-btn-khata" onclick="showTab('khata')">Account Statement</div></div>
       <div class="tw" id="tab-students"></div>
+      <div class="tw hidden" id="tab-leads"></div>
       <div class="tw hidden" id="tab-pend"></div>
       <div class="tw hidden" id="tab-docs"></div>
       <div class="tw hidden" id="tab-commission"></div>
@@ -141,6 +142,7 @@ select,textarea{width:100%;padding:10px 12px;border:1.5px solid var(--bd);border
 </div></div>
 
 <div class="modal-bg hidden" id="sd-modal"><div class="modal wide"><div style="display:flex;align-items:flex-start;gap:10px"><div style="flex:1"><h1 style="font-size:18px;margin:0" id="sd-name"></h1><div class="sub" id="sd-sub" style="margin:2px 0 0"></div></div><button class="btn" onclick="document.getElementById('sd-modal').classList.add('hidden')">Close</button></div><div id="sd-body"></div></div></div>
+<div class="modal-bg hidden" id="ld-modal"><div class="modal wide"><div style="display:flex;align-items:flex-start;gap:10px"><div style="flex:1"><h1 style="font-size:18px;margin:0" id="ld-name"></h1><div class="sub" id="ld-sub" style="margin:2px 0 0"></div></div><button class="btn" onclick="document.getElementById('ld-modal').classList.add('hidden')">Close</button></div><div id="ld-body"></div><div class="msg" id="ld-msg"></div></div></div>
 <div class="modal-bg hidden" id="pw-modal"><div class="modal">
   <h1 style="font-size:18px">Change Password</h1>
   <div class="sub" id="pw-note"></div>
@@ -211,10 +213,10 @@ async function load(){
   if(ME.show_fees)cards.push(['Student Fees Pending',inr(s.fee_pending||0),(s.fee_pending||0)>0?'a':'g']);
   document.getElementById('stats').innerHTML=cards.map(function(x){return '<div class="stat '+x[2]+'"><div class="l">'+x[0]+'</div><div class="v">'+x[1]+'</div></div>';}).join('');
   renderOverview();
-  loadDocs();loadPend();
+  loadDocs();loadPend();loadLeads();
   document.getElementById('ref-card').classList.toggle('hidden',!ME.link);
   ['students','commission','payouts'].forEach(function(t){var k={students:'view_students',commission:'view_earnings',payouts:'view_payments'}[t];var b=document.querySelector('.tab[data-t="'+t+'"]');if(b)b.classList.toggle('hidden',PM[k]===false);});
-  var first=['students','pend','docs','commission','payouts','khata'].find(function(t){var b=document.querySelector('.tab[data-t="'+t+'"]');return b&&!b.classList.contains('hidden')&&(t!=='khata'||ME.khata);});
+  var first=['students','leads','pend','docs','commission','payouts','khata'].find(function(t){var b=document.querySelector('.tab[data-t="'+t+'"]');return b&&!b.classList.contains('hidden')&&(t!=='khata'||ME.khata);});
   if(!ME.link){}else{
   document.getElementById('ref-link').value=ME.link;
   document.getElementById('wa-share').href='https://wa.me/?text='+encodeURIComponent('Register for admission with '+(ME.institute||'us')+': '+ME.link);
@@ -252,19 +254,40 @@ async function openStudent(id){
   if(!(d.documents||[]).length&&!(d.university_documents||[]).length)h+='<div class="sec">Documents</div><div class="sub">No documents recorded yet.</div>';
   b.innerHTML=h;
 }
-var PEND={rows:[],totals:{}},PEND_TAB='soft';
+var LEADS=[],LEAD_ST=['New','Contacted','Interested','Document Pending','Lost'];
+function today(){var d=new Date();return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');}
+async function loadLeads(){var PM=ME.perms||{},btn=document.getElementById('tab-btn-leads');
+  if(PM.view_leads!==true){btn.classList.add('hidden');return;}
+  try{LEADS=await api('GET','/api/partner/leads');}catch(e){LEADS=[];}
+  btn.classList.remove('hidden');var t=today(),due=LEADS.filter(function(l){return l.follow_up_date&&String(l.follow_up_date).slice(0,10)<=t&&['Converted','Lost'].indexOf(l.status)===-1;}).length;
+  var bd=document.getElementById('leads-badge');bd.textContent=due;bd.classList.toggle('hidden',!due);bd.title=due+' follow-up(s) due';
+  var cls={New:'part',Contacted:'part',Interested:'ok','Document Pending':'due',Converted:'ok',Lost:'nf'};
+  document.getElementById('tab-leads').innerHTML=LEADS.length?'<div class="sub" style="margin:0 0 8px">Leads the institute has assigned to you. Click a lead to update it or add a follow-up.</div><table><tr><th>Name</th><th>Mobile</th><th>Course / University</th><th>Status</th><th>Next follow-up</th><th></th></tr>'+LEADS.map(function(l){var fd=l.follow_up_date?String(l.follow_up_date).slice(0,10):'',late=fd&&fd<=t&&['Converted','Lost'].indexOf(l.status)===-1;
+    return '<tr class="click" onclick="openLead('+l.id+')"><td><b>'+esc(l.name)+'</b><div style="color:var(--slate);font-size:12px">'+esc(l.source||'')+'</div></td><td>'+esc(l.mobile||'—')+'</td><td>'+esc(l.course||'—')+'<div style="color:var(--slate);font-size:12px">'+esc(l.university||'')+'</div></td><td><span class="pill '+(cls[l.status]||'')+'">'+esc(l.status||'New')+'</span></td><td>'+(fd?'<span style="'+(late?'color:#B45309;font-weight:700':'')+'">'+fdate(fd)+(late?' · due':'')+'</span>':'—')+'</td><td><span style="color:#1A6CF6;font-weight:700;font-size:13px">Open &#8250;</span></td></tr>';}).join('')+'</table>':'<div class="empty">No leads assigned to you yet.</div>';
+}
+function openLead(id){var l=LEADS.find(function(x){return x.id===id;});if(!l)return;var mob=String(l.mobile||'').replace(/\D/g,'').slice(-10);
+  document.getElementById('ld-name').textContent=l.name;document.getElementById('ld-sub').textContent=[l.course,l.university].filter(Boolean).join(' · ');msg('ld-msg','',true);
+  var conv=l.status==='Converted';
+  var h='<div class="dg" style="margin-top:12px"><span>Mobile</span><b>'+esc(l.mobile||'—')+(mob?' <a href="tel:'+mob+'" style="margin-left:6px">Call</a> · <a href="https://wa.me/91'+mob+'" target="_blank" rel="noopener">WhatsApp</a>':'')+'</b><span>Email</span><b>'+esc(l.email||'—')+'</b><span>Source</span><b>'+esc(l.source||'—')+'</b><span>Added</span><b>'+fdate(l.created_at)+'</b></div>';
+  h+=conv?'<div class="ann">This lead has been converted into an admission by the institute.</div>':'<div class="grid2"><div><label>Status</label><select id="ld-status" onchange="document.getElementById(\'ld-lost-wrap\').classList.toggle(\'hidden\',this.value!==\'Lost\')">'+LEAD_ST.map(function(s){return '<option'+(s===l.status?' selected':'')+'>'+s+'</option>';}).join('')+'</select></div><div><label>Next follow-up</label><input type="date" id="ld-fu" value="'+(l.follow_up_date?String(l.follow_up_date).slice(0,10):'')+'"></div></div><div id="ld-lost-wrap" class="'+(l.status==='Lost'?'':'hidden')+'"><label>Reason</label><input id="ld-lost" value="'+esc(l.lost_reason||'')+'" placeholder="e.g. Fees too high"></div><label>Remarks</label><textarea id="ld-rem" rows="2">'+esc(l.remarks||'')+'</textarea><div style="margin-top:10px"><button class="btn p" onclick="saveLead('+l.id+')">Save</button> <span class="sub">When the student is ready, set status to <b>Interested</b>; the institute will take the admission.</span></div>'+
+    '<div class="sec">Add a follow-up</div><div class="grid2"><div><label>Type</label><select id="ld-ft"><option>Call</option><option>WhatsApp</option><option>Meeting</option><option>Visit</option></select></div><div><label>Next follow-up</label><input type="date" id="ld-nd"></div></div><label>What happened</label><textarea id="ld-note" rows="2" placeholder="e.g. Spoke to the student, will share documents on Monday"></textarea><div style="margin-top:10px"><button class="btn" onclick="addFollow('+l.id+')">Add follow-up</button></div>';
+  h+='<div class="sec">History</div>'+((l.followups||[]).length?l.followups.map(function(f){return '<div class="docrow"><span><b>'+esc(f.follow_type||'Follow-up')+'</b> · '+esc(f.note||'')+(f.next_date?' <em style="color:#64748B">(next '+fdate(f.next_date)+')</em>':'')+'</span><em style="font-size:12px;color:#64748B">'+esc(f.by_name||'')+' · '+fdate(f.created_at)+'</em></div>';}).join(''):'<div class="sub">No follow-ups yet.</div>');
+  document.getElementById('ld-body').innerHTML=h;document.getElementById('ld-modal').classList.remove('hidden');}
+async function saveLead(id){try{await api('PUT','/api/partner/leads/'+id,{status:document.getElementById('ld-status').value,follow_up_date:document.getElementById('ld-fu').value||null,remarks:document.getElementById('ld-rem').value,lost_reason:(document.getElementById('ld-lost')||{}).value||''});await loadLeads();openLead(id);msg('ld-msg','Saved',true);}catch(e){msg('ld-msg',e.message,false);}}
+async function addFollow(id){try{await api('POST','/api/partner/leads/'+id+'/followups',{follow_type:document.getElementById('ld-ft').value,next_date:document.getElementById('ld-nd').value||null,note:document.getElementById('ld-note').value});await loadLeads();openLead(id);msg('ld-msg','Follow-up added',true);}catch(e){msg('ld-msg',e.message,false);}}
+var PEND={rows:[],totals:{}},PEND_TAB='student';
 async function loadPend(){var PM=ME.perms||{},btn=document.getElementById('tab-btn-pend');
   if(PM.view_pendency===false){btn.classList.add('hidden');return;}
   try{PEND=await api('GET','/api/partner/doc-pendency');}catch(e){PEND={rows:[],totals:{}};}
-  var t=PEND.totals||{},n=(t.soft||0)+(t.hard||0);btn.classList.toggle('hidden',!PEND.rows.length);
-  var bd=document.getElementById('pend-badge');bd.textContent=n;bd.classList.toggle('hidden',!n);renderPend();
-  var st=document.getElementById('stats');if(n&&!document.getElementById('st-pend'))st.insertAdjacentHTML('beforeend','<div class="stat a" id="st-pend" style="cursor:pointer" onclick="showTab(\'pend\');document.getElementById(\'tabs\').scrollIntoView({behavior:\'smooth\'})"><div class="l">Documents Pending</div><div class="v" style="font-size:18px">'+(t.soft||0)+' soft · '+(t.hard||0)+' hard</div></div>');
+  var t=PEND.totals||{},n=(t.soft||0)+(t.hard||0)+(t.student||0);btn.classList.toggle('hidden',!PEND.rows.length);
+  var bd=document.getElementById('pend-badge');bd.textContent=n;bd.classList.toggle('hidden',!n);if(!(t[PEND_TAB]))PEND_TAB=['student','soft','hard'].find(function(x){return t[x];})||'student';renderPend();
+  var st=document.getElementById('stats');if(n&&!document.getElementById('st-pend'))st.insertAdjacentHTML('beforeend','<div class="stat a" id="st-pend" style="cursor:pointer" onclick="showTab(\'pend\');document.getElementById(\'tabs\').scrollIntoView({behavior:\'smooth\'})"><div class="l">Documents Pending</div><div class="v" style="font-size:16px">'+(t.student||0)+' from students · '+((t.soft||0)+(t.hard||0))+' from university</div></div>');
 }
 function pendTab(k){PEND_TAB=k;renderPend();}
-function renderPend(){var t=PEND.totals||{},k=PEND_TAB,rows=(PEND.rows||[]).filter(function(r){return r[k].length;});
-  document.getElementById('tab-pend').innerHTML='<div class="sub" style="margin:0 0 10px">Documents the university must issue for your students that the institute has not received yet. They leave this list as soon as the institute records them.</div>'+
-    '<div style="display:flex;gap:8px;margin-bottom:12px"><button class="btn '+(k==='soft'?'p':'')+'" onclick="pendTab(\'soft\')">Soft Copy Pending ('+(t.soft||0)+')</button><button class="btn '+(k==='hard'?'p':'')+'" onclick="pendTab(\'hard\')">Hard Copy Pending ('+(t.hard||0)+')</button></div>'+
-    (rows.length?'<table><tr><th>Student</th><th>Course / University</th><th>Pending documents</th></tr>'+rows.map(function(r){return '<tr><td style="white-space:nowrap">'+av({name:r.name,photo_url:r.photo_url},'sav')+'<b>'+esc(r.name)+'</b></td><td>'+esc(r.course||'')+'<div style="color:var(--slate);font-size:12px">'+esc(r.university||'')+'</div></td><td>'+r[k].map(function(d){return '<span class="pill '+(k==='soft'?'part':'due')+'" style="margin:2px 4px 2px 0;display:inline-block">'+esc(d)+'</span>';}).join('')+'<div style="color:var(--slate);font-size:12px">'+r[k].length+' of '+r.required.length+' pending</div></td></tr>';}).join('')+'</table>':'<div class="empty">Nothing pending here.</div>');}
+function renderPend(){var t=PEND.totals||{},k=PEND_TAB,rows=(PEND.rows||[]).filter(function(r){return (r[k]||[]).length;});
+  document.getElementById('tab-pend').innerHTML='<div class="sub" style="margin:0 0 10px">'+(k==='student'?'Documents your students still have to give for admission. Collect them from the student'+((OPTS&&OPTS.can_upload_documents!==false)?'':'')+' and send them to the institute.':'Documents the university must issue for your students that the institute has not received yet.')+' They leave this list as soon as the institute records them.</div>'+
+    '<div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap"><button class="btn '+(k==='student'?'p':'')+'" onclick="pendTab(\'student\')">From Student ('+(t.student||0)+')</button><button class="btn '+(k==='soft'?'p':'')+'" onclick="pendTab(\'soft\')">University · Soft Copy ('+(t.soft||0)+')</button><button class="btn '+(k==='hard'?'p':'')+'" onclick="pendTab(\'hard\')">University · Hard Copy ('+(t.hard||0)+')</button></div>'+
+    (rows.length?'<table><tr><th>Student</th><th>Course / University</th><th>Pending documents</th></tr>'+rows.map(function(r){return '<tr><td style="white-space:nowrap">'+av({name:r.name,photo_url:r.photo_url},'sav')+'<b>'+esc(r.name)+'</b></td><td>'+esc(r.course||'')+'<div style="color:var(--slate);font-size:12px">'+esc(r.university||'')+'</div></td><td>'+r[k].map(function(d){return  '<span class="pill '+(k==='soft'?'part':k==='student'?'warn':'due')+'" style="margin:2px 4px 2px 0;display:inline-block">'+esc(d)+'</span>';}).join('')+'<div style="color:var(--slate);font-size:12px">'+r[k].length+' of '+(k==='student'?r.student_required:r.required).length+' pending</div></td></tr>';}).join('')+'</table>':'<div class="empty">Nothing pending here.</div>');}
 var DOCS=[];
 function docSteps(d){var prov=ME.kind==='reference';return [
   ['Soft copy received',d.soft_received],['Soft copy shared',d.soft_shared,d.soft_shared_to],
@@ -313,7 +336,7 @@ function renderKhata(k){
   if((k.open_university||[]).length)h+='<h4 style="margin:18px 0 6px">University fees still to be paid</h4><table><tr><th>Student</th><th>Fee</th><th>Due</th><th class="num">Balance</th></tr>'+k.open_university.map(function(r){return '<tr><td>'+esc(r.student||'')+'</td><td>'+esc((r.university||'')+' - '+(r.fee_type||''))+'</td><td>'+fdate(r.due_date)+'</td><td class="num">'+inr(r.balance)+'</td></tr>';}).join('')+'</table>';
   document.getElementById('tab-khata').innerHTML=h;
 }
-function showTab(t){document.querySelectorAll('.tab').forEach(function(x){x.classList.toggle('on',x.dataset.t===t);});['students','pend','docs','commission','payouts','khata'].forEach(function(k){document.getElementById('tab-'+k).classList.toggle('hidden',k!==t);});}
+function showTab(t){document.querySelectorAll('.tab').forEach(function(x){x.classList.toggle('on',x.dataset.t===t);});['students','leads','pend','docs','commission','payouts','khata'].forEach(function(k){document.getElementById('tab-'+k).classList.toggle('hidden',k!==t);});}
 function copyLink(){var i=document.getElementById('ref-link');i.select();try{navigator.clipboard.writeText(i.value);}catch(e){document.execCommand('copy');}var b=event.target;b.textContent='Copied';setTimeout(function(){b.textContent='Copy';},1500);}
 function downloadQr(){
   var svg=document.querySelector('#qr svg');if(!svg)return;var xml=new XMLSerializer().serializeToString(svg);var img=new Image();

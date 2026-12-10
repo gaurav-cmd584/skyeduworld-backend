@@ -782,10 +782,17 @@ async function loadNotifications(){
 }
 function renderAnnouncements(list){var b=document.getElementById('ann-box');if(!b)return;b.innerHTML=(list||[]).map(function(a){return '<div class="ann">&#128227; <b>'+esc(a.title)+'</b><span class="ad">'+esc(String(a.created_at||'').slice(0,10))+'</span>'+(a.body?'<p>'+esc(a.body)+'</p>':'')+'</div>';}).join('');}
 function renderDocPendency(p){var b=document.getElementById('doc-pend');if(!b)return;
-  if(!p||(!p.soft.length&&!p.hard.length)){b.classList.add('hidden');return;}b.classList.remove('hidden');
+  p=p||{};var stu=p.student||[],soft=p.soft||[],hard=p.hard||[];
+  if(!stu.length&&!soft.length&&!hard.length){b.classList.add('hidden');return;}b.classList.remove('hidden');
   var e=function(v){return String(v==null?'':v).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});};
   var row=function(t,list,cls){return list.length?'<div style="margin-bottom:8px"><b style="font-size:13px">'+t+'</b><div style="margin-top:4px">'+list.map(function(d){return '<span class="pill '+cls+'" style="margin:2px 4px 2px 0">'+e(d)+'</span>';}).join('')+'</div></div>':'';};
-  b.innerHTML='<div style="background:#FFFBEB;border:1px solid #FDE68A;border-radius:12px;padding:12px 14px"><div style="font-weight:800;margin-bottom:6px">Awaited from the university</div>'+row('Soft copy',p.soft,'warn')+row('Hard copy',p.hard,'warn')+'<div style="font-size:12px;color:#64748B">These documents will be given to you once the university issues them.</div></div>';}
+  var h='';
+  if(stu.length)h+='<div style="background:#FFF1F2;border:1px solid #FECDD3;border-radius:12px;padding:12px 14px;margin-bottom:10px"><div style="font-weight:800;margin-bottom:6px">Documents you still need to submit ('+stu.length+')</div>'+row('',stu,'err')+'<div style="font-size:12px;color:#64748B">Upload them below, or give them to the institute.</div></div>';
+  if(soft.length||hard.length)h+='<div style="background:#FFFBEB;border:1px solid #FDE68A;border-radius:12px;padding:12px 14px"><div style="font-weight:800;margin-bottom:6px">Awaited from the university</div>'+row('Soft copy',soft,'warn')+row('Hard copy',hard,'warn')+'<div style="font-size:12px;color:#64748B">These documents will be given to you once the university issues them.</div></div>';
+  b.innerHTML=h;
+  var home=document.getElementById('home-doc-alert');
+  if(stu.length&&!home){var host=document.getElementById('pw-warn-card');if(host)host.insertAdjacentHTML('afterend','<div id="home-doc-alert" class="card" style="border-left:4px solid #E11D48;cursor:pointer" onclick="switchDashTab(\'documents\')"><b>'+stu.length+' document'+(stu.length>1?'s':'')+' pending from you.</b> <span style="color:#64748B">Open My Documents to upload.</span></div>');}
+  else if(!stu.length&&home)home.remove();}
 async function loadDashboard(){
   const me = await api('GET','/api/student/me');
   api('GET','/api/student/announcements').then(renderAnnouncements).catch(function(){});
