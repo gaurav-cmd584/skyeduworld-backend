@@ -1294,7 +1294,7 @@ def compute_pendency(t_id, student_ids=None, extra_sql='', extra_params=()):
     has = lambda r: any(r.get(k) for k in ('PHD', 'PG', 'UG')) or r.get('courses')
     if not has(rules) and not has(srules):
         return []
-    sql = f"""SELECT s.id, s.name, s.student_code, s.course, s.university, s.status, s.adm_date, s.photo_path FROM students s
+    sql = f"""SELECT s.id, s.name, s.student_code, s.mobile, s.course, s.university, s.status, s.adm_date, s.photo_path FROM students s
               WHERE s.tenant_id=%s AND LOWER(COALESCE(s.status,'active')) <> ALL(%s) {extra_sql}"""
     params = [t_id, list(PENDENCY_SKIP_STATUS)] + list(extra_params)
     if student_ids is not None:
@@ -1313,12 +1313,14 @@ def compute_pendency(t_id, student_ids=None, extra_sql='', extra_params=()):
             h['soft'] = True
         if d.get('hard_received_date') or d.get('hard_to_provider_date') or d.get('hard_to_student_date') or d.get('sent_date') or (d.get('received_date') and not d.get('soft_received_date')):
             h['hard'] = True
-    med, prov = {}, {}
+    med, prov, mph, pph = {}, {}, {}, {}
     try:
-        for r in q("SELECT DISTINCT ON (student_id) student_id, name FROM associates WHERE student_id = ANY(%s) AND parent_id IS NULL ORDER BY student_id, id", (ids,)):
-            med[r['student_id']] = r['name']
-        for r in q("SELECT DISTINCT ON (student_id) student_id, name FROM references_ WHERE student_id = ANY(%s) AND parent_id IS NULL ORDER BY student_id, id", (ids,)):
-            prov[r['student_id']] = r['name']
+        for r in q("""SELECT DISTINCT ON (a.student_id) a.student_id, COALESCE(pa.name, a.name) AS name, COALESCE(NULLIF(a.phone,''), pa.phone) AS phone FROM associates a
+                      LEFT JOIN parties pa ON pa.id=a.party_id WHERE a.student_id = ANY(%s) AND a.parent_id IS NULL ORDER BY a.student_id, a.id""", (ids,)):
+            med[r['student_id']] = r['name']; mph[r['student_id']] = r.get('phone')
+        for r in q("""SELECT DISTINCT ON (a.student_id) a.student_id, COALESCE(pa.name, a.name) AS name, COALESCE(NULLIF(a.phone,''), pa.phone) AS phone FROM references_ a
+                      LEFT JOIN parties pa ON pa.id=a.party_id WHERE a.student_id = ANY(%s) AND a.parent_id IS NULL ORDER BY a.student_id, a.id""", (ids,)):
+            prov[r['student_id']] = r['name']; pph[r['student_id']] = r.get('phone')
     except Exception:
         core.get_db().rollback()
     out = []
@@ -1331,6 +1333,7 @@ def compute_pendency(t_id, student_ids=None, extra_sql='', extra_params=()):
         if soft or hard or stu:
             out.append({'student_id': s['id'], 'name': s['name'], 'student_code': s.get('student_code'), 'course': s.get('course'),
                         'university': s.get('university'), 'adm_date': s.get('adm_date'), 'level': course_level(s.get('course')),
+                        'mobile': s.get('mobile'), 'mediator_phone': mph.get(s['id']), 'provider_phone': pph.get(s['id']),
                         'mediator': med.get(s['id']), 'provider': prov.get(s['id']), 'required': req, 'soft': soft, 'hard': hard,
                         'student_required': sreq, 'student': stu,
                         'has_photo': bool(s.get('photo_path'))})

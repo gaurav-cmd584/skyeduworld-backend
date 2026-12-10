@@ -1462,6 +1462,7 @@ def partner_doc_pendency():
     out = []
     for r in pend:
         x = {k: r.get(k) for k in ('student_id', 'name', 'course', 'university', 'soft', 'hard', 'required', 'student', 'student_required', 'adm_date')}
+        x['mobile'] = r.get('mobile')
         if p['kind'] == 'reference':
             x['mediator'] = None
         x['photo_url'] = f"/api/partner/students/{r['student_id']}/photo" if (show_photo and r.get('has_photo')) else None
