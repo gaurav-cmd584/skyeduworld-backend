@@ -27,7 +27,7 @@ input:focus{border-color:var(--sky);box-shadow:0 0 0 3px rgba(26,108,246,.12)}
 .top img{height:34px;border-radius:6px;background:#fff;padding:2px}
 .top .nm{font-weight:800;font-size:15px}.top .meta{font-size:12px;color:#94A3B8}
 .wrap{max-width:1100px;margin:0 auto;padding:22px}
-.stats{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin-bottom:16px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:16px}
 .stat{background:#fff;border:1px solid var(--bd);border-radius:14px;padding:14px 16px;border-top:3px solid var(--sky)}
 .stat .l{font-size:11px;font-weight:700;color:var(--slate);text-transform:uppercase;letter-spacing:.4px}.stat .v{font-size:22px;font-weight:800;margin-top:4px}
 .stat.g{border-top-color:var(--ok)}.stat.a{border-top-color:var(--warn)}.stat.r{border-top-color:var(--err)}
@@ -51,6 +51,7 @@ table{width:100%;border-collapse:collapse;font-size:13px}th{text-align:left;font
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}@media(max-width:600px){.grid2{grid-template-columns:1fr}}
 select,textarea{width:100%;padding:10px 12px;border:1.5px solid var(--bd);border-radius:9px;font-size:14px;font-family:inherit;outline:none;background:#fff}
 .modal.wide{max-width:720px;max-height:90vh;overflow:auto}.docrow{display:flex;gap:10px;align-items:center;padding:8px 0;border-bottom:1px solid var(--bd);font-size:13px}.docrow span{flex:1}
+.ov{display:grid;grid-template-columns:1.4fr 1fr;gap:16px;margin-bottom:16px}.ov .card{margin:0}@media(max-width:900px){.ov{grid-template-columns:1fr}}.rs{display:flex;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid var(--bd);font-size:13.5px}.rs:last-child{border-bottom:0}.rs .av{width:32px;height:32px;border-radius:50%;background:#EFF6FF;color:#1A6CF6;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:13px;flex:none}.rs .nm2{flex:1;min-width:0}.rs .nm2 div{color:var(--slate);font-size:12px}.bar{height:8px;background:#E2E8F0;border-radius:6px;overflow:hidden;margin:6px 0 4px}.bar i{display:block;height:100%;background:#10B981}.kv{display:flex;justify-content:space-between;padding:7px 0;font-size:13.5px;border-bottom:1px dashed var(--bd)}.kv:last-child{border-bottom:0}.kv b{font-weight:700}.steps{margin:6px 0 0;padding-left:18px;font-size:13.5px;line-height:1.9;color:#334155}.pill.due{background:#FEF3C7;color:#92400E}.pill.part{background:#E0F2FE;color:#075985}.pill.nf{background:#F1F5F9;color:#475569}
 .addbar{display:flex;align-items:center;gap:12px;justify-content:space-between;flex-wrap:wrap}
 </style>
 </head>
@@ -77,7 +78,8 @@ select,textarea{width:100%;padding:10px 12px;border:1.5px solid var(--bd);border
   </div>
   <div class="wrap">
     <div class="stats" id="stats"></div>
-    <div class="card">
+    <div class="ov" id="overview"></div>
+    <div class="card" id="ref-card">
       <h2>Your Referral Link</h2>
       <div class="sub">Students who register through this link are added to your account automatically.</div>
       <div class="ref">
@@ -95,7 +97,7 @@ select,textarea{width:100%;padding:10px 12px;border:1.5px solid var(--bd);border
     <div class="ann-box" id="ann-box"></div>
     <div class="card hidden" id="add-card"><div class="addbar"><div><h2 style="margin:0">Submit a New Admission</h2><div class="sub">Fill in the student's details and documents. The institute reviews it and confirms the admission.</div></div><button class="btn p" onclick="openAdd()">+ Add Student</button></div></div>
     <div class="card">
-      <div class="tabs"><div class="tab on" data-t="students" onclick="showTab('students')">Students</div><div class="tab" data-t="commission" onclick="showTab('commission')">Commission</div><div class="tab" data-t="payouts" onclick="showTab('payouts')">Payouts</div><div class="tab hidden" data-t="khata" id="tab-btn-khata" onclick="showTab('khata')">Account Statement</div></div>
+      <div class="tabs" id="tabs"><div class="tab on" data-t="students" onclick="showTab('students')">Students</div><div class="tab" data-t="commission" onclick="showTab('commission')">Earnings</div><div class="tab" data-t="payouts" onclick="showTab('payouts')">Payments Received</div><div class="tab hidden" data-t="khata" id="tab-btn-khata" onclick="showTab('khata')">Account Statement</div></div>
       <div class="tw" id="tab-students"></div>
       <div class="tw hidden" id="tab-commission"></div>
       <div class="tw hidden" id="tab-payouts"></div>
@@ -154,7 +156,7 @@ var ME=null;
 async function doLogin(){
   var b=document.getElementById('l-btn');b.disabled=true;
   try{var r=await api('POST','/api/partner/login',{email:document.getElementById('l-email').value.trim(),password:document.getElementById('l-pass').value,client_code:document.getElementById('l-code').value.trim()});
-    await load();if(r.must_change_password)openPw(true);}
+    await load();}
   catch(e){if(e.data&&e.data.need_client_code)document.getElementById('l-code-wrap').classList.remove('hidden');msg('l-msg',e.message,false);}
   b.disabled=false;
 }
@@ -189,28 +191,56 @@ async function upDoc(i,f){if(!f||!ADD_ID)return;var st=document.getElementById('
   st.textContent=r.ok?'✓ Uploaded':(j.error||'Upload failed');st.style.color=r.ok?'#047857':'#E11D48';}
 async function load(){
   ME=await api('GET','/api/partner/me');
-  loadOpts().then(function(o){document.getElementById('add-card').classList.toggle('hidden',!o.can_add_students);});
-  api('GET','/api/partner/announcements').then(renderAnnouncements).catch(function(){});
+  var PM=ME.perms||{};
+  loadOpts().then(function(o){document.getElementById('add-card').classList.toggle('hidden',!o.can_add_students);if(ME)renderOverview();});
+  if(PM.view_announcements!==false)api('GET','/api/partner/announcements').then(renderAnnouncements).catch(function(){});else renderAnnouncements([]);
   document.getElementById('auth').classList.add('hidden');document.getElementById('app').classList.remove('hidden');
   document.getElementById('t-inst').textContent=ME.institute||'';document.title='Partner Portal - '+(ME.institute||'');
-  document.getElementById('t-who').textContent=ME.name+' · '+(ME.kind==='associate'?'University Mediator':'Admission Provider')+' · Code '+ME.ref_code;
+  document.getElementById('t-who').textContent=ME.name+' · Code '+ME.ref_code;
   var lg=document.getElementById('t-logo');if(ME.logo_url){lg.src=ME.logo_url;lg.classList.remove('hidden');}
   var s=ME.stats;
-  document.getElementById('stats').innerHTML=[['Students referred',s.students,''],['Admitted',s.admitted,'g'],['Commission',inr(s.decided),''],['Received',inr(s.paid),'g'],['Pending',inr(s.pending),s.pending>0?'a':'g']].map(function(x){return '<div class="stat '+x[2]+'"><div class="l">'+x[0]+'</div><div class="v">'+x[1]+'</div></div>';}).join('');
+  var cards=[['Students',s.students,''],['Admitted',s.admitted,'g'],['Awaiting Review',s.awaiting||0,(s.awaiting||0)>0?'a':'']];
+  if(PM.view_earnings!==false)cards=cards.concat([['Total Earnings',inr(s.decided),''],['Received',inr(s.paid),'g'],['Balance Due',inr(s.pending),s.pending>0?'a':'g']]);
+  if(ME.show_fees)cards.push(['Student Fees Pending',inr(s.fee_pending||0),(s.fee_pending||0)>0?'a':'g']);
+  document.getElementById('stats').innerHTML=cards.map(function(x){return '<div class="stat '+x[2]+'"><div class="l">'+x[0]+'</div><div class="v">'+x[1]+'</div></div>';}).join('');
+  renderOverview();
+  document.getElementById('ref-card').classList.toggle('hidden',!ME.link);
+  ['students','commission','payouts'].forEach(function(t){var k={students:'view_students',commission:'view_earnings',payouts:'view_payments'}[t];var b=document.querySelector('.tab[data-t="'+t+'"]');if(b)b.classList.toggle('hidden',PM[k]===false);});
+  var first=['students','commission','payouts','khata'].find(function(t){var b=document.querySelector('.tab[data-t="'+t+'"]');return b&&!b.classList.contains('hidden')&&(t!=='khata'||ME.khata);});
+  if(!ME.link){}else{
   document.getElementById('ref-link').value=ME.link;
   document.getElementById('wa-share').href='https://wa.me/?text='+encodeURIComponent('Register for admission with '+(ME.institute||'us')+': '+ME.link);
   document.getElementById('clicks').textContent='Link opened '+(ME.clicks||0)+' time(s)';
   var q=document.getElementById('qr');if(typeof qrcode==='function'){var qq=qrcode(0,'M');qq.addData(ME.link);qq.make();q.innerHTML=qq.createSvgTag({cellSize:4,margin:2,scalable:true});}
-  document.getElementById('tab-students').innerHTML=ME.students.length?'<table><tr><th>Student</th><th>Course</th><th>University</th><th>Status</th><th>Registered</th></tr>'+ME.students.map(function(r){var st=r.status==='Draft'?'Awaiting institute':(r.status||'—');return '<tr><td><b>'+esc(r.name)+'</b></td><td>'+esc(r.course||'—')+'</td><td>'+esc(r.university||'—')+'</td><td><span class="pill '+(st==='Active'?'ok':'')+'">'+esc(st)+'</span></td><td>'+fdate(r.created_at)+'</td></tr>';}).join('')+'</table>':'<div class="empty">No students yet. Share your referral link to get started.</div>';
-  document.getElementById('tab-commission').innerHTML=ME.commission.length?'<table><tr><th>Student</th><th>Details</th><th>Date</th><th class="num">Commission</th><th class="num">Received</th><th class="num">Pending</th><th>Status</th></tr>'+ME.commission.map(function(r){var p=Math.max(Number(r.amount||0)-Number(r.paid_amount||0),0);return '<tr><td>'+esc(r.student||'—')+'</td><td>'+esc(r.detail||'')+'</td><td>'+fdate(r.pay_date)+'</td><td class="num">'+inr(r.amount)+'</td><td class="num">'+inr(r.paid_amount)+'</td><td class="num">'+inr(p)+'</td><td><span class="pill '+(p>0?'warn':'ok')+'">'+(p>0?'Pending':'Paid')+'</span></td></tr>';}).join('')+'</table>':'<div class="empty">No commission entries yet.</div>';
+  }
+  document.getElementById('tab-students').innerHTML=ME.students.length?'<table><tr><th>Student</th><th>Course</th><th>University</th>'+(ME.show_fees?'<th class="num">Total Fee</th><th class="num">Paid</th><th class="num">Pending</th>':'')+'<th>Status</th><th>Registered</th></tr>'+ME.students.map(function(r){var st=r.status==='Draft'?'Awaiting institute':(r.status||'—');return '<tr><td><b>'+esc(r.name)+'</b></td><td>'+esc(r.course||'—')+'</td><td>'+esc(r.university||'—')+'</td>'+(ME.show_fees?'<td class="num">'+inr(r.total_fee)+'</td><td class="num">'+inr(r.fee_paid)+'</td><td class="num"><b style="color:'+(r.fee_pending>0?'#b45309':'#15803d')+'">'+inr(r.fee_pending)+'</b></td>':'')+'<td><span class="pill '+(st==='Active'?'ok':'')+'">'+esc(st)+'</span></td><td>'+fdate(r.created_at)+'</td></tr>';}).join('')+'</table>':'<div class="empty">No students yet. Share your referral link to get started.</div>';
+  document.getElementById('tab-commission').innerHTML=ME.commission.length?'<table><tr><th>Student</th><th>Details</th><th>Date</th><th class="num">Earning</th><th class="num">Received</th><th class="num">Balance</th><th>Status</th></tr>'+ME.commission.map(function(r){var a=Number(r.amount||0),pd=Number(r.paid_amount||0),p=Math.max(a-pd,0),st=earnStatus(a,pd);return '<tr><td>'+esc(r.student||'—')+'</td><td>'+esc(r.detail||'')+'</td><td>'+fdate(r.pay_date||r.created_at)+'</td><td class="num">'+(a>0?inr(a):'—')+'</td><td class="num">'+inr(pd)+'</td><td class="num">'+inr(p)+'</td><td><span class="pill '+st[1]+'">'+st[0]+'</span></td></tr>';}).join('')+'</table>':'<div class="empty">No earnings yet. They appear here once the institute confirms an admission.</div>';
+  if(first)showTab(first);document.getElementById('tabs').parentNode.classList.toggle('hidden',!first);
   renderKhata(ME.khata);
-  document.getElementById('tab-payouts').innerHTML=ME.payouts.length?'<table><tr><th>Date</th><th>Mode</th><th>Remarks</th><th class="num">Amount</th></tr>'+ME.payouts.map(function(r){return '<tr><td>'+fdate(r.pay_date)+'</td><td>'+esc(r.pay_mode||'—')+'</td><td>'+esc(r.remarks||'')+'</td><td class="num">'+inr(r.amount)+'</td></tr>';}).join('')+'</table>':'<div class="empty">No payouts recorded yet.</div>';
+  document.getElementById('tab-payouts').innerHTML=ME.payouts.length?'<table><tr><th>Date</th><th>Mode</th><th>Remarks</th><th class="num">Amount</th></tr>'+ME.payouts.map(function(r){return '<tr><td>'+fdate(r.pay_date)+'</td><td>'+esc(r.pay_mode||'—')+'</td><td>'+esc(r.remarks||'')+'</td><td class="num">'+inr(r.amount)+'</td></tr>';}).join('')+'</table>':'<div class="empty">No payments received yet.</div>';
+}
+function earnStatus(a,pd){if(a<=0)return ['Not fixed yet','nf'];if(pd>=a)return ['Paid','ok'];if(pd>0)return ['Partly paid','part'];return ['Due','due'];}
+function renderOverview(){
+  var PM=ME.perms||{},s=ME.stats,L=[],R=[];
+  var st=(ME.students||[]).slice(0,5);
+  if(PM.view_students!==false){
+    L.push('<div class="card"><h2>Recent Students</h2>'+(st.length?st.map(function(r){var t=r.status==='Draft'?'Awaiting institute':(r.status||'—');return '<div class="rs"><div class="av">'+esc((r.name||'?').trim().charAt(0).toUpperCase())+'</div><div class="nm2"><b>'+esc(r.name)+'</b><div>'+esc([r.course,r.university].filter(Boolean).join(' · ')||'—')+'</div></div><span class="pill '+(t==='Active'?'ok':(t==='Awaiting institute'?'due':''))+'">'+esc(t)+'</span></div>';}).join(''):'<div class="sub" style="margin-top:6px">No students yet.</div><ol class="steps">'+(ME.link?'<li>Share your referral link or QR code with students.</li>':'')+((OPTS&&OPTS.can_add_students)?'<li>Or use <b>+ Add Student</b> to send an admission yourself.</li>':'')+'<li>The institute reviews it and confirms the admission.</li>'+(PM.view_earnings!==false?'<li>Your earnings and payments then appear here.</li>':'')+'</ol>')+'</div>');
+  }
+  if(PM.view_earnings!==false){
+    var pc=s.decided>0?Math.min(100,Math.round(s.paid*100/s.decided)):0;
+    R.push('<div class="card"><h2>Earnings Summary</h2><div class="bar"><i style="width:'+pc+'%"></i></div><div class="sub" style="margin:0 0 8px">'+pc+'% received</div>'+
+      '<div class="kv"><span>Total earnings</span><b>'+inr(s.decided)+'</b></div><div class="kv"><span>Received</span><b style="color:#047857">'+inr(s.paid)+'</b></div><div class="kv"><span>Balance due</span><b style="color:'+(s.pending>0?'#B45309':'#047857')+'">'+inr(s.pending)+'</b></div>'+
+      (ME.payouts&&ME.payouts.length?'<div class="kv"><span>Last payment</span><b>'+inr(ME.payouts[0].amount)+' · '+fdate(ME.payouts[0].pay_date)+'</b></div>':'')+'</div>');
+  } else {
+    R.push('<div class="card"><h2>Admissions</h2><div class="kv"><span>Total students</span><b>'+s.students+'</b></div><div class="kv"><span>Admitted</span><b>'+s.admitted+'</b></div><div class="kv"><span>Awaiting review</span><b>'+(s.awaiting||0)+'</b></div></div>');
+  }
+  var ov=document.getElementById('overview');ov.innerHTML=L.concat(R).join('');ov.style.gridTemplateColumns=(L.length&&R.length)?'':'1fr';
 }
 function renderKhata(k){
   var btn=document.getElementById('tab-btn-khata');if(!k){btn.classList.add('hidden');return;}btn.classList.remove('hidden');
   var sm=k.summary||{},bal=Number(sm.balance||0);
-  var h='<div style="display:flex;gap:10px;flex-wrap:wrap;margin:4px 0 12px">'+[['Commission',inr(sm.commission)],['Paid to you',inr(sm.paid)],['Advance',inr(sm.advance)],[bal>=0?'Balance due to you':'Advance with you',inr(Math.abs(bal))]].map(function(x){return '<div class="stat"><div class="l">'+x[0]+'</div><div class="v" style="font-size:16px">'+x[1]+'</div></div>';}).join('')+'</div>';
-  h+=(k.lines||[]).length?'<table><tr><th>Date</th><th>Type</th><th>Particulars</th><th class="num">Commission</th><th class="num">Paid</th><th class="num">Balance</th></tr>'+k.lines.map(function(l){return '<tr><td>'+fdate(l.date)+'</td><td>'+esc(l.type)+'</td><td>'+esc(l.particulars||'')+(l.ref?' <span style="color:var(--slate)">('+esc(l.ref)+')</span>':'')+'</td><td class="num">'+(Number(l.debit)?inr(l.debit):'')+'</td><td class="num">'+(Number(l.credit)?inr(l.credit):'')+'</td><td class="num"><b>'+inr(l.balance)+'</b></td></tr>';}).join('')+'</table>':'<div class="empty">No entries yet.</div>';
+  var h='<div style="display:flex;gap:10px;flex-wrap:wrap;margin:4px 0 12px">'+[['Total Earnings',inr(sm.commission)],['Paid to you',inr(sm.paid)],['Advance',inr(sm.advance)],[bal>=0?'Balance due to you':'Advance with you',inr(Math.abs(bal))]].map(function(x){return '<div class="stat"><div class="l">'+x[0]+'</div><div class="v" style="font-size:16px">'+x[1]+'</div></div>';}).join('')+'</div>';
+  h+=(k.lines||[]).length?'<table><tr><th>Date</th><th>Type</th><th>Particulars</th><th class="num">Earning</th><th class="num">Paid</th><th class="num">Balance</th></tr>'+k.lines.map(function(l){return '<tr><td>'+fdate(l.date)+'</td><td>'+esc(l.type==='Commission'?'Earning':l.type)+'</td><td>'+esc(l.particulars||'')+(l.ref?' <span style="color:var(--slate)">('+esc(l.ref)+')</span>':'')+'</td><td class="num">'+(Number(l.debit)?inr(l.debit):'')+'</td><td class="num">'+(Number(l.credit)?inr(l.credit):'')+'</td><td class="num"><b>'+inr(l.balance)+'</b></td></tr>';}).join('')+'</table>':'<div class="empty">No entries yet.</div>';
   if((k.university_paid||[]).length)h+='<h4 style="margin:18px 0 6px">University fees paid through you</h4><table><tr><th>Date</th><th>Student</th><th>Details</th><th class="num">Amount</th></tr>'+k.university_paid.map(function(r){return '<tr><td>'+fdate(r.date)+'</td><td>'+esc(r.student||'')+'</td><td>'+esc(r.detail||'')+'</td><td class="num">'+inr(r.amount)+'</td></tr>';}).join('')+'</table>';
   if((k.open_university||[]).length)h+='<h4 style="margin:18px 0 6px">University fees still to be paid</h4><table><tr><th>Student</th><th>Fee</th><th>Due</th><th class="num">Balance</th></tr>'+k.open_university.map(function(r){return '<tr><td>'+esc(r.student||'')+'</td><td>'+esc((r.university||'')+' - '+(r.fee_type||''))+'</td><td>'+fdate(r.due_date)+'</td><td class="num">'+inr(r.balance)+'</td></tr>';}).join('')+'</table>';
   document.getElementById('tab-khata').innerHTML=h;
@@ -231,7 +261,7 @@ async function changePw(){
   catch(e){msg('pw-msg',e.message,false);}
 }
 document.getElementById('l-pass').addEventListener('keydown',function(e){if(e.key==='Enter')doLogin();});
-(async function(){try{await load();if(ME.must_change_password)openPw(true);}catch(e){}})();
+(async function(){try{await load();}catch(e){}})();
 </script>
 </body>
 </html>

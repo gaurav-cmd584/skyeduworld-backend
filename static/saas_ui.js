@@ -883,6 +883,36 @@ var _st=saveTenant;saveTenant=async function(){
   modal('m-tadmin','Client Created · '+escH(t.name),adminCredsHtml(t,r,b.mobile),'<button class="btn btn-p" onclick="closeM(\'m-tadmin\')">Done</button>',640);loadTenants();
 };
 
+
+/* ------------------------------------------------------------------ Partner Access: "Portal Access" tab (what each partner can see / do) */
+var PA_SHORT={view_students:'Students',add_students:'Add Admissions',upload_documents:'Upload Docs',show_fees:'Student Fees',view_earnings:'Earnings',view_payments:'Payments',view_statement:'Statement',referral_link:'Referral Link',view_announcements:'Announcements'};
+var PA={perms:[],partners:[],sel:{}};
+function paTabs(){
+  var v=$('view-partners');if(!v||$('pa-tabs'))return;
+  var card=v.querySelector('.card');
+  card.insertAdjacentHTML('beforebegin','<div class="acct-tabs" id="pa-tabs" style="margin-bottom:14px"><button class="acct-tab active" data-k="list" onclick="paShow(\'list\')">Partners</button><button class="acct-tab" data-k="access" onclick="paShow(\'access\')">Portal Access</button></div>');
+  card.id=card.id||'pa-list-card';
+  card.insertAdjacentHTML('afterend','<div class="card" id="pa-access-card" style="display:none"><div class="card-hd"><div><div class="card-title">Portal Access <span class="tip" data-tip="Choose what each mediator or provider can see and do in the Partner Portal. Tick partners on the left to change many at once.">i</span></div><div class="card-sub">What each partner can see and do in the Partner Portal</div></div></div><div id="pa-bulk" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:0 18px 12px"></div><div class="tw"><table><thead id="pa-head"></thead><tbody id="pa-body"></tbody></table></div></div>');
+}
+window.paShow=function(k){paTabs();document.querySelectorAll('#pa-tabs .acct-tab').forEach(function(b){b.classList.toggle('active',b.dataset.k===k);});
+  var lc=$('view-partners').querySelector('.card:not(#pa-access-card)');if(lc)lc.style.display=k==='list'?'':'none';$('pa-access-card').style.display=k==='access'?'':'none';if(k==='access')paLoad();};
+window.paLoad=async function(){var r=await api('GET','/partners/access');if(!r)return;PA.perms=r.perms||[];PA.partners=r.partners||[];
+  var keep={};PA.partners.forEach(function(p){if(PA.sel[p.id])keep[p.id]=1;});PA.sel=keep;paRender();};
+function paRender(){
+  var all=PA.partners.length&&PA.partners.every(function(p){return PA.sel[p.id];});
+  $('pa-head').innerHTML='<tr><th style="width:34px"><input type="checkbox" '+(all?'checked':'')+' onchange="paSelAll(this.checked)" title="Select all"></th><th>Partner</th>'+PA.perms.map(function(x){return '<th style="text-align:center;white-space:nowrap">'+escH(PA_SHORT[x.key]||x.key)+' <span class="tip" data-tip="'+escH(x.label)+'">i</span></th>';}).join('')+'</tr>';
+  $('pa-body').innerHTML=PA.partners.length?PA.partners.map(function(p){return '<tr><td><input type="checkbox" '+(PA.sel[p.id]?'checked':'')+' onchange="paSel('+p.id+',this.checked)"></td><td><b>'+escH(p.name)+'</b><div class="cm" style="font-size:11.5px">'+(p.kind==='associate'?'Mediator':'Provider')+(p.is_active?'':' · Disabled')+'</div></td>'+
+    PA.perms.map(function(x){return '<td style="text-align:center"><input type="checkbox" style="width:17px;height:17px;cursor:pointer" '+(p.perms[x.key]?'checked':'')+' onchange="paSet(['+p.id+'],\''+x.key+'\',this.checked)"></td>';}).join('')+'</tr>';}).join(''):'<tr><td colspan="'+(PA.perms.length+2)+'" style="text-align:center;padding:18px" class="cm">No partner logins yet. Create one in the Partners tab.</td></tr>';
+  var n=Object.keys(PA.sel).length;
+  $('pa-bulk').innerHTML=n?'<b style="font-size:13px">'+n+' selected:</b><select class="fs" id="pa-bk" style="width:auto"><option value="*">All access</option>'+PA.perms.map(function(x){return '<option value="'+x.key+'">'+escH(PA_SHORT[x.key])+'</option>';}).join('')+'</select><button class="btn btn-p btn-sm" onclick="paBulk(true)">Allow</button><button class="btn btn-g btn-sm" onclick="paBulk(false)">Block</button>':'<span class="cm" style="font-size:12.5px">Tick partners to change their access together, or click a box to change one partner.</span>';
+}
+window.paSel=function(id,on){if(on)PA.sel[id]=1;else delete PA.sel[id];paRender();};
+window.paSelAll=function(on){PA.sel={};if(on)PA.partners.forEach(function(p){PA.sel[p.id]=1;});paRender();};
+window.paSet=async function(ids,key,on){var perms={};if(key==='*')PA.perms.forEach(function(x){perms[x.key]=on;});else perms[key]=on;
+  var r=await api('POST','/partners/access',{ids:ids,perms:perms});if(r&&r.success){toast('Access updated'+(ids.length>1?' for '+ids.length+' partners':''),'ok');}await paLoad();};
+window.paBulk=function(on){var ids=Object.keys(PA.sel).map(Number);if(!ids.length)return;paSet(ids,$('pa-bk').value,on);};
+var _lp=loadPartners;loadPartners=async function(){var r=await _lp.apply(this,arguments);paTabs();if($('pa-access-card')&&$('pa-access-card').style.display!=='none')paLoad();return r;};
+
 })();
 // accept workbooks that still use the old sheet names "Associates" / "References"
 var _pam=parseAndPreviewMulti;
@@ -1190,13 +1220,14 @@ ptNames=async function(){
   sel.innerHTML='<option value="">'+(list.length?'Choose from your '+(kind==='associate'?'mediators':'providers')+' ('+list.length+')…':'No '+(kind==='associate'?'mediators':'providers')+' yet - type a name below')+'</option>'+list.map(function(x){return '<option>'+escH(x.name)+'</option>';}).join('');
   sel.style.display=v('pt-id')?'none':'';
   if($('pt-addst')&&!v('pt-id'))$('pt-addst').checked=true;
-  if(!$('pt-addst')){var w=$('pt-send-wrap')||$('pt-active-wrap');if(w)w.insertAdjacentHTML('afterend','<div class="fg full"><label class="chk"><input type="checkbox" id="pt-addst" checked> Allow this partner to submit new admissions from the Partner Portal</label></div>');}
+  if(!$('pt-addst')){var w=$('pt-send-wrap')||$('pt-active-wrap');if(w)w.insertAdjacentHTML('afterend','<div class="fg full"><label class="chk"><input type="checkbox" id="pt-addst" checked> Allow this partner to submit new admissions from the Partner Portal</label></div><div class="fg full"><label class="chk"><input type="checkbox" id="pt-fees"> Show their students’ fees (total, paid, pending) in the Partner Portal</label></div>');}
+  if($('pt-fees')&&!v('pt-id'))$('pt-fees').checked=false;
 };
 var _ptEdit=editPartner;editPartner=function(id){_ptEdit.apply(this,arguments);var p=(window._partners||[]).find(function(x){return x.id===id;})||{};
-  if(!$('pt-addst'))ptNames();setTimeout(function(){if($('pt-addst'))$('pt-addst').checked=p.can_add_students!==false;if($('pt-name-pick'))$('pt-name-pick').style.display='none';},50);};
+  if(!$('pt-addst'))ptNames();setTimeout(function(){if($('pt-addst'))$('pt-addst').checked=p.can_add_students!==false;if($('pt-fees'))$('pt-fees').checked=!!p.show_student_fees;if($('pt-name-pick'))$('pt-name-pick').style.display='none';},50);};
 var _apiPt=api;
 api=async function(method,path,body){
-  if(body&&typeof body==='object'&&((method==='POST'&&path==='/partners')||(method==='PUT'&&/^\/partners\/\d+$/.test(path)))&&$('pt-addst')&&$('m-partner-acc')&&$('m-partner-acc').classList.contains('open'))body.can_add_students=$('pt-addst').checked;
+  if(body&&typeof body==='object'&&((method==='POST'&&path==='/partners')||(method==='PUT'&&/^\/partners\/\d+$/.test(path)))&&$('pt-addst')&&$('m-partner-acc')&&$('m-partner-acc').classList.contains('open')){body.can_add_students=$('pt-addst').checked;if($('pt-fees'))body.show_student_fees=$('pt-fees').checked;}
   return _apiPt.apply(this,arguments);
 };
 
