@@ -1871,6 +1871,7 @@ def add_student():
     if row:
         assign_student_code(row['id'])
         save_phd_topic(row['id'], d)
+        ensure_phd_tracking(row['id'])
         row = q('SELECT * FROM students WHERE id=%s', (row['id'],), one=True)
     warnings = []
     if row and isinstance(d.get('fee_components'), list):
@@ -1985,6 +1986,7 @@ def update_student(sid):
     if isinstance(d.get('commissions'), dict):
         warnings += _sync_commissions(sid, d['commissions'])
     save_phd_topic(sid, d)
+    ensure_phd_tracking(sid)
     row = q('SELECT * FROM students WHERE id=%s', (sid,), one=True)
     log_action('Edit','Student',sid,row.get('name'), diff_rows(existing, row, ['name','father','mother','dob','gender','mobile','email','aadhar','address','state','district','pincode','course','branch','subject','university','batch','enroll_no','roll_no','adm_date','status','total_fee','univ_fee','apaar_id','remarks']))
     out = serialize(row); out['warnings'] = warnings
@@ -1996,6 +1998,11 @@ TOPIC_STATUSES = ('Proposed', 'Submitted', 'Approved', 'Changed', 'Rejected')
 def is_phd_course(course):
     c = re.sub(r'[^a-z]', '', str(course or '').lower())
     return c.startswith('phd') or 'doctor' in c
+
+def ensure_phd_tracking(sid):
+    sp = sys.modules.get('student_portal')
+    if sp and hasattr(sp, 'ensure_phd_tracking'):
+        sp.ensure_phd_tracking(sid)
 
 def save_phd_topic(sid, d):
     """Research topic is kept only for Ph.D students."""
@@ -2585,7 +2592,7 @@ def convert_lead(lid):
     row = q_ret("INSERT INTO students (tenant_id,created_by,session_id,name,mobile,email,course,university,status,adm_date) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'Active',CURRENT_DATE) RETURNING *",
                 (lead.get('tenant_id') or current_tenant_id(), session['user_id'], active_sess['id'] if active_sess else None, lead['name'],lead['mobile'],lead['email'],lead['course'],lead['university']))
     if row:
-        assign_student_code(row['id'])
+        assign_student_code(row['id']); ensure_phd_tracking(row['id'])
         row = q('SELECT * FROM students WHERE id=%s', (row['id'],), one=True)
         q("UPDATE leads SET status='Converted', converted_to=%s WHERE id=%s", (row['id'],lid), commit=True)
         log_action('Convert','Lead',lid,lead['name'])
@@ -5095,7 +5102,7 @@ def import_multi():
                 else:
                     new_student = q_ret("""INSERT INTO students (tenant_id,created_by,session_id,external_id,name,father,mother,dob,gender,mobile,email,aadhar,address,course,subject,university,batch,enroll_no,roll_no,adm_date,remarks,total_fee,paid,univ_fee,import_key,status) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,0,%s,%s,'Active') RETURNING id""",
                       (tid,uid,active_sess['id'] if active_sess else None,d['external_id'],d['name'],d['father'],d['mother'],d['dob'],d['gender'],d['mobile'],d['email'],d['aadhar'],d['address'],d['course'],d['subject'],d['university'],d['batch'],d['enroll_no'],d['roll_no'],d['adm_date'],d['remarks'],d['total_fee'],d['univ_fee'],imp_key))
-                    if new_student: assign_student_code(new_student['id'])
+                    if new_student: assign_student_code(new_student['id']); ensure_phd_tracking(new_student['id'])
                     stats['students_created'] += 1
             except Exception as row_ex:
                 get_db().rollback()
@@ -5261,7 +5268,7 @@ def import_students():
             univ_fee=parse_amount(d.get('univ_fee'))
             row=q_ret("""INSERT INTO students (tenant_id,created_by,session_id,name,father,mother,dob,gender,mobile,email,aadhar,address,course,subject,university,batch,enroll_no,roll_no,adm_date,remarks,total_fee,paid,univ_fee,pay_mode,utr,doc_notes,status) VALUES (%s,%s,(SELECT id FROM academic_sessions WHERE is_active=TRUE AND tenant_id=%s LIMIT 1),%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""", (tid,uid,tid,d.get('name'),d.get('father'),d.get('mother'),parse_date_value(d.get('dob')),d.get('gender'),d.get('mobile'),d.get('email'),d.get('aadhar'),d.get('address'),d.get('course'),d.get('subject'),d.get('university'),d.get('batch'),d.get('enroll_no'),d.get('roll_no'),parse_date_value(d.get('adm_date')),d.get('remarks') or d.get('student_remarks'),student_total,legacy_paid,univ_fee,d.get('pay_mode'),d.get('utr'),d.get('doc_notes'),'Active'))
             sid=row['id']
-            assign_student_code(sid)
+            assign_student_code(sid); ensure_phd_tracking(sid)
             student_payments=collect_numbered_payments(d,'pay',5,d.get('fee_type') or 'Initial Payment',d.get('pay_mode') or 'Cash') or parse_payment_entries(d.get('student_payments') or d.get('fee_payments'), d.get('fee_type') or 'Initial Payment', d.get('pay_mode') or 'Cash')
             if not student_payments and legacy_paid>0:
                 student_payments=[{'date':parse_date_value(d.get('payment_date')) or date.today().isoformat(),'fee_type':d.get('fee_type') or 'Initial Payment','amount':legacy_paid,'mode':d.get('pay_mode') or 'Cash','ref':d.get('utr') or '','remarks':d.get('student_fee_remarks') or d.get('remarks') or 'Imported'}]

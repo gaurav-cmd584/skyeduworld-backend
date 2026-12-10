@@ -63,6 +63,19 @@ def ensure_schema():
         "ALTER TABLE documents ADD COLUMN IF NOT EXISTS returned_date DATE",
         "ALTER TABLE documents ADD COLUMN IF NOT EXISTS ref_no TEXT",
         "ALTER TABLE documents ADD COLUMN IF NOT EXISTS remarks TEXT",
+        # university documents: soft copy first, then hard copy (mediator -> institute -> provider -> student)
+        "ALTER TABLE documents ADD COLUMN IF NOT EXISTS soft_received_date DATE",
+        "ALTER TABLE documents ADD COLUMN IF NOT EXISTS soft_received_from TEXT",
+        "ALTER TABLE documents ADD COLUMN IF NOT EXISTS soft_shared_date DATE",
+        "ALTER TABLE documents ADD COLUMN IF NOT EXISTS soft_shared_to TEXT",
+        "ALTER TABLE documents ADD COLUMN IF NOT EXISTS soft_shared_via TEXT",
+        "ALTER TABLE documents ADD COLUMN IF NOT EXISTS hard_received_date DATE",
+        "ALTER TABLE documents ADD COLUMN IF NOT EXISTS hard_received_from TEXT",
+        "ALTER TABLE documents ADD COLUMN IF NOT EXISTS hard_to_provider_date DATE",
+        "ALTER TABLE documents ADD COLUMN IF NOT EXISTS hard_to_provider TEXT",
+        "ALTER TABLE documents ADD COLUMN IF NOT EXISTS hard_via TEXT",
+        "ALTER TABLE documents ADD COLUMN IF NOT EXISTS hard_to_student_date DATE",
+        "ALTER TABLE documents ADD COLUMN IF NOT EXISTS hard_to_student_by TEXT",
     ]
     for sql in stmts:
         try:
@@ -701,8 +714,59 @@ def doc_status(direction, d):
         if d.get('returned_date'): return 'Returned to Student'
         if d.get('sent_date'): return 'Submitted to University'
         return 'Received from Student'
-    if d.get('sent_date'): return 'Delivered to Student'
+    if d.get('hard_to_student_date') or d.get('sent_date'): return 'Delivered to Student'
+    if d.get('hard_to_provider_date'): return 'Hard copy with Provider'
+    if d.get('hard_received_date'): return 'Hard copy received'
+    if d.get('soft_shared_date'): return 'Soft copy shared'
+    if d.get('soft_received_date'): return 'Soft copy received'
     return 'Received from University'
+
+
+# step -> (date column, party column, via column)
+DOC_STEPS = {
+    'soft_received': ('soft_received_date', 'soft_received_from', None),
+    'soft_shared': ('soft_shared_date', 'soft_shared_to', 'soft_shared_via'),
+    'hard_received': ('hard_received_date', 'hard_received_from', None),
+    'hard_to_provider': ('hard_to_provider_date', 'hard_to_provider', 'hard_via'),
+    'hard_to_student': ('hard_to_student_date', 'hard_to_student_by', None),
+}
+TRACK_COLS = [c for v in DOC_STEPS.values() for c in v if c]
+
+
+def student_parties(sid):
+    """Mediator and provider of a student (names), for the document chain."""
+    out = {'mediator': None, 'provider': None}
+    try:
+        m = q("SELECT name FROM associates WHERE student_id=%s AND parent_id IS NULL ORDER BY id LIMIT 1", (sid,), one=True)
+        p = q("SELECT name FROM references_ WHERE student_id=%s AND parent_id IS NULL ORDER BY id LIMIT 1", (sid,), one=True)
+        if not p:
+            p = q("SELECT pt.name FROM students s JOIN partners pt ON pt.id=s.partner_id WHERE s.id=%s AND pt.kind='reference'", (sid,), one=True)
+        out['mediator'] = m and m['name']; out['provider'] = p and p['name']
+    except Exception:
+        core.get_db().rollback()
+    return out
+
+
+def save_doc_track(r, step, when, party=None, via=None, clear=False):
+    """Mark one step of a university document. Keeps the older columns in step for reports."""
+    dcol, pcol, vcol = DOC_STEPS[step]
+    if clear:
+        r[dcol] = None
+        if pcol: r[pcol] = None
+        if vcol: r[vcol] = None
+    else:
+        r[dcol] = when
+        if pcol: r[pcol] = (party or r.get(pcol) or '').strip()[:120] or None
+        if vcol and via is not None: r[vcol] = (via or '').strip()[:60] or None
+    if step == 'hard_to_student':
+        r['sent_date'] = r.get('hard_to_student_date'); r['sent_to'] = r.get('hard_to_student_by') or r.get('sent_to')
+    if not r.get('received_date'):
+        r['received_date'] = r.get('soft_received_date') or r.get('hard_received_date')
+        r['received_from'] = r.get('received_from') or r.get('soft_received_from') or r.get('hard_received_from')
+    status = doc_status('from_university', r)
+    q(f"UPDATE documents SET {', '.join(c + '=%s' for c in TRACK_COLS)}, sent_date=%s, sent_to=%s, received_date=%s, received_from=%s, status=%s, issue_date=COALESCE(%s, issue_date), delivered_to=COALESCE(%s, delivered_to) WHERE id=%s",
+      [r.get(c) for c in TRACK_COLS] + [r.get('sent_date'), r.get('sent_to'), r.get('received_date'), r.get('received_from'), status, r.get('sent_date'), r.get('sent_to'), r['id']], commit=True)
+    return status
 
 
 def _doc_perm():
@@ -750,6 +814,14 @@ def doc_register_add():
                    row.get('sent_date') if direction == 'from_university' else row.get('received_date'),
                    row.get('sent_to'), session['user_id']] + [row[k] for k in DOC_FIELDS])
         ids.append(r['id'])
+        if direction == 'from_university':
+            got = d.get('received_copy') or ('soft' if row.get('copy_type') == 'Digital' else 'hard')
+            nr = q("SELECT * FROM documents WHERE id=%s", (r['id'],), one=True)
+            frm = row.get('received_from')
+            if got in ('soft', 'both'):
+                save_doc_track(nr, 'soft_received', row['received_date'], frm)
+            if got in ('hard', 'both'):
+                save_doc_track(nr, 'hard_received', row['received_date'], frm)
     core.log_action('Add', 'Document', st['id'], f"{len(ids)} document(s) {direction.replace('_', ' ')}")
     return jsonify({'success': True, 'ids': ids}), 201
 
@@ -766,7 +838,7 @@ def doc_register_edit(did):
     row['doc_type'] = row['doc_type'] or old['doc_type']
     direction = old.get('direction') or 'from_university'
     q(f"""UPDATE documents SET {', '.join(k + '=%s' for k in DOC_FIELDS)}, status=%s, issue_date=%s, delivered_to=%s WHERE id=%s""",
-      [row[k] for k in DOC_FIELDS] + [doc_status(direction, row), row.get('sent_date') if direction == 'from_university' else row.get('received_date'), row.get('sent_to'), did], commit=True)
+      [row[k] for k in DOC_FIELDS] + [doc_status(direction, {**{c: old.get(c) for c in TRACK_COLS}, **row}), row.get('sent_date') if direction == 'from_university' else row.get('received_date'), row.get('sent_to'), did], commit=True)
     new = q("SELECT * FROM documents WHERE id=%s", (did,), one=True)
     core.log_action('Edit', 'Document', did, new.get('doc_type'), core.diff_rows(old, new, DOC_FIELDS + ['status']))
     return jsonify(serialize(new))
@@ -786,6 +858,10 @@ def doc_register_bulk():
     n = 0
     for r in q("SELECT * FROM documents WHERE id = ANY(%s) AND tenant_id=%s", (ids, tid())):
         direction = r.get('direction') or 'from_university'
+        if action == 'sent' and direction == 'from_university':
+            save_doc_track(r, 'hard_to_student', when, (d.get('to') or '').strip() or None)
+            n += 1
+            continue
         if action == 'sent':
             r['sent_date'] = when; r['sent_to'] = (d.get('to') or r.get('sent_to') or '').strip() or None; r['sent_via'] = (d.get('via') or r.get('sent_via') or '').strip() or None
         else:
@@ -1096,3 +1172,62 @@ def import_extra(t_id, uid, sheets, stats, errors):
             stats['leads'] += 1
         except Exception as ex:
             core.get_db().rollback(); errors.append({'sheet': 'Leads', 'row': idx, 'error': str(ex)[:180]})
+
+
+@khata_bp.route('/api/doc-register/track', methods=['POST'])
+@core.login_required
+def doc_register_track():
+    """Mark a step (soft copy received / shared, hard copy received / to provider / to student) for one or many documents."""
+    if not _doc_perm():
+        return jsonify({'error': 'You do not have permission for this action.'}), 403
+    d = request.json or {}
+    step = d.get('step')
+    if step not in DOC_STEPS:
+        return jsonify({'error': 'Choose a step'}), 400
+    ids = [int(x) for x in (d.get('ids') or []) if str(x).isdigit()]
+    when = core.parse_date_value(d.get('date')) or date.today().isoformat()
+    rows = q("SELECT * FROM documents WHERE id = ANY(%s) AND tenant_id=%s AND COALESCE(direction,'from_university')='from_university'", (ids, tid()))
+    if not rows:
+        return jsonify({'error': 'Select documents received from the university'}), 400
+    n = 0
+    for r in rows:
+        party = (d.get('party') or '').strip()
+        if not party and not d.get('clear'):
+            sp = student_parties(r.get('student_id')) if r.get('student_id') else {}
+            party = {'soft_received': sp.get('mediator') or r.get('university'), 'hard_received': sp.get('mediator') or r.get('university'),
+                     'soft_shared': sp.get('provider') or 'Student', 'hard_to_provider': sp.get('provider'),
+                     'hard_to_student': sp.get('provider') or 'Institute'}.get(step) or ''
+        save_doc_track(r, step, when, party, d.get('via'), clear=bool(d.get('clear')))
+        n += 1
+    core.log_action('Edit', 'Document', None, f"{n} document(s): {step.replace('_', ' ')}" + (' cleared' if d.get('clear') else ''))
+    return jsonify({'success': True, 'updated': n})
+
+
+@khata_bp.route('/api/doc-register/<int:did>/track', methods=['PUT'])
+@core.login_required
+def doc_register_track_one(did):
+    """Save all steps of one document at once: {steps: {step: {date, party, via}}}."""
+    if not _doc_perm():
+        return jsonify({'error': 'You do not have permission for this action.'}), 403
+    r = q("SELECT * FROM documents WHERE id=%s AND tenant_id=%s", (did, tid()), one=True)
+    if not r:
+        return jsonify({'error': 'Document not found'}), 404
+    steps = (request.json or {}).get('steps') or {}
+    for step in DOC_STEPS:
+        if step not in steps:
+            continue
+        s = steps[step] or {}
+        dt = core.parse_date_value(s.get('date')) if s.get('date') else None
+        save_doc_track(r, step, dt, s.get('party'), s.get('via'), clear=not dt)
+        r = q("SELECT * FROM documents WHERE id=%s", (did,), one=True)
+    core.log_action('Edit', 'Document', did, r.get('doc_type'))
+    return jsonify(serialize(r))
+
+
+@khata_bp.route('/api/students/<int:sid>/parties')
+@core.login_required
+def student_parties_api(sid):
+    fs, fp = core.student_filter(session['user_id'], 's')
+    if not q(f"SELECT 1 FROM students s WHERE s.id=%s {fs}", [sid] + list(fp), one=True):
+        return jsonify({'error': 'Not found'}), 404
+    return jsonify(student_parties(sid))

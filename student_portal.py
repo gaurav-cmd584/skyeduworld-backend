@@ -281,6 +281,36 @@ def seed_phd_stages(student_id, tenant_id):
                "VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING", (tenant_id, student_id, i, name, status), commit=True)
 
 
+def ensure_phd_tracking(sid):
+    """Every Ph.D student gets the Ph.D stages and progress reports, however they were added."""
+    try:
+        st = core.q("SELECT id, tenant_id, course, status FROM students WHERE id=%s", (sid,), one=True)
+        if not st or not is_phd_course(st.get('course')):
+            return
+        if not core.q("SELECT 1 FROM student_phd_stages WHERE student_id=%s LIMIT 1", (sid,), one=True):
+            for i, name in enumerate(PHD_STAGES, start=1):
+                core.q("INSERT INTO student_phd_stages (tenant_id,student_id,stage_order,stage_name,status) VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+                       (st['tenant_id'], sid, i, name, 'Completed' if (i == 1 and st.get('status') != 'Draft') else 'Pending'), commit=True)
+        elif st.get('status') != 'Draft':
+            # admission confirmed: registration stage is done (unless staff set it themselves)
+            core.q("UPDATE student_phd_stages SET status='Completed', updated_at=NOW() WHERE student_id=%s AND stage_order=1 AND status='Pending' AND updated_by IS NULL", (sid,), commit=True)
+        seed_progress_reports(sid, st['tenant_id'])
+    except Exception as ex:
+        try: core.get_db().rollback()
+        except Exception: pass
+        print('ensure_phd_tracking failed:', ex)
+
+
+def backfill_phd_tracking():
+    rows = core.q("""SELECT s.id, s.course FROM students s WHERE COALESCE(s.course,'')<>''
+                      AND NOT EXISTS (SELECT 1 FROM student_phd_stages x WHERE x.student_id=s.id)""")
+    n = 0
+    for r in rows:
+        if is_phd_course(r.get('course')):
+            ensure_phd_tracking(r['id']); n += 1
+    return n
+
+
 def notify_student(student, title, message):
     """In-portal notification for the student (students have no staff user id,
     so they get their own small table)."""
@@ -1226,3 +1256,12 @@ def student_portal_page():
 @student_bp.route('/referrer-console')
 def referrer_console_page():
     return send_from_directory(core.app.static_folder, 'referrer_console.html')
+
+
+with core.app.app_context():
+    try:
+        backfill_phd_tracking()
+    except Exception as _ex:
+        try: core.get_db().rollback()
+        except Exception: pass
+        print('phd backfill failed:', _ex)

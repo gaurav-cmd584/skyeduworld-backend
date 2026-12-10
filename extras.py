@@ -1151,6 +1151,8 @@ PARTNER_PERMS = [
     ('view_announcements', 'See announcements', True),
     ('view_progress', "See each student's progress (stage, documents, Ph.D progress)", True),
     ('view_photos', 'See student photos', True),
+    ('university_documents', 'See university documents and download soft copies', True),
+    ('confirm_delivery', 'Confirm when they hand a hard copy to the student', True),
     ('view_phd_topics', 'See Ph.D research topics of their students', False),
 ]
 
@@ -1248,6 +1250,7 @@ def partner_add_student():
     core.notify_tenant_admins(tid_, 'New admission from partner', f"{p['name']} submitted {name} ({mobile}). Open Unregistered Students to review.", 'info')
     if d.get('research_topic'):
         core.save_phd_topic(row['id'], {'research_topic': d.get('research_topic'), 'topic_status': 'Proposed'})
+    core.ensure_phd_tracking(row['id'])
     core.log_action('Add', 'Student', row['id'], f"Submitted by partner {p['name']}")
     return jsonify({'success': True, 'id': row['id']}), 201
 
@@ -1326,10 +1329,12 @@ def partner_student_detail(sid):
            'created_at': s.get('created_at'), 'is_phd': phd,
            'photo_url': f"/api/partner/students/{sid}/photo" if (perms['view_photos'] and s.get('photo_path')) else None}
     try:
-        docs = q("SELECT doc_type, status, issue_date, created_at FROM documents WHERE student_id=%s AND tenant_id=%s ORDER BY id", (sid, p['tenant_id']))
+        docs = q("SELECT * FROM documents WHERE student_id=%s AND tenant_id=%s ORDER BY id", (sid, p['tenant_id']))
     except Exception:
         core.get_db().rollback(); docs = []
-    out['documents'] = [{'name': d['doc_type'], 'status': d.get('status') or 'Received', 'date': d.get('issue_date') or d.get('created_at')} for d in docs]
+    out['documents'] = [{'name': d['doc_type'], 'status': d.get('status') or 'Received', 'date': d.get('issue_date') or d.get('created_at')}
+                        for d in docs if (d.get('direction') or '') == 'to_university' or not perms['university_documents']]
+    out['university_documents'] = [_partner_doc_out(p, d, perms) for d in docs if (d.get('direction') or 'from_university') == 'from_university'] if perms['university_documents'] else []
     if phd:
         try:
             out['phd_progress'] = q("SELECT stage_order, stage_name, status, remarks, updated_at FROM student_phd_stages WHERE student_id=%s ORDER BY stage_order", (sid,))
@@ -1367,3 +1372,74 @@ def partner_student_photo(sid):
     except Exception:
         pass
     return resp
+
+
+
+# --------------------------------------------------------------------------- partner: university documents (soft copy, then hard copy)
+def _partner_doc_out(p, d, perms):
+    out = {'id': d['id'], 'student_id': d.get('student_id'), 'student': d.get('student'), 'name': d.get('doc_type'), 'status': d.get('status'),
+           'soft_received': d.get('soft_received_date'), 'soft_shared': d.get('soft_shared_date'), 'soft_shared_to': d.get('soft_shared_to'),
+           'hard_received': d.get('hard_received_date') or (d.get('received_date') if not d.get('soft_received_date') else None),
+           'hard_to_provider': d.get('hard_to_provider_date'), 'hard_to_provider_name': d.get('hard_to_provider'), 'hard_via': d.get('hard_via'),
+           'hard_to_student': d.get('hard_to_student_date') or d.get('sent_date'), 'ref_no': d.get('ref_no')}
+    if p['kind'] == 'associate':
+        out['from_you'] = any((x or '').strip().lower() == p['name'].strip().lower() for x in (d.get('soft_received_from'), d.get('hard_received_from'), d.get('received_from')))
+    out['soft_url'] = f"/api/partner/documents/{d['id']}/file" if (d.get('file_path') and perms['university_documents']) else None
+    out['can_confirm'] = bool(p['kind'] == 'reference' and perms['confirm_delivery'] and d.get('hard_to_provider_date') and not out['hard_to_student'])
+    return serialize_deep(out)
+
+
+def _partner_doc(p, did):
+    rows, _ = _partner_commission(p)
+    ids = [s['id'] for s in _partner_students(p, rows)]
+    return q("SELECT * FROM documents WHERE id=%s AND tenant_id=%s AND student_id = ANY(%s) AND COALESCE(direction,'from_university')='from_university'",
+             (did, p['tenant_id'], ids or [0]), one=True)
+
+
+@extras_bp.route('/api/partner/documents')
+@partner_required
+def partner_documents():
+    p = g.partner
+    perms = partner_perms(p)
+    if not perms['university_documents']:
+        return jsonify([])
+    rows, _ = _partner_commission(p)
+    ids = [s['id'] for s in _partner_students(p, rows)]
+    docs = q("""SELECT * FROM documents WHERE tenant_id=%s AND student_id = ANY(%s) AND COALESCE(direction,'from_university')='from_university'
+                ORDER BY COALESCE(hard_to_student_date, sent_date) NULLS FIRST, id DESC""", (p['tenant_id'], ids or [0]))
+    return jsonify([_partner_doc_out(p, d, perms) for d in docs])
+
+
+@extras_bp.route('/api/partner/documents/<int:did>/file')
+@partner_required
+def partner_document_file(did):
+    p = g.partner
+    if not partner_perms(p)['university_documents']:
+        return jsonify({'error': 'Not allowed'}), 403
+    d = _partner_doc(p, did)
+    if not d or not d.get('file_path'):
+        return jsonify({'error': 'Not found'}), 404
+    return core.send_upload(d['file_path'], as_attachment=True, download_name=d.get('file_name') or f"{d.get('doc_type') or 'document'}")
+
+
+@extras_bp.route('/api/partner/documents/<int:did>/delivered', methods=['POST'])
+@partner_required
+def partner_document_delivered(did):
+    p = g.partner
+    if p['kind'] != 'reference' or not partner_perms(p)['confirm_delivery']:
+        return jsonify({'error': 'Not allowed'}), 403
+    d = _partner_doc(p, did)
+    if not d:
+        return jsonify({'error': 'Not found'}), 404
+    if not d.get('hard_to_provider_date'):
+        return jsonify({'error': 'The institute has not sent this hard copy to you yet.'}), 400
+    if d.get('hard_to_student_date') or d.get('sent_date'):
+        return jsonify({'error': 'Already marked as handed to the student.'}), 400
+    kh = sys.modules.get('khata')
+    when = core.parse_date_value((request.json or {}).get('date')) or date.today().isoformat()
+    kh.save_doc_track(d, 'hard_to_student', when, p['name'])
+    try:
+        core.notify_tenant_admins(p['tenant_id'], 'Document delivered', f"{p['name']} handed {d.get('doc_type')} to {d.get('student')}.")
+    except Exception:
+        core.get_db().rollback()
+    return jsonify({'success': True})
