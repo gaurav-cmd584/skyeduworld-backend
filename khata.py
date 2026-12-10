@@ -1287,6 +1287,11 @@ def required_docs(rules, course):
     return rules.get(course_level(course)) or []
 
 
+def dkey(name):
+    """Document name key that ignores case, spaces and punctuation (\"10th Marksheet\" == \"10th marksheet.\")."""
+    return re.sub(r'[^a-z0-9]', '', str(name or '').lower())
+
+
 def compute_pendency(t_id, student_ids=None, extra_sql='', extra_params=()):
     """Required university documents not yet received, per student: soft copy and hard copy separately."""
     rules = doc_rules(t_id)
@@ -1304,11 +1309,11 @@ def compute_pendency(t_id, student_ids=None, extra_sql='', extra_params=()):
         return []
     ids = [s['id'] for s in studs]
     have, got_any = {}, set()
-    for d in q("SELECT student_id, LOWER(TRIM(doc_type)) AS dt FROM documents WHERE student_id = ANY(%s)", (ids,)):
-        got_any.add((d['student_id'], d['dt']))
-    for d in q("""SELECT student_id, LOWER(TRIM(doc_type)) AS dt, soft_received_date, file_path, hard_received_date, received_date, hard_to_provider_date, hard_to_student_date, sent_date
+    for d in q("SELECT student_id, doc_type AS dt FROM documents WHERE student_id = ANY(%s)", (ids,)):
+        got_any.add((d['student_id'], dkey(d['dt'])))
+    for d in q("""SELECT student_id, doc_type AS dt, soft_received_date, file_path, hard_received_date, received_date, hard_to_provider_date, hard_to_student_date, sent_date
                   FROM documents WHERE student_id = ANY(%s) AND COALESCE(direction,'from_university')='from_university'""", (ids,)):
-        h = have.setdefault((d['student_id'], d['dt']), {'soft': False, 'hard': False})
+        h = have.setdefault((d['student_id'], dkey(d['dt'])), {'soft': False, 'hard': False})
         if d.get('soft_received_date') or d.get('file_path'):
             h['soft'] = True
         if d.get('hard_received_date') or d.get('hard_to_provider_date') or d.get('hard_to_student_date') or d.get('sent_date') or (d.get('received_date') and not d.get('soft_received_date')):
@@ -1326,10 +1331,10 @@ def compute_pendency(t_id, student_ids=None, extra_sql='', extra_params=()):
     out = []
     for s in studs:
         req = required_docs(rules, s.get('course'))
-        soft = [d for d in req if not have.get((s['id'], d.strip().lower()), {}).get('soft')]
-        hard = [d for d in req if not have.get((s['id'], d.strip().lower()), {}).get('hard')]
+        soft = [d for d in req if not have.get((s['id'], dkey(d)), {}).get('soft')]
+        hard = [d for d in req if not have.get((s['id'], dkey(d)), {}).get('hard')]
         sreq = required_docs(srules, s.get('course'))
-        stu = [d for d in sreq if (s['id'], d.strip().lower()) not in got_any]
+        stu = [d for d in sreq if (s['id'], dkey(d)) not in got_any]
         if soft or hard or stu:
             out.append({'student_id': s['id'], 'name': s['name'], 'student_code': s.get('student_code'), 'course': s.get('course'),
                         'university': s.get('university'), 'adm_date': s.get('adm_date'), 'level': course_level(s.get('course')),

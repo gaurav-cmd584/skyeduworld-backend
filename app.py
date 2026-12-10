@@ -3361,6 +3361,33 @@ def add_master(kind):
     log_action('Add','Master',row['id'] if row else None,f'{kind}: {name}')
     return jsonify(serialize(row)), 201
 
+def rename_document_type(tid, old, new):
+    """A document type renamed in Masters is renamed everywhere: recorded documents and the required-document lists."""
+    q("UPDATE documents SET doc_type=%s WHERE tenant_id=%s AND LOWER(TRIM(doc_type))=LOWER(TRIM(%s))", (new, tid, old), commit=True)
+    t = q("SELECT univ_doc_rules, student_doc_rules FROM tenants WHERE id=%s", (tid,), one=True) or {}
+    for col in ('univ_doc_rules', 'student_doc_rules'):
+        r = t.get(col)
+        if isinstance(r, str):
+            try: r = json.loads(r)
+            except Exception: r = None
+        if not isinstance(r, dict):
+            kh = sys.modules.get('khata')  # rules never saved: start from the built-in default list
+            dflt = kh and (kh.DEFAULT_STUDENT_DOC_RULES if col == 'student_doc_rules' else kh.DEFAULT_DOC_RULES)
+            if not dflt:
+                continue
+            r = json.loads(json.dumps(dflt))
+            if not any(str(x).strip().lower() == old.strip().lower() for v in [r.get('PHD'), r.get('PG'), r.get('UG')] for x in (v or [])):
+                continue
+            q(f"UPDATE tenants SET {col}=%s WHERE id=%s", (json.dumps(r), tid), commit=True)
+        fix = lambda lst: list(dict.fromkeys(new if str(x).strip().lower() == old.strip().lower() else x for x in (lst or [])))
+        changed = json.dumps(r)
+        for k in ('PHD', 'PG', 'UG'):
+            if isinstance(r.get(k), list): r[k] = fix(r[k])
+        if isinstance(r.get('courses'), dict):
+            r['courses'] = {c: fix(v) for c, v in r['courses'].items()}
+        if json.dumps(r) != changed:
+            q(f"UPDATE tenants SET {col}=%s WHERE id=%s", (json.dumps(r), tid), commit=True)
+
 @app.route('/api/masters/<kind>/<int:mid>', methods=['PUT'])
 @login_required
 def update_master(kind, mid):
@@ -3376,7 +3403,12 @@ def update_master(kind, mid):
     elif table == 'fee_types':
         row = q_ret("UPDATE fee_types SET name=%s,category=%s,is_active=%s WHERE id=%s AND tenant_id=%s RETURNING *", (name,d.get('category','Student Fee'),d.get('is_active',True),mid,current_tenant_id()))
     elif table == 'document_types':
+        prev = q("SELECT name FROM document_types WHERE id=%s AND tenant_id=%s", (mid, current_tenant_id()), one=True)
+        if prev and prev['name'].strip().lower() != name.lower() and q("SELECT 1 FROM document_types WHERE tenant_id=%s AND LOWER(name)=LOWER(%s) AND id<>%s", (current_tenant_id(), name, mid), one=True):
+            return jsonify({'error': 'A document type with this name already exists'}), 409
         row = q_ret("UPDATE document_types SET name=%s,category=%s,is_active=%s WHERE id=%s AND tenant_id=%s RETURNING *", (name,d.get('category','Student'),d.get('is_active',True),mid,current_tenant_id()))
+        if row and prev and prev['name'] != name:
+            rename_document_type(current_tenant_id(), prev['name'], name)
     elif table == 'student_statuses':
         row = q_ret("UPDATE student_statuses SET name=%s,category=%s,is_active=%s WHERE id=%s AND tenant_id=%s RETURNING *", (name,d.get('category','Student'),d.get('is_active',True),mid,current_tenant_id()))
     else:
