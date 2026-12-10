@@ -564,6 +564,14 @@ def require_any_perm(*perms):
         return decorated
     return decorator
 
+# Sign-in / sign-out style endpoints that do not act on an existing staff session.
+# They must work even when the same browser is still signed in to the staff console.
+CSRF_EXEMPT_ENDPOINTS = {
+    'extras.partner_login', 'extras.partner_logout',
+    'student_portal.public_student_login', 'student_portal.public_student_register', 'student_portal.student_logout',
+    'saas.forgot_password', 'saas.reset_password_with_code', 'saas.verify_otp',
+}
+
 @app.before_request
 def enforce_csrf_token():
     """Double-submit CSRF check for state-changing API requests.
@@ -572,7 +580,7 @@ def enforce_csrf_token():
     protects state-changing endpoints from cross-site request forgery."""
     if not request.path.startswith('/api/') or request.method in ('GET','HEAD','OPTIONS'):
         return None
-    if request.endpoint in ('login','login_with_diagnostics'):
+    if request.endpoint in ('login','login_with_diagnostics') or request.endpoint in CSRF_EXEMPT_ENDPOINTS:
         return None
     if not session.get('user_id'):
         return None  # let login_required on the view produce the 401
@@ -3580,7 +3588,7 @@ def impersonate_tenant(tid):
     user = q("SELECT * FROM users WHERE tenant_id=%s AND role='Admin' AND is_active=TRUE ORDER BY id LIMIT 1", (tid,), one=True)
     if not user:
         user = q("SELECT * FROM users WHERE tenant_id=%s AND is_active=TRUE ORDER BY id LIMIT 1", (tid,), one=True)
-    if not user: return jsonify({'error':'This client has no active admin or user'}), 404
+    if not user: return jsonify({'error':'This client has no login yet. Create one with + Admin (or Login Details)'}), 404
     blocked = subscription_block(user)
     if blocked: return jsonify({'error':blocked}), 403
     session['owner_user_id'] = session.get('owner_user_id') or session['user_id']

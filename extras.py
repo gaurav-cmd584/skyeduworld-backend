@@ -704,6 +704,12 @@ def _gen_code():
     return uuid.uuid4().hex[:10].upper()
 
 
+def _mobile_password(phone):
+    """Default partner password = their 10-digit mobile number."""
+    digits = re.sub(r'\D', '', phone or '')
+    return digits[-10:] if len(digits) >= 10 else None
+
+
 def _temp_password():
     alphabet = 'abcdefghjkmnpqrstuvwxyz23456789'
     return ''.join(secrets.choice(alphabet) for _ in range(8))
@@ -760,7 +766,8 @@ def partners_list():
             return jsonify({'error': 'A valid email is required (it is the login ID)'}), 400
         if q("SELECT 1 FROM partners WHERE tenant_id=%s AND LOWER(email)=%s", (t, email), one=True):
             return jsonify({'error': 'A partner login with this email already exists'}), 409
-        pw = _temp_password()
+        phone = (d.get('phone') or '').strip()
+        pw = _mobile_password(phone) or _temp_password()
         p = q_ret("""INSERT INTO partners (tenant_id,kind,name,email,phone,ref_code,password,created_by)
                      VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
                   (t, kind, name[:120], email, (d.get('phone') or '').strip()[:20] or None, _gen_code(), core.hash_pw(pw), session['user_id']))
@@ -794,10 +801,10 @@ def _send_partner_credentials(p, pw):
     inner = (f"<p>Dear {esc(p['name'])},</p><p>Your partner account with {esc(t.get('name'))} is ready.</p>"
              f"<table style='font-size:14px'><tr><td style='padding:4px 12px 4px 0;color:#64748b'>Portal</td><td><a href='{esc(public_base())}/partner'>{esc(public_base())}/partner</a></td></tr>"
              f"<tr><td style='padding:4px 12px 4px 0;color:#64748b'>Login email</td><td><b>{esc(p['email'])}</b></td></tr>"
-             f"<tr><td style='padding:4px 12px 4px 0;color:#64748b'>Temporary password</td><td><b>{esc(pw)}</b></td></tr>"
+             f"<tr><td style='padding:4px 12px 4px 0;color:#64748b'>Password</td><td><b>{esc(pw)}</b></td></tr>"
              + (f"<tr><td style='padding:4px 12px 4px 0;color:#64748b'>Institute code</td><td><b>{esc(t.get('client_code'))}</b></td></tr>" if t.get('client_code') else '')
              + f"</table><p>Your referral link:<br><a href='{esc(referral_link(p, t))}'>{esc(referral_link(p, t))}</a></p>"
-             f"<p>Please change your password after the first login.</p>")
+             f"<p>Your password is your mobile number. Please change it after the first login.</p>")
     ok, err = send_email(t['id'], p['email'], f"Your partner account - {t.get('name')}", email_shell(t, inner), 'partner', user_id=session.get('user_id'))
     return {'ok': ok, 'error': err}
 
@@ -841,7 +848,7 @@ def partner_reset_password(pid):
         return jsonify({'error': 'Partner not found'}), 404
     if not core.has_any_perm(_partner_perm(p['kind'])):
         return jsonify({'error': 'You do not have permission for this action.'}), 403
-    pw = _temp_password()
+    pw = _mobile_password(p.get('phone')) or _temp_password()
     q("UPDATE partners SET password=%s, must_change_password=TRUE, partner_session_token=NULL, failed_logins=0, locked_until=NULL WHERE id=%s",
       (core.hash_pw(pw), pid), commit=True)
     core.log_action('Reset Password', 'Partner', pid, p['name'])
@@ -906,12 +913,17 @@ def partner_login():
     pw = d.get('password') or ''
     code = (d.get('client_code') or '').strip()
     if not email or not pw:
-        return jsonify({'error': 'Enter your email and password'}), 400
-    rows = q("SELECT p.*, t.client_code, t.status AS tenant_status FROM partners p JOIN tenants t ON t.id=p.tenant_id WHERE LOWER(p.email)=%s", (email,))
+        return jsonify({'error': 'Enter your email or mobile number and password'}), 400
+    if '@' in email:
+        rows = q("SELECT p.*, t.client_code, t.status AS tenant_status FROM partners p JOIN tenants t ON t.id=p.tenant_id WHERE LOWER(p.email)=%s", (email,))
+    else:
+        mob = re.sub(r'\D', '', email)[-10:]
+        rows = q("""SELECT p.*, t.client_code, t.status AS tenant_status FROM partners p JOIN tenants t ON t.id=p.tenant_id
+                   WHERE RIGHT(REGEXP_REPLACE(COALESCE(p.phone,''), '\\D', '', 'g'), 10)=%s""", (mob,)) if len(mob) == 10 else []
     if code:
         rows = [r for r in rows if (r.get('client_code') or '').lower() == code.lower()]
     if len(rows) > 1:
-        return jsonify({'error': 'This email is registered with more than one institute. Enter your institute code.', 'need_client_code': True}), 409
+        return jsonify({'error': 'This login is registered with more than one institute. Enter your institute code.', 'need_client_code': True}), 409
     p = rows[0] if rows else None
     if not p:
         return jsonify({'error': 'Incorrect email or password'}), 401

@@ -991,6 +991,50 @@ def tenant_logins(tid):
     return jsonify({'client': serialize(t), 'users': [serialize(u) for u in users]})
 
 
+@saas_bp.route('/api/saas/tenants/<int:tid>/admin', methods=['POST'])
+@core.login_required
+@owner_only
+def create_tenant_admin(tid):
+    """Owner creates the client's first (or another) Admin login in one step.
+    Blank password = the admin's 10-digit mobile number."""
+    t = q("SELECT id, name, client_code FROM tenants WHERE id=%s", (tid,), one=True)
+    if not t:
+        return jsonify({'error': 'Client not found'}), 404
+    d = request.json or {}
+    name = (d.get('full_name') or '').strip()
+    username = (d.get('username') or '').strip()
+    email = (d.get('email') or '').strip().lower()
+    mobile = re.sub(r'\D', '', d.get('mobile') or '')[-10:]
+    pw = (d.get('password') or '').strip()
+    if not name:
+        return jsonify({'error': 'Enter the admin name'}), 400
+    if not username or not re.match(r'^[A-Za-z0-9._@-]{3,40}$', username):
+        return jsonify({'error': 'Username must be 3-40 letters or numbers (no spaces)'}), 400
+    if email and not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', email):
+        return jsonify({'error': 'Enter a valid email'}), 400
+    if d.get('mobile') and len(mobile) != 10:
+        return jsonify({'error': 'Enter a 10-digit mobile number'}), 400
+    default_pw = False
+    if not pw:
+        if not mobile:
+            return jsonify({'error': 'Enter a password, or a mobile number to use as the password'}), 400
+        pw, default_pw = mobile, True
+    else:
+        pe = password_policy_error(tid, pw)
+        if pe:
+            return jsonify({'error': pe}), 400
+    if q("SELECT 1 FROM users WHERE LOWER(username)=LOWER(%s)", (username,), one=True):
+        return jsonify({'error': 'This username is already taken. Choose another.'}), 409
+    lim = core.check_tenant_limit(tid, 'users')
+    if lim:
+        return jsonify({'error': lim}), 403
+    u = q_ret("INSERT INTO users (tenant_id, username, password, full_name, role, is_active, email) VALUES (%s,%s,%s,%s,'Admin',TRUE,%s) RETURNING id",
+              (tid, username, core.hash_pw(pw), name[:120], email or None))
+    core.log_action('Add', 'User', u['id'], f"Client admin {username} for {t['name']}")
+    return jsonify({'success': True, 'id': u['id'], 'username': username, 'password': pw, 'password_is_mobile': default_pw,
+                    'client_code': t.get('client_code')}), 201
+
+
 def _temp_password():
     return ''.join(secrets.choice('ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz') for _ in range(5)) + str(secrets.randbelow(900) + 100)
 
