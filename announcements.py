@@ -119,7 +119,10 @@ def partner_announcements():
     pid = session.get('partner_id')
     if not pid:
         return jsonify({'error': 'Not signed in'}), 401
-    p = q("SELECT tenant_id, partner_session_token, is_active FROM partners WHERE id=%s", (pid,), one=True)
+    p = q("SELECT * FROM partners WHERE id=%s", (pid,), one=True)
     if not p or not p.get('is_active') or p.get('partner_session_token') != session.get('partner_session_token'):
         return jsonify({'error': 'Not signed in'}), 401
+    ex = sys.modules.get('extras')
+    if ex and hasattr(ex, 'partner_perms') and not ex.partner_perms(p)['view_announcements']:
+        return jsonify([])
     return jsonify(_for(p['tenant_id'], 'partners'))

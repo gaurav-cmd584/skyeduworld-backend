@@ -58,6 +58,8 @@ def ensure_schema():
                clicks INTEGER DEFAULT 0, is_active BOOLEAN DEFAULT TRUE, created_by INTEGER, created_at TIMESTAMP DEFAULT NOW())""",
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_partners_tenant_email ON partners(tenant_id, LOWER(email))",
         "ALTER TABLE partners ADD COLUMN IF NOT EXISTS can_add_students BOOLEAN DEFAULT TRUE",
+        "ALTER TABLE partners ADD COLUMN IF NOT EXISTS show_student_fees BOOLEAN DEFAULT FALSE",
+        "ALTER TABLE partners ADD COLUMN IF NOT EXISTS portal_perms JSONB",
         """CREATE TABLE IF NOT EXISTS email_log (id SERIAL PRIMARY KEY, tenant_id INTEGER, to_email TEXT, subject TEXT, kind TEXT,
                status TEXT, error TEXT, created_by INTEGER, created_at TIMESTAMP DEFAULT NOW())""",
         """CREATE TABLE IF NOT EXISTS reminder_log (id SERIAL PRIMARY KEY, tenant_id INTEGER, student_id INTEGER, lead_id INTEGER,
@@ -729,22 +731,42 @@ def referral_link(p, t=None):
     return f"{public_base()}/student-portal?ref={p['ref_code']}" + (f"&c={code}" if code else '')
 
 
+def _partner_party(p):
+    """The Party Khata record of this partner (same name or email), or None."""
+    kind = 'Mediator' if p['kind'] == 'associate' else 'Provider'
+    try:
+        return q("""SELECT * FROM parties WHERE tenant_id=%s AND kind=%s AND (LOWER(name)=LOWER(%s)
+                    OR (COALESCE(email,'')<>'' AND LOWER(email)=LOWER(COALESCE(%s,'')))) ORDER BY (LOWER(name)=LOWER(%s)) DESC, id LIMIT 1""",
+                 (p['tenant_id'], kind, p['name'], p.get('email'), p['name']), one=True)
+    except Exception:
+        core.get_db().rollback()
+        return None
+
+
 def _partner_commission(p):
+    """Commission records of the partner: linked to their Party Khata, or with the same email / name."""
     table = _partner_table(p['kind'])
-    rows = q(f"""SELECT id, student, amount, paid_amount, status, pay_date, {'work_done' if p['kind']=='associate' else 'university'} AS detail
+    party = _partner_party(p)
+    rows = q(f"""SELECT id, student, student_id, amount, paid_amount, status, pay_date, created_at, {'work_done' if p['kind']=='associate' else 'university'} AS detail
                  FROM {table} WHERE tenant_id=%s AND parent_id IS NULL
-                 AND (LOWER(COALESCE(email,''))=LOWER(%s) OR (COALESCE(email,'')='' AND LOWER(name)=LOWER(%s)))
-                 ORDER BY pay_date DESC NULLS LAST, id DESC""", (p['tenant_id'], p['email'], p['name']))
+                 AND (party_id=%s OR LOWER(COALESCE(email,''))=LOWER(%s) OR LOWER(TRIM(name))=LOWER(TRIM(%s)))
+                 ORDER BY COALESCE(pay_date, created_at::date) DESC NULLS LAST, id DESC""",
+             (p['tenant_id'], party['id'] if party else -1, p['email'], p['name']))
     ids = [r['id'] for r in rows]
     parts = q(f"SELECT parent_id, paid_amount AS amount, pay_date, pay_mode, notes AS remarks FROM {table} WHERE parent_id = ANY(%s) ORDER BY pay_date DESC NULLS LAST", (ids,)) if ids else []
     return rows, parts
 
 
-def _partner_students_sql():
-    return """SELECT s.id, s.name, s.course, s.university, s.status, s.registration_stage, s.created_at, s.adm_date
-              FROM students s WHERE s.tenant_id=%s AND (s.partner_id=%s
-                    OR (s.referred_type=%s AND LOWER(COALESCE(s.ref_email,''))=LOWER(%s)))
-              ORDER BY s.id DESC"""
+def _partner_students(p, comm_rows):
+    """Every student of the partner: referred / submitted by them, or with a commission entry for them."""
+    sids = [r['student_id'] for r in comm_rows if r.get('student_id')]
+    names = [(r['student'] or '').strip().lower() for r in comm_rows if not r.get('student_id') and r.get('student')]
+    return q("""SELECT s.id, s.name, s.course, s.university, s.status, s.registration_stage, s.created_at, s.adm_date,
+                       COALESCE(s.total_fee,0) AS total_fee, COALESCE(s.paid,0) AS paid
+                FROM students s WHERE s.tenant_id=%s AND (s.partner_id=%s
+                      OR (s.referred_type=%s AND LOWER(COALESCE(s.ref_email,''))=LOWER(%s))
+                      OR s.id = ANY(%s) OR LOWER(TRIM(s.name)) = ANY(%s))
+                ORDER BY s.id DESC""", (p['tenant_id'], p['id'], p['kind'], p['email'], sids or [0], names or ['']))
 
 
 @extras_bp.route('/api/partners', methods=['GET', 'POST'])
@@ -775,6 +797,8 @@ def partners_list():
         q(f"UPDATE {_partner_table(kind)} SET email=%s WHERE tenant_id=%s AND LOWER(name)=LOWER(%s) AND COALESCE(email,'')=''", (email, t, name), commit=True)
         if d.get('can_add_students') is False:
             q("UPDATE partners SET can_add_students=FALSE WHERE id=%s", (p['id'],), commit=True)
+        if d.get('show_student_fees'):
+            q("UPDATE partners SET show_student_fees=TRUE WHERE id=%s", (p['id'],), commit=True)
         core.log_action('Add', 'Partner', p['id'], f"{kind} {name}")
         emailed = None
         if d.get('send_email'):
@@ -783,9 +807,12 @@ def partners_list():
     allowed = [k for k in ('associate', 'reference') if core.has_any_perm('can_view_associates' if k == 'associate' else 'can_view_references', _partner_perm(k))]
     if not allowed:
         return jsonify([])
-    rows = q("""SELECT p.*, (SELECT COUNT(*) FROM students s WHERE s.tenant_id=p.tenant_id AND (s.partner_id=p.id OR
-                 (s.referred_type=p.kind AND LOWER(COALESCE(s.ref_email,''))=LOWER(p.email)))) AS students
-               FROM partners p WHERE p.tenant_id=%s AND p.kind = ANY(%s) ORDER BY p.name""", (t, allowed))
+    rows = q("SELECT p.* FROM partners p WHERE p.tenant_id=%s AND p.kind = ANY(%s) ORDER BY p.name", (t, allowed))
+    for r in rows:  # same student list the partner sees in the portal
+        try:
+            r['students'] = len(_partner_students(r, _partner_commission(r)[0]))
+        except Exception:
+            core.get_db().rollback(); r['students'] = 0
     trow = tenant_row(t)
     return jsonify([_partner_out(r, trow) for r in rows])
 
@@ -831,8 +858,13 @@ def partner_item(pid):
     q("UPDATE partners SET name=%s, email=%s, phone=%s, is_active=%s WHERE id=%s",
       ((d.get('name') or p['name']).strip()[:120], email, (d.get('phone') or '').strip()[:20] or None,
        bool(d.get('is_active', True)), pid), commit=True)
+    upd = {}
     if 'can_add_students' in d:
-        q("UPDATE partners SET can_add_students=%s WHERE id=%s", (bool(d.get('can_add_students')), pid), commit=True)
+        upd['add_students'] = bool(d.get('can_add_students'))
+    if 'show_student_fees' in d:
+        upd['show_fees'] = bool(d.get('show_student_fees'))
+    if upd:
+        _save_partner_perms(pid, upd)
     if not d.get('is_active', True):
         q("UPDATE partners SET partner_session_token=NULL WHERE id=%s", (pid,), commit=True)
     new = q("SELECT * FROM partners WHERE id=%s", (pid,), one=True)
@@ -863,7 +895,7 @@ def partner_statement_admin(pid):
     if not p:
         return jsonify({'error': 'Partner not found'}), 404
     rows, parts = _partner_commission(p)
-    studs = q(_partner_students_sql(), (p['tenant_id'], p['id'], p['kind'], p['email']))
+    studs = _partner_students(p, rows)
     return jsonify({'partner': _partner_out(p), 'commission': [serialize(r) for r in rows],
                     'payouts': [serialize(r) for r in parts], 'students': [serialize(r) for r in studs]})
 
@@ -960,20 +992,62 @@ def partner_logout():
 def partner_me():
     p = g.partner
     t = tenant_row(p['tenant_id'])
+    perms = partner_perms(p)
     rows, parts = _partner_commission(p)
-    studs = q(_partner_students_sql(), (p['tenant_id'], p['id'], p['kind'], p['email']))
+    studs = _partner_students(p, rows)
+    show_fees = perms['show_fees'] and perms['view_students']
     decided = sum(float(r['amount'] or 0) for r in rows)
     paid = sum(float(r['paid_amount'] or 0) for r in rows)
+    out_studs = []
+    for s in studs:
+        x = serialize(s)
+        fee, fpaid = float(s.get('total_fee') or 0), float(s.get('paid') or 0)
+        x.pop('total_fee', None); x.pop('paid', None)
+        if show_fees:
+            x.update({'total_fee': fee, 'fee_paid': fpaid, 'fee_pending': max(fee - fpaid, 0)})
+        out_studs.append(x)
+    stats = {'students': len(studs), 'admitted': sum(1 for s in studs if (s.get('status') or '') not in ('Draft', '')),
+             'awaiting': sum(1 for s in studs if (s.get('status') or '') == 'Draft')}
+    if perms['view_earnings']:
+        stats.update({'decided': decided, 'paid': paid, 'pending': max(decided - paid, 0)})
+    if show_fees:
+        stats['fee_pending'] = sum(x['fee_pending'] for x in out_studs)
     return jsonify({
         'name': p['name'], 'email': p['email'], 'phone': p['phone'], 'kind': p['kind'], 'ref_code': p['ref_code'],
-        'link': referral_link(p, t), 'clicks': p.get('clicks') or 0, 'must_change_password': bool(p.get('must_change_password')),
-        'institute': t.get('name'), 'logo_url': t.get('logo_url'),
-        'stats': {'students': len(studs), 'admitted': sum(1 for s in studs if (s.get('status') or '') not in ('Draft', '')),
-                  'decided': decided, 'paid': paid, 'pending': max(decided - paid, 0)},
-        'students': [serialize(s) for s in studs],
-        'commission': [serialize(r) for r in rows], 'payouts': [serialize(r) for r in parts],
-        'khata': _safe_khata(p),
+        'link': referral_link(p, t) if perms['referral_link'] else None, 'clicks': p.get('clicks') or 0, 'must_change_password': False,
+        'institute': t.get('name'), 'logo_url': t.get('logo_url'), 'show_fees': show_fees, 'perms': perms,
+        'stats': stats, 'students': out_studs if perms['view_students'] else [],
+        'commission': [serialize(r) for r in rows] if perms['view_earnings'] else [],
+        'payouts': [serialize(r) for r in parts] if perms['view_payments'] else [],
+        'khata': _safe_khata(p) if perms['view_statement'] else None,
     })
+
+
+@extras_bp.route('/api/partners/access', methods=['GET', 'POST'])
+@core.login_required
+def partners_access():
+    """Portal access matrix. POST {ids:[...], perms:{key:bool}} sets the same access for many partners at once."""
+    t = tid()
+    allowed = [k for k in ('associate', 'reference') if core.has_any_perm(_partner_perm(k))]
+    if request.method == 'POST':
+        d = request.json or {}
+        ids = [int(i) for i in (d.get('ids') or []) if str(i).isdigit()]
+        perms = {k: bool(v) for k, v in (d.get('perms') or {}).items() if k in dict((x[0], 1) for x in PARTNER_PERMS)}
+        if not ids or not perms:
+            return jsonify({'error': 'Choose partners and access to change'}), 400
+        ok = q("SELECT id FROM partners WHERE tenant_id=%s AND kind = ANY(%s) AND id = ANY(%s)", (t, allowed, ids))
+        if len(ok) != len(set(ids)):
+            return jsonify({'error': 'Not found or access denied'}), 404
+        for r in ok:
+            _save_partner_perms(r['id'], perms)
+        core.log_action('Edit', 'Partner Access', None, f"{len(ok)} partner(s): " + ', '.join(f"{k}={'on' if v else 'off'}" for k, v in perms.items()))
+        return jsonify({'success': True, 'updated': len(ok)})
+    if not allowed:
+        return jsonify({'perms': [], 'partners': []})
+    rows = q("SELECT * FROM partners WHERE tenant_id=%s AND kind = ANY(%s) ORDER BY name", (t, [k for k in ('associate', 'reference') if core.has_any_perm('can_view_associates' if k == 'associate' else 'can_view_references', _partner_perm(k))]))
+    return jsonify({'perms': [{'key': k, 'label': l} for k, l, _ in PARTNER_PERMS],
+                    'partners': [{'id': r['id'], 'name': r['name'], 'kind': r['kind'], 'phone': r['phone'], 'is_active': r['is_active'],
+                                  'perms': partner_perms(r)} for r in rows]})
 
 
 def _safe_khata(p):
@@ -1057,8 +1131,52 @@ def storage_status():
 PARTNER_STUDENT_FIELDS = ('father', 'mother', 'dob', 'gender', 'aadhar', 'address', 'state', 'district', 'pincode', 'course', 'university', 'remarks')
 
 
+# What a partner can see and do in the Partner Portal. Staff set these per partner (Partner Access › Portal Access).
+PARTNER_PERMS = [
+    ('view_students', 'See their students and admission status', True),
+    ('add_students', 'Submit new admissions', True),
+    ('upload_documents', 'Upload documents for admissions they submit', True),
+    ('show_fees', "See their students' fees (total, paid, pending)", False),
+    ('view_earnings', 'See their earnings', True),
+    ('view_payments', 'See payments received', True),
+    ('view_statement', 'See their account statement', True),
+    ('referral_link', 'Use a referral link and QR code', True),
+    ('view_announcements', 'See announcements', True),
+]
+
+
+def partner_perms(p):
+    out = {k: dflt for k, _, dflt in PARTNER_PERMS}
+    if p.get('can_add_students') is False:
+        out['add_students'] = False
+    if p.get('show_student_fees'):
+        out['show_fees'] = True
+    pp = p.get('portal_perms')
+    if isinstance(pp, str):
+        try:
+            pp = json.loads(pp)
+        except Exception:
+            pp = None
+    if isinstance(pp, dict):
+        for k in out:
+            if k in pp:
+                out[k] = bool(pp[k])
+    return out
+
+
+def _save_partner_perms(pid, new):
+    p = q("SELECT * FROM partners WHERE id=%s", (pid,), one=True)
+    cur = partner_perms(p)
+    for k, v in (new or {}).items():
+        if k in cur:
+            cur[k] = bool(v)
+    q("UPDATE partners SET portal_perms=%s, can_add_students=%s, show_student_fees=%s WHERE id=%s",
+      (json.dumps(cur), cur['add_students'], cur['show_fees'], pid), commit=True)
+    return cur
+
+
 def _partner_can_add(p):
-    return p.get('can_add_students') is not False
+    return partner_perms(p)['add_students']
 
 
 @extras_bp.route('/api/partner/options')
@@ -1076,7 +1194,7 @@ def partner_options():
         core.get_db().rollback(); docs = []
     # only papers a student brings for admission, not the ones the university issues later
     docs = [d for d in docs if not re.search(r'admission|confirmation|course ?work|hall ?ticket|provisional|degree certificate|result|receipt|id card|offer|award|thesis|viva', d, re.I)]
-    return jsonify({'universities': unis, 'courses': courses, 'can_add_students': _partner_can_add(p),
+    return jsonify({'universities': unis, 'courses': courses, 'can_add_students': _partner_can_add(p), 'can_upload_documents': partner_perms(p)['upload_documents'],
                     'documents': docs or ['Aadhar Card', '10th Marksheet', '12th Marksheet', 'Graduation Certificate', 'PG Marksheet', 'Passport Photos', 'Transfer Certificate']})
 
 
@@ -1128,6 +1246,8 @@ def partner_student_document(sid):
     p = g.partner
     st = q("SELECT id, name, university, tenant_id, status FROM students WHERE id=%s AND tenant_id=%s AND partner_id=%s", (sid, p['tenant_id'], p['id']), one=True)
     if not st: return jsonify({'error': 'Student not found'}), 404
+    if not partner_perms(p)['upload_documents']:
+        return jsonify({'error': 'Uploading documents is not enabled for your account. Please send them to the institute.'}), 403
     if (st.get('status') or '') != 'Draft':
         return jsonify({'error': 'This admission has already been processed. Send further documents to the institute.'}), 400
     f = request.files.get('file'); doc_type = (request.form.get('doc_type') or 'Document').strip()[:80]
