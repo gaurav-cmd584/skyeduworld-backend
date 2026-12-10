@@ -98,8 +98,9 @@ select,textarea{width:100%;padding:10px 12px;border:1.5px solid var(--bd);border
     <div class="ann-box" id="ann-box"></div>
     <div class="card hidden" id="add-card"><div class="addbar"><div><h2 style="margin:0">Submit a New Admission</h2><div class="sub">Fill in the student's details and documents. The institute reviews it and confirms the admission.</div></div><button class="btn p" onclick="openAdd()">+ Add Student</button></div></div>
     <div class="card">
-      <div class="tabs" id="tabs"><div class="tab on" data-t="students" onclick="showTab('students')">Students</div><div class="tab hidden" data-t="docs" id="tab-btn-docs" onclick="showTab('docs')">Documents <span id="docs-badge" class="pill due hidden" style="margin-left:4px;padding:1px 7px"></span></div><div class="tab" data-t="commission" onclick="showTab('commission')">Earnings</div><div class="tab" data-t="payouts" onclick="showTab('payouts')">Payments Received</div><div class="tab hidden" data-t="khata" id="tab-btn-khata" onclick="showTab('khata')">Account Statement</div></div>
+      <div class="tabs" id="tabs"><div class="tab on" data-t="students" onclick="showTab('students')">Students</div><div class="tab hidden" data-t="pend" id="tab-btn-pend" onclick="showTab('pend')">Pending Documents <span id="pend-badge" class="pill due hidden" style="margin-left:4px;padding:1px 7px"></span></div><div class="tab hidden" data-t="docs" id="tab-btn-docs" onclick="showTab('docs')">Documents <span id="docs-badge" class="pill due hidden" style="margin-left:4px;padding:1px 7px"></span></div><div class="tab" data-t="commission" onclick="showTab('commission')">Earnings</div><div class="tab" data-t="payouts" onclick="showTab('payouts')">Payments Received</div><div class="tab hidden" data-t="khata" id="tab-btn-khata" onclick="showTab('khata')">Account Statement</div></div>
       <div class="tw" id="tab-students"></div>
+      <div class="tw hidden" id="tab-pend"></div>
       <div class="tw hidden" id="tab-docs"></div>
       <div class="tw hidden" id="tab-commission"></div>
       <div class="tw hidden" id="tab-payouts"></div>
@@ -210,10 +211,10 @@ async function load(){
   if(ME.show_fees)cards.push(['Student Fees Pending',inr(s.fee_pending||0),(s.fee_pending||0)>0?'a':'g']);
   document.getElementById('stats').innerHTML=cards.map(function(x){return '<div class="stat '+x[2]+'"><div class="l">'+x[0]+'</div><div class="v">'+x[1]+'</div></div>';}).join('');
   renderOverview();
-  loadDocs();
+  loadDocs();loadPend();
   document.getElementById('ref-card').classList.toggle('hidden',!ME.link);
   ['students','commission','payouts'].forEach(function(t){var k={students:'view_students',commission:'view_earnings',payouts:'view_payments'}[t];var b=document.querySelector('.tab[data-t="'+t+'"]');if(b)b.classList.toggle('hidden',PM[k]===false);});
-  var first=['students','docs','commission','payouts','khata'].find(function(t){var b=document.querySelector('.tab[data-t="'+t+'"]');return b&&!b.classList.contains('hidden')&&(t!=='khata'||ME.khata);});
+  var first=['students','pend','docs','commission','payouts','khata'].find(function(t){var b=document.querySelector('.tab[data-t="'+t+'"]');return b&&!b.classList.contains('hidden')&&(t!=='khata'||ME.khata);});
   if(!ME.link){}else{
   document.getElementById('ref-link').value=ME.link;
   document.getElementById('wa-share').href='https://wa.me/?text='+encodeURIComponent('Register for admission with '+(ME.institute||'us')+': '+ME.link);
@@ -251,6 +252,19 @@ async function openStudent(id){
   if(!(d.documents||[]).length&&!(d.university_documents||[]).length)h+='<div class="sec">Documents</div><div class="sub">No documents recorded yet.</div>';
   b.innerHTML=h;
 }
+var PEND={rows:[],totals:{}},PEND_TAB='soft';
+async function loadPend(){var PM=ME.perms||{},btn=document.getElementById('tab-btn-pend');
+  if(PM.view_pendency===false){btn.classList.add('hidden');return;}
+  try{PEND=await api('GET','/api/partner/doc-pendency');}catch(e){PEND={rows:[],totals:{}};}
+  var t=PEND.totals||{},n=(t.soft||0)+(t.hard||0);btn.classList.toggle('hidden',!PEND.rows.length);
+  var bd=document.getElementById('pend-badge');bd.textContent=n;bd.classList.toggle('hidden',!n);renderPend();
+  var st=document.getElementById('stats');if(n&&!document.getElementById('st-pend'))st.insertAdjacentHTML('beforeend','<div class="stat a" id="st-pend" style="cursor:pointer" onclick="showTab(\'pend\');document.getElementById(\'tabs\').scrollIntoView({behavior:\'smooth\'})"><div class="l">Documents Pending</div><div class="v" style="font-size:18px">'+(t.soft||0)+' soft · '+(t.hard||0)+' hard</div></div>');
+}
+function pendTab(k){PEND_TAB=k;renderPend();}
+function renderPend(){var t=PEND.totals||{},k=PEND_TAB,rows=(PEND.rows||[]).filter(function(r){return r[k].length;});
+  document.getElementById('tab-pend').innerHTML='<div class="sub" style="margin:0 0 10px">Documents the university must issue for your students that the institute has not received yet. They leave this list as soon as the institute records them.</div>'+
+    '<div style="display:flex;gap:8px;margin-bottom:12px"><button class="btn '+(k==='soft'?'p':'')+'" onclick="pendTab(\'soft\')">Soft Copy Pending ('+(t.soft||0)+')</button><button class="btn '+(k==='hard'?'p':'')+'" onclick="pendTab(\'hard\')">Hard Copy Pending ('+(t.hard||0)+')</button></div>'+
+    (rows.length?'<table><tr><th>Student</th><th>Course / University</th><th>Pending documents</th></tr>'+rows.map(function(r){return '<tr><td style="white-space:nowrap">'+av({name:r.name,photo_url:r.photo_url},'sav')+'<b>'+esc(r.name)+'</b></td><td>'+esc(r.course||'')+'<div style="color:var(--slate);font-size:12px">'+esc(r.university||'')+'</div></td><td>'+r[k].map(function(d){return '<span class="pill '+(k==='soft'?'part':'due')+'" style="margin:2px 4px 2px 0;display:inline-block">'+esc(d)+'</span>';}).join('')+'<div style="color:var(--slate);font-size:12px">'+r[k].length+' of '+r.required.length+' pending</div></td></tr>';}).join('')+'</table>':'<div class="empty">Nothing pending here.</div>');}
 var DOCS=[];
 function docSteps(d){var prov=ME.kind==='reference';return [
   ['Soft copy received',d.soft_received],['Soft copy shared',d.soft_shared,d.soft_shared_to],
@@ -299,7 +313,7 @@ function renderKhata(k){
   if((k.open_university||[]).length)h+='<h4 style="margin:18px 0 6px">University fees still to be paid</h4><table><tr><th>Student</th><th>Fee</th><th>Due</th><th class="num">Balance</th></tr>'+k.open_university.map(function(r){return '<tr><td>'+esc(r.student||'')+'</td><td>'+esc((r.university||'')+' - '+(r.fee_type||''))+'</td><td>'+fdate(r.due_date)+'</td><td class="num">'+inr(r.balance)+'</td></tr>';}).join('')+'</table>';
   document.getElementById('tab-khata').innerHTML=h;
 }
-function showTab(t){document.querySelectorAll('.tab').forEach(function(x){x.classList.toggle('on',x.dataset.t===t);});['students','docs','commission','payouts','khata'].forEach(function(k){document.getElementById('tab-'+k).classList.toggle('hidden',k!==t);});}
+function showTab(t){document.querySelectorAll('.tab').forEach(function(x){x.classList.toggle('on',x.dataset.t===t);});['students','pend','docs','commission','payouts','khata'].forEach(function(k){document.getElementById('tab-'+k).classList.toggle('hidden',k!==t);});}
 function copyLink(){var i=document.getElementById('ref-link');i.select();try{navigator.clipboard.writeText(i.value);}catch(e){document.execCommand('copy');}var b=event.target;b.textContent='Copied';setTimeout(function(){b.textContent='Copy';},1500);}
 function downloadQr(){
   var svg=document.querySelector('#qr svg');if(!svg)return;var xml=new XMLSerializer().serializeToString(svg);var img=new Image();

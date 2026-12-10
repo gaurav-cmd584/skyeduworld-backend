@@ -4,7 +4,7 @@
 'use strict';
 var $=function(id){return document.getElementById(id);};
 var MOD_NAV={leads:['leads'],accounts:['accounts','expenses','wallets'],khata:['khata'],commission:['associates','references'],partner_portal:['partners'],
-  upi:['payverify'],reminders:['reminders'],documents:['docs-issued','docs-uploaded'],phd:['guides','phdext','phdtopics'],reports:['reports'],calendar:['calendar']};
+  upi:['payverify'],reminders:['reminders'],documents:['docs-issued','docs-uploaded','docpend'],phd:['guides','phdext','phdtopics'],reports:['reports'],calendar:['calendar']};
 function hasMod(m){var u=currentUser||{};return !u.modules||u.modules.indexOf(m)!==-1;}
 function isOwner(){return isSA()&&!(currentUser&&currentUser.impersonating);}
 function inr(n){return '₹'+(Number(n)||0).toLocaleString('en-IN',{maximumFractionDigits:2});}
@@ -18,7 +18,7 @@ function modal(id,title,body,footer,width){
 
 /* ------------------------------------------------------------------ styles */
 document.head.appendChild(el('<style>'+
-'.sx-body{padding:16px 18px;max-height:72vh;overflow:auto}a.btn{text-decoration:none}#ft-bulk .btn{margin-left:0}'+
+'.tag.tb{background:#E0F2FE;color:#075985}.sx-body{padding:16px 18px;max-height:72vh;overflow:auto}a.btn{text-decoration:none}#ft-bulk .btn{margin-left:0}'+
 '.sx-banner{display:flex;gap:10px;align-items:center;padding:10px 14px;border-radius:10px;margin-bottom:14px;font-size:13px;font-weight:600}'+
 '.sx-banner .btn{margin-left:auto}.sx-red{background:#FFF1F2;color:#9F1239;border:1px solid #FECDD3}.sx-gold{background:#FFFBEB;color:#92400E;border:1px solid #FDE68A}.sx-blue{background:#EFF6FF;color:#1E40AF;border:1px solid #BFDBFE}'+
 '.sx-meter{height:7px;background:var(--slate-lt,#F1F5F9);border-radius:99px;overflow:hidden;margin-top:4px}.sx-meter>div{height:100%;background:var(--sky);border-radius:99px}'+
@@ -885,7 +885,7 @@ var _st=saveTenant;saveTenant=async function(){
 
 
 /* ------------------------------------------------------------------ Partner Access: "Portal Access" tab (what each partner can see / do) */
-var PA_SHORT={university_documents:'Univ. Documents',confirm_delivery:'Confirm Delivery',view_photos:'Photos',view_progress:'Progress',view_phd_topics:'Ph.D Topics',view_students:'Students',add_students:'Add Admissions',upload_documents:'Upload Docs',show_fees:'Student Fees',view_earnings:'Earnings',view_payments:'Payments',view_statement:'Statement',referral_link:'Referral Link',view_announcements:'Announcements'};
+var PA_SHORT={view_pendency:'Doc Pendency',university_documents:'Univ. Documents',confirm_delivery:'Confirm Delivery',view_photos:'Photos',view_progress:'Progress',view_phd_topics:'Ph.D Topics',view_students:'Students',add_students:'Add Admissions',upload_documents:'Upload Docs',show_fees:'Student Fees',view_earnings:'Earnings',view_payments:'Payments',view_statement:'Statement',referral_link:'Referral Link',view_announcements:'Announcements'};
 var PA={perms:[],partners:[],sel:{}};
 function paTabs(){
   var v=$('view-partners');if(!v||$('pa-tabs'))return;
@@ -1001,6 +1001,53 @@ var _ddc=draDirChange;draDirChange=async function(){_ddc.apply(this,arguments);v
   if(w)w.style.display=fromU?'':'none';
   if(fromU&&v('dra-student')&&!v('dra-from')){var sp=await api('GET','/students/'+v('dra-student')+'/parties');if(sp&&sp.mediator&&!v('dra-from'))$('dra-from').value=sp.mediator;}};
 var _apiD=api;api=async function(method,path,body){if(method==='POST'&&path==='/doc-register'&&body&&body.direction==='from_university'&&$('dra-copy'))body.received_copy=v('dra-copy');return _apiD.apply(this,arguments);};
+
+
+/* ------------------------------------------------------------------ Doc Pendency: required university documents not yet received (soft / hard) */
+var _pd={rows:[],totals:{}},_pdTab='soft';
+function buildPend(){
+  if($('view-docpend'))return;var anchor=$('view-documents');if(!anchor)return;
+  anchor.parentNode.insertBefore(el('<div class="view" id="view-docpend"><div class="stats-row" id="pd-stats" style="grid-template-columns:repeat(3,1fr)"></div><div class="card"><div class="card-hd"><div><div class="card-title">Document Pendency <span class="tip" data-tip="Documents the university must issue for each student, by course. A document leaves this list as soon as it is recorded in the Document Register: soft copy and hard copy separately.">i</span></div><div class="card-sub">Required university documents not yet received</div></div><div class="card-acts"><input class="fi" id="pd-q" placeholder="Search student, document…" style="width:200px" oninput="renderPend()"><select class="fs" id="pd-med" style="width:auto" onchange="renderPend()"></select><select class="fs" id="pd-prov" style="width:auto" onchange="renderPend()"></select><button class="btn btn-g btn-sm" onclick="exportPend()">Excel</button><button class="btn btn-g btn-sm" id="pd-rules-btn" onclick="openDocRules()">Required Documents</button></div></div>'+
+    '<div class="acct-tabs" id="pd-tabs"><button class="acct-tab active" data-k="soft" onclick="pdTab(\'soft\')">Soft Copy Pending</button><button class="acct-tab" data-k="hard" onclick="pdTab(\'hard\')">Hard Copy Pending</button></div><div class="tw"><table><thead><tr><th>Student</th><th>Course / University</th><th>Mediator</th><th>Provider</th><th style="min-width:260px">Pending documents</th><th></th></tr></thead><tbody id="pd-body"></tbody></table></div></div></div>'),anchor);
+  var b=navBtn('docs-issued');if(b&&!navBtn('docpend'))b.insertAdjacentElement('afterend',el('<button class="nv" onclick="nav(\'docpend\',this)"><span class="ni"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg></span>Doc Pendency<span class="nb" id="nb-docpend" style="background:var(--gold);display:none">0</span></button>'));
+  if(typeof TITLES==='object')TITLES.docpend='Document Pendency';
+}
+window.pdBadge=async function(){var b=$('nb-docpend');if(!b||!currentUser||!hasMod('documents'))return;var t=await _apiT('GET','/doc-pendency?count=1');if(!t||t.error)return;var n=(t.soft||0)+(t.hard||0);b.textContent=n;b.style.display=n?'':'none';b.title=t.soft+' soft copies and '+t.hard+' hard copies pending';};
+window.loadPend=async function(){_pd=await api('GET','/doc-pendency')||{rows:[],totals:{}};
+  var meds={},provs={};_pd.rows.forEach(function(r){if(r.mediator)meds[r.mediator]=1;if(r.provider)provs[r.provider]=1;});
+  var m=v('pd-med'),pv=v('pd-prov');$('pd-med').innerHTML='<option value="">All mediators</option>'+Object.keys(meds).sort().map(function(x){return '<option>'+escH(x)+'</option>';}).join('');$('pd-med').value=m;
+  $('pd-prov').innerHTML='<option value="">All providers</option>'+Object.keys(provs).sort().map(function(x){return '<option>'+escH(x)+'</option>';}).join('');$('pd-prov').value=pv;
+  $('pd-rules-btn').style.display=isAdm()?'':'none';renderPend();pdBadge();};
+window.pdTab=function(k){_pdTab=k;document.querySelectorAll('#pd-tabs .acct-tab').forEach(function(b){b.classList.toggle('active',b.dataset.k===k);});renderPend();};
+function pdRows(){var qv=(v('pd-q')||'').toLowerCase(),m=v('pd-med'),pv=v('pd-prov');return (_pd.rows||[]).filter(function(r){return r[_pdTab].length&&(!m||r.mediator===m)&&(!pv||r.provider===pv)&&(!qv||[r.name,r.student_code,r.course,r.university,r[_pdTab].join(' ')].join(' ').toLowerCase().indexOf(qv)!==-1);});}
+window.renderPend=function(){var t=_pd.totals||{};
+  $('pd-stats').innerHTML='<div class="sc gold"><div class="sc-lbl">Students with pending documents</div><div class="sc-val">'+(t.students||0)+'</div></div><div class="sc blue" style="cursor:pointer" onclick="pdTab(\'soft\')"><div class="sc-lbl">Soft copies pending</div><div class="sc-val">'+(t.soft||0)+'</div></div><div class="sc green" style="cursor:pointer" onclick="pdTab(\'hard\')"><div class="sc-lbl">Hard copies pending</div><div class="sc-val">'+(t.hard||0)+'</div></div>';
+  document.querySelector('#pd-tabs [data-k=soft]').textContent='Soft Copy Pending ('+(t.soft||0)+')';document.querySelector('#pd-tabs [data-k=hard]').textContent='Hard Copy Pending ('+(t.hard||0)+')';
+  var rows=pdRows(),noRules=!(_pd.rows||[]).length&&!(t.students);
+  $('pd-body').innerHTML=rows.length?rows.map(function(r){return '<tr><td><b>'+escH(r.name)+'</b><div class="cm" style="font-size:11.5px">'+escH(r.student_code||'')+'</div></td><td>'+escH(r.course||'')+'<div class="cm">'+escH(r.university||'')+'</div></td><td>'+escH(r.mediator||'—')+'</td><td>'+escH(r.provider||'—')+'</td><td style="white-space:normal">'+r[_pdTab].map(function(d){return '<span class="tag '+(_pdTab==='soft'?'tb':'ta')+'" style="margin:2px 4px 2px 0;display:inline-block">'+escH(d)+'</span>';}).join('')+'<div class="cm" style="font-size:11px;margin-top:2px">'+r[_pdTab].length+' of '+r.required.length+' pending</div></td><td><button class="btn btn-p btn-sm" onclick="pdRecord('+r.student_id+')">Record</button></td></tr>';}).join(''):'<tr><td colspan="6" style="text-align:center;padding:22px" class="cm">'+(noRules?'No pending documents. '+(isAdm()?'Set the required documents for each course with <b>Required Documents</b>.':''):'Nothing pending here.')+'</td></tr>';};
+window.pdRecord=async function(sid){var r=(_pd.rows||[]).find(function(x){return x.student_id===sid;});if(!r)return;
+  _drDir='from_university';openDocRegAdd();var sel=$('dra-student');sel.value=String(sid);try{sel.dispatchEvent(new Event('change'));}catch(e){}
+  $('dra-dir').value='from_university';await draDirChange();if($('dra-copy'))$('dra-copy').value=_pdTab;
+  _drItems=r[_pdTab].map(function(d){return {doc_type:d,copy_type:_pdTab==='soft'?'Digital':'Original',ref_no:''};});renderDraItems();
+  var _o=window._pdAfter;window._pdAfter=true;};
+window.exportPend=function(){var rows=pdRows();if(!rows.length){toast('No data to export','er');return;}dlExcel(['Student','Student No.','Course','University','Mediator','Provider','Pending ('+(_pdTab==='soft'?'soft copy':'hard copy')+')'],rows.map(function(r){return [r.name,r.student_code||'',r.course||'',r.university||'',r.mediator||'',r.provider||'',r[_pdTab].join(', ')];}),(_pdTab==='soft'?'Soft':'Hard')+'_Copy_Pendency.xlsx','Pendency');};
+window.openDocRules=async function(){var r=await api('GET','/doc-pendency/rules');if(!r)return;window._dr=r;
+  var cs=Object.keys(r.courses||{});
+  modal('m-docrules','Required University Documents','<div class="cm" style="margin-bottom:10px">Documents the university must issue for each course. Write one document per line. Students of that course show these as pending until they are recorded in the Document Register.</div>'+
+    '<div class="form-grid" style="padding:0"><div class="fg full"><label class="fl">Ph.D courses</label><textarea class="ft" id="dr-PHD" style="min-height:120px">'+escH((r.PHD||[]).join('\n'))+'</textarea></div><div class="fg"><label class="fl">PG courses</label><textarea class="ft" id="dr-PG" style="min-height:90px" placeholder="e.g. Admission Letter">'+escH((r.PG||[]).join('\n'))+'</textarea></div><div class="fg"><label class="fl">UG courses</label><textarea class="ft" id="dr-UG" style="min-height:90px" placeholder="e.g. Admission Letter">'+escH((r.UG||[]).join('\n'))+'</textarea></div>'+
+    '<div class="fg full"><label class="fl">Different list for a particular course <span class="tip" data-tip="Optional. Used instead of the Ph.D / PG / UG list for that course only.">i</span></label><div id="dr-courses">'+cs.map(function(c){return drCourseRow(c,(r.courses[c]||[]).join('\n'));}).join('')+'</div><button class="btn btn-g btn-sm" onclick="$(\'dr-courses\').insertAdjacentHTML(\'beforeend\',drCourseRow(\'\',\'\'))" style="margin-top:6px">+ Add course</button></div>'+
+    '<div class="fg full"><label class="chk"><input type="checkbox" id="dr-stu" '+(r.student_doc_pendency?'checked':'')+'> Show pending documents to students in their portal</label></div></div>',
+    '<button class="btn btn-g" onclick="closeM(\'m-docrules\')">Cancel</button><button class="btn btn-p" onclick="saveDocRules()">Save</button>',720);};
+window.drCourseRow=function(c,txt){return '<div class="dr-crow" style="display:grid;grid-template-columns:200px 1fr 34px;gap:8px;margin-bottom:6px"><select class="fs dr-c"><option value="">Select course</option>'+(allCourses||[]).map(function(x){var n=x.name||x;return '<option'+(n===c?' selected':'')+'>'+escH(n)+'</option>';}).join('')+(c&&!(allCourses||[]).some(function(x){return (x.name||x)===c;})?'<option selected>'+escH(c)+'</option>':'')+'</select><textarea class="ft dr-d" style="min-height:60px" placeholder="One document per line">'+escH(txt)+'</textarea><button class="btn btn-r btn-sm" onclick="this.parentNode.remove()">&#10005;</button></div>';};
+window.saveDocRules=async function(){var lines=function(id){return v(id).split('\n').map(function(x){return x.trim();}).filter(Boolean);};var courses={};
+  document.querySelectorAll('#dr-courses .dr-crow').forEach(function(r){var c=r.querySelector('.dr-c').value,d=r.querySelector('.dr-d').value.split('\n').map(function(x){return x.trim();}).filter(Boolean);if(c&&d.length)courses[c]=d;});
+  var r=await api('PUT','/doc-pendency/rules',{PHD:lines('dr-PHD'),PG:lines('dr-PG'),UG:lines('dr-UG'),courses:courses,student_doc_pendency:$('dr-stu').checked});
+  if(r&&!r.error){closeM('m-docrules');toast('Required documents saved','ok');try{if(typeof loadMasters==='function')loadMasters();}catch(e){}loadPend();}};
+buildPend();
+var _navP=nav;nav=function(id,btn){buildPend();var r=_navP.apply(this,arguments);if(id==='docpend')loadPend();else if(id==='dashboard')pdBadge();return r;};
+var _ldr2=loadDocRegister;loadDocRegister=async function(){var r=await _ldr2.apply(this,arguments);pdBadge();return r;};
+var _apiPd=api;api=async function(method,path,body){var r=await _apiPd.apply(this,arguments);if(method!=='GET'&&/^\/doc-register|^\/documents/.test(path||'')&&r&&!r.error){setTimeout(function(){pdBadge();if($('view-docpend')&&$('view-docpend').classList.contains('active'))loadPend();},300);}return r;};
+setTimeout(pdBadge,2500);
 
 })();
 // accept workbooks that still use the old sheet names "Associates" / "References"
