@@ -57,6 +57,7 @@ def ensure_schema():
                partner_session_token TEXT, failed_logins INTEGER DEFAULT 0, locked_until TIMESTAMP, last_login TIMESTAMP,
                clicks INTEGER DEFAULT 0, is_active BOOLEAN DEFAULT TRUE, created_by INTEGER, created_at TIMESTAMP DEFAULT NOW())""",
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_partners_tenant_email ON partners(tenant_id, LOWER(email))",
+        "ALTER TABLE partners ADD COLUMN IF NOT EXISTS can_add_students BOOLEAN DEFAULT TRUE",
         """CREATE TABLE IF NOT EXISTS email_log (id SERIAL PRIMARY KEY, tenant_id INTEGER, to_email TEXT, subject TEXT, kind TEXT,
                status TEXT, error TEXT, created_by INTEGER, created_at TIMESTAMP DEFAULT NOW())""",
         """CREATE TABLE IF NOT EXISTS reminder_log (id SERIAL PRIMARY KEY, tenant_id INTEGER, student_id INTEGER, lead_id INTEGER,
@@ -765,6 +766,8 @@ def partners_list():
                   (t, kind, name[:120], email, (d.get('phone') or '').strip()[:20] or None, _gen_code(), core.hash_pw(pw), session['user_id']))
         # keep the commission ledger's email in step so the partner sees their entries
         q(f"UPDATE {_partner_table(kind)} SET email=%s WHERE tenant_id=%s AND LOWER(name)=LOWER(%s) AND COALESCE(email,'')=''", (email, t, name), commit=True)
+        if d.get('can_add_students') is False:
+            q("UPDATE partners SET can_add_students=FALSE WHERE id=%s", (p['id'],), commit=True)
         core.log_action('Add', 'Partner', p['id'], f"{kind} {name}")
         emailed = None
         if d.get('send_email'):
@@ -821,6 +824,8 @@ def partner_item(pid):
     q("UPDATE partners SET name=%s, email=%s, phone=%s, is_active=%s WHERE id=%s",
       ((d.get('name') or p['name']).strip()[:120], email, (d.get('phone') or '').strip()[:20] or None,
        bool(d.get('is_active', True)), pid), commit=True)
+    if 'can_add_students' in d:
+        q("UPDATE partners SET can_add_students=%s WHERE id=%s", (bool(d.get('can_add_students')), pid), commit=True)
     if not d.get('is_active', True):
         q("UPDATE partners SET partner_session_token=NULL WHERE id=%s", (pid,), commit=True)
     new = q("SELECT * FROM partners WHERE id=%s", (pid,), one=True)
@@ -1034,3 +1039,93 @@ def storage_status():
     r = q("SELECT COUNT(*) AS files, COALESCE(SUM(size),0) AS bytes FROM file_store WHERE tenant_id=%s OR tenant_id IS NULL", (tid(),), one=True)
     on_disk = len([n for n in os.listdir(core.UPLOAD_FOLDER)]) if os.path.isdir(core.UPLOAD_FOLDER) else 0
     return jsonify({'db_files': r['files'], 'db_bytes': int(r['bytes']), 'disk_files': on_disk, 'enabled': core.FILE_STORE_DB})
+
+
+# --------------------------------------------------------------------------- partner: submit a student admission
+PARTNER_STUDENT_FIELDS = ('father', 'mother', 'dob', 'gender', 'aadhar', 'address', 'state', 'district', 'pincode', 'course', 'university', 'remarks')
+
+
+def _partner_can_add(p):
+    return p.get('can_add_students') is not False
+
+
+@extras_bp.route('/api/partner/options')
+@partner_required
+def partner_options():
+    p = g.partner
+    unis = [r['name'] for r in q("SELECT name FROM universities WHERE tenant_id=%s ORDER BY name", (p['tenant_id'],))]
+    try:
+        courses = [r['name'] for r in q("SELECT name FROM courses WHERE tenant_id=%s AND COALESCE(is_active,TRUE) ORDER BY name", (p['tenant_id'],))]
+    except Exception:
+        core.get_db().rollback(); courses = []
+    try:
+        docs = [r['name'] for r in q("SELECT name FROM document_types WHERE tenant_id=%s AND COALESCE(is_active,TRUE) AND COALESCE(category,'Student')='Student' ORDER BY id", (p['tenant_id'],))]
+    except Exception:
+        core.get_db().rollback(); docs = []
+    # only papers a student brings for admission, not the ones the university issues later
+    docs = [d for d in docs if not re.search(r'admission|confirmation|course ?work|hall ?ticket|provisional|degree certificate|result|receipt|id card|offer|award|thesis|viva', d, re.I)]
+    return jsonify({'universities': unis, 'courses': courses, 'can_add_students': _partner_can_add(p),
+                    'documents': docs or ['Aadhar Card', '10th Marksheet', '12th Marksheet', 'Graduation Certificate', 'PG Marksheet', 'Passport Photos', 'Transfer Certificate']})
+
+
+@extras_bp.route('/api/partner/students', methods=['POST'])
+@partner_required
+def partner_add_student():
+    p = g.partner
+    if not _partner_can_add(p):
+        return jsonify({'error': 'Adding students is not enabled for your account. Please contact the institute.'}), 403
+    d = request.json or {}
+    name = re.sub(r'\s+', ' ', str(d.get('name') or '')).strip()
+    mobile = re.sub(r'\D', '', str(d.get('mobile') or ''))
+    if len(mobile) == 12 and mobile.startswith('91'): mobile = mobile[2:]
+    if len(mobile) == 11 and mobile.startswith('0'): mobile = mobile[1:]
+    email = (d.get('email') or '').strip().lower()
+    aadhar = re.sub(r'\D', '', str(d.get('aadhar') or ''))
+    if len(name) < 2: return jsonify({'error': 'Student name is required'}), 400
+    if len(mobile) != 10: return jsonify({'error': 'Enter a valid 10-digit mobile number'}), 400
+    if email and not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', email): return jsonify({'error': 'Enter a valid email'}), 400
+    if aadhar and len(aadhar) != 12: return jsonify({'error': 'Aadhaar number must have 12 digits'}), 400
+    tid_ = p['tenant_id']
+    lim = core.check_tenant_limit(tid_, 'students')
+    if lim: return jsonify({'error': 'The institute cannot accept new students right now.'}), 403
+    dup = q("""SELECT id FROM students WHERE tenant_id=%s AND (RIGHT(regexp_replace(COALESCE(mobile,''),'\\D','','g'),10)=%s
+               OR (%s<>'' AND LOWER(TRIM(email))=%s) OR (%s<>'' AND regexp_replace(COALESCE(aadhar,''),'\\D','','g')=%s)) LIMIT 1""",
+            (tid_, mobile, email, email, aadhar, aadhar), one=True)
+    if dup:
+        return jsonify({'error': 'This student (same mobile, email or Aadhaar) is already registered with the institute. Please contact the institute.'}), 409
+    vals = {k: (str(d.get(k)).strip()[:300] if d.get(k) not in (None, '') else None) for k in PARTNER_STUDENT_FIELDS}
+    vals['aadhar'] = aadhar or None
+    vals['dob'] = core.parse_date_value(d.get('dob'))
+    if vals.get('university'): vals['university'] = core.canonical_university(tid_, vals['university'])
+    ref_type = p['kind']
+    cols = ['tenant_id', 'name', 'mobile', 'email', 'ref_email', 'referred_type', 'partner_id', 'registration_stage', 'status', 'self_registered'] + list(PARTNER_STUDENT_FIELDS)
+    row = core.q_ret(f"INSERT INTO students ({','.join(cols)}) VALUES ({','.join(['%s'] * len(cols))}) RETURNING id, name",
+                     [tid_, name, mobile, email or None, p.get('email'), ref_type, p['id'], 'Unregistered', 'Draft', False] + [vals[k] for k in PARTNER_STUDENT_FIELDS])
+    try:
+        q("UPDATE students SET remarks=TRIM(COALESCE(remarks,'') || %s) WHERE id=%s", (f" [Submitted by {p['name']} via Partner Portal]", row['id']), commit=True)
+    except Exception:
+        core.get_db().rollback()
+    core.notify_tenant_admins(tid_, 'New admission from partner', f"{p['name']} submitted {name} ({mobile}). Open Unregistered Students to review.", 'info')
+    core.log_action('Add', 'Student', row['id'], f"Submitted by partner {p['name']}")
+    return jsonify({'success': True, 'id': row['id']}), 201
+
+
+@extras_bp.route('/api/partner/students/<int:sid>/documents', methods=['POST'])
+@partner_required
+def partner_student_document(sid):
+    p = g.partner
+    st = q("SELECT id, name, university, tenant_id, status FROM students WHERE id=%s AND tenant_id=%s AND partner_id=%s", (sid, p['tenant_id'], p['id']), one=True)
+    if not st: return jsonify({'error': 'Student not found'}), 404
+    if (st.get('status') or '') != 'Draft':
+        return jsonify({'error': 'This admission has already been processed. Send further documents to the institute.'}), 400
+    f = request.files.get('file'); doc_type = (request.form.get('doc_type') or 'Document').strip()[:80]
+    if not f or not f.filename or not re.search(r'\.(jpe?g|png|webp|pdf)$', f.filename, re.I):
+        return jsonify({'error': 'Attach a JPG, PNG, WEBP or PDF file'}), 400
+    f.seek(0, os.SEEK_END); size = f.tell(); f.seek(0)
+    if size > 5 * 1024 * 1024: return jsonify({'error': 'File must be under 5 MB'}), 400
+    fname = f"doc_partner_{sid}_{uuid.uuid4().hex[:8]}." + f.filename.rsplit('.', 1)[-1].lower()
+    path = core.store_upload(f, fname, st['tenant_id'])
+    q("""INSERT INTO documents (tenant_id,student_id,student,university,doc_type,status,issue_date,file_path,remarks)
+         VALUES (%s,%s,%s,%s,%s,'Uploaded',CURRENT_DATE,%s,%s)""",
+      (st['tenant_id'], sid, st['name'], st.get('university'), doc_type, path, f"Uploaded by partner {p['name']}"), commit=True)
+    return jsonify({'success': True})

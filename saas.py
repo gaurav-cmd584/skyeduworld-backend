@@ -77,6 +77,7 @@ def ensure_schema():
         "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS auto_portal_login BOOLEAN DEFAULT TRUE",
         "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS student_fees_default BOOLEAN DEFAULT FALSE",
         "ALTER TABLE students ADD COLUMN IF NOT EXISTS show_fees BOOLEAN",
+        "ALTER TABLE partners ADD COLUMN IF NOT EXISTS can_add_students BOOLEAN DEFAULT TRUE",
         "ALTER TABLE fee_payments ADD COLUMN IF NOT EXISTS paid_by TEXT",
         "ALTER TABLE fee_payments ADD COLUMN IF NOT EXISTS payer_name TEXT",
         "ALTER TABLE fee_payments ADD COLUMN IF NOT EXISTS payer_relation TEXT",
