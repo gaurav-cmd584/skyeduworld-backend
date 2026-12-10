@@ -78,6 +78,7 @@ def ensure_schema():
         "ALTER TABLE documents ADD COLUMN IF NOT EXISTS hard_to_student_by TEXT",
         "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS univ_doc_rules JSONB",
         "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS student_doc_pendency BOOLEAN DEFAULT FALSE",
+        "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS student_doc_rules JSONB",
     ]
     for sql in stmts:
         try:
@@ -1242,6 +1243,12 @@ DEFAULT_DOC_RULES = {
     'PHD': ['Admission Letter', 'Fee Receipt', 'Registration Letter', 'Coursework Marksheet', 'Coursework Certificate', 'RRC / Proposal Approval Letter'],
     'PG': [], 'UG': [], 'courses': {},
 }
+DEFAULT_STUDENT_DOC_RULES = {
+    'UG': ['Aadhar Card', '10th Marksheet', '12th Marksheet', 'Passport Photos', 'Transfer Certificate'],
+    'PG': ['Aadhar Card', '10th Marksheet', '12th Marksheet', 'Graduation Certificate', 'Passport Photos', 'Transfer Certificate'],
+    'PHD': ['Aadhar Card', '10th Marksheet', '12th Marksheet', 'Graduation Certificate', 'PG Marksheet', 'PG Degree', 'Passport Photos'],
+    'courses': {},
+}
 PENDENCY_SKIP_STATUS = ('draft', 'dropped', 'cancelled', 'canceled', 'refund', 'inactive', 'left')
 
 
@@ -1254,15 +1261,16 @@ def course_level(course):
     return 'UG'
 
 
-def doc_rules(t_id):
-    r = q("SELECT univ_doc_rules FROM tenants WHERE id=%s", (t_id,), one=True)
-    rules = r and r.get('univ_doc_rules')
+def doc_rules(t_id, kind='university'):
+    col, dflt = ('student_doc_rules', DEFAULT_STUDENT_DOC_RULES) if kind == 'student' else ('univ_doc_rules', DEFAULT_DOC_RULES)
+    r = q(f"SELECT {col} AS r FROM tenants WHERE id=%s", (t_id,), one=True)
+    rules = r and r.get('r')
     if isinstance(rules, str):
         try:
             import json as _j; rules = _j.loads(rules)
         except Exception:
             rules = None
-    out = {k: list(v) if isinstance(v, list) else dict(v) for k, v in DEFAULT_DOC_RULES.items()}
+    out = {k: list(v) if isinstance(v, list) else dict(v) for k, v in dflt.items()}
     if isinstance(rules, dict):
         for k in ('PHD', 'PG', 'UG'):
             if isinstance(rules.get(k), list):
@@ -1282,18 +1290,22 @@ def required_docs(rules, course):
 def compute_pendency(t_id, student_ids=None, extra_sql='', extra_params=()):
     """Required university documents not yet received, per student: soft copy and hard copy separately."""
     rules = doc_rules(t_id)
-    if not any(rules.get(k) for k in ('PHD', 'PG', 'UG')) and not rules.get('courses'):
+    srules = doc_rules(t_id, 'student')
+    has = lambda r: any(r.get(k) for k in ('PHD', 'PG', 'UG')) or r.get('courses')
+    if not has(rules) and not has(srules):
         return []
     sql = f"""SELECT s.id, s.name, s.student_code, s.course, s.university, s.status, s.adm_date, s.photo_path FROM students s
               WHERE s.tenant_id=%s AND LOWER(COALESCE(s.status,'active')) <> ALL(%s) {extra_sql}"""
     params = [t_id, list(PENDENCY_SKIP_STATUS)] + list(extra_params)
     if student_ids is not None:
         sql += " AND s.id = ANY(%s)"; params.append(list(student_ids) or [0])
-    studs = [s for s in q(sql + " ORDER BY s.name", params) if required_docs(rules, s.get('course'))]
+    studs = [s for s in q(sql + " ORDER BY s.name", params) if required_docs(rules, s.get('course')) or required_docs(srules, s.get('course'))]
     if not studs:
         return []
     ids = [s['id'] for s in studs]
-    have = {}
+    have, got_any = {}, set()
+    for d in q("SELECT student_id, LOWER(TRIM(doc_type)) AS dt FROM documents WHERE student_id = ANY(%s)", (ids,)):
+        got_any.add((d['student_id'], d['dt']))
     for d in q("""SELECT student_id, LOWER(TRIM(doc_type)) AS dt, soft_received_date, file_path, hard_received_date, received_date, hard_to_provider_date, hard_to_student_date, sent_date
                   FROM documents WHERE student_id = ANY(%s) AND COALESCE(direction,'from_university')='from_university'""", (ids,)):
         h = have.setdefault((d['student_id'], d['dt']), {'soft': False, 'hard': False})
@@ -1314,16 +1326,20 @@ def compute_pendency(t_id, student_ids=None, extra_sql='', extra_params=()):
         req = required_docs(rules, s.get('course'))
         soft = [d for d in req if not have.get((s['id'], d.strip().lower()), {}).get('soft')]
         hard = [d for d in req if not have.get((s['id'], d.strip().lower()), {}).get('hard')]
-        if soft or hard:
+        sreq = required_docs(srules, s.get('course'))
+        stu = [d for d in sreq if (s['id'], d.strip().lower()) not in got_any]
+        if soft or hard or stu:
             out.append({'student_id': s['id'], 'name': s['name'], 'student_code': s.get('student_code'), 'course': s.get('course'),
                         'university': s.get('university'), 'adm_date': s.get('adm_date'), 'level': course_level(s.get('course')),
                         'mediator': med.get(s['id']), 'provider': prov.get(s['id']), 'required': req, 'soft': soft, 'hard': hard,
+                        'student_required': sreq, 'student': stu,
                         'has_photo': bool(s.get('photo_path'))})
     return out
 
 
 def pendency_totals(rows):
-    return {'students': len(rows), 'soft': sum(len(r['soft']) for r in rows), 'hard': sum(len(r['hard']) for r in rows)}
+    return {'students': len(rows), 'soft': sum(len(r['soft']) for r in rows), 'hard': sum(len(r['hard']) for r in rows),
+            'student': sum(len(r.get('student') or []) for r in rows)}
 
 
 @khata_bp.route('/api/doc-pendency')
@@ -1345,18 +1361,28 @@ def doc_pendency_rules():
             return jsonify({'error': 'Only an Admin can change required documents.'}), 403
         d = request.json or {}
         clean = lambda v: list(dict.fromkeys(str(x).strip()[:120] for x in (v or []) if str(x).strip()))[:40]
-        rules = {'PHD': clean(d.get('PHD')), 'PG': clean(d.get('PG')), 'UG': clean(d.get('UG')),
-                 'courses': {str(c).strip()[:120]: clean(v) for c, v in (d.get('courses') or {}).items() if str(c).strip() and clean(v)}}
+        mk = lambda x: {'PHD': clean(x.get('PHD')), 'PG': clean(x.get('PG')), 'UG': clean(x.get('UG')),
+                        'courses': {str(c).strip()[:120]: clean(v) for c, v in (x.get('courses') or {}).items() if str(c).strip() and clean(v)}}
         import json as _j
-        q("UPDATE tenants SET univ_doc_rules=%s WHERE id=%s", (_j.dumps(rules), t), commit=True)
-        # make every required document available in the Record Documents list
-        for name in set(rules['PHD'] + rules['PG'] + rules['UG'] + [x for v in rules['courses'].values() for x in v]):
-            try:
-                q("INSERT INTO document_types (tenant_id,name,category,is_active) VALUES (%s,%s,'University',TRUE) ON CONFLICT DO NOTHING", (t, name), commit=True)
-            except Exception:
-                core.get_db().rollback()
+        todo = []
+        if any(x in d for x in ('PHD', 'PG', 'UG', 'courses')):
+            rules = mk(d)
+            q("UPDATE tenants SET univ_doc_rules=%s WHERE id=%s", (_j.dumps(rules), t), commit=True)
+            todo.append((rules, 'University'))
+        if isinstance(d.get('student'), dict):
+            sr = mk(d['student'])
+            q("UPDATE tenants SET student_doc_rules=%s WHERE id=%s", (_j.dumps(sr), t), commit=True)
+            todo.append((sr, 'Student'))
+        # make every required document available in the document lists
+        for rules, cat in todo:
+            for name in set(rules['PHD'] + rules['PG'] + rules['UG'] + [x for v in rules['courses'].values() for x in v]):
+                try:
+                    if not q("SELECT 1 FROM document_types WHERE tenant_id=%s AND LOWER(name)=LOWER(%s)", (t, name), one=True):
+                        q("INSERT INTO document_types (tenant_id,name,category,is_active) VALUES (%s,%s,%s,TRUE)", (t, name, cat), commit=True)
+                except Exception:
+                    core.get_db().rollback()
         if 'student_doc_pendency' in d:
             q("UPDATE tenants SET student_doc_pendency=%s WHERE id=%s", (bool(d['student_doc_pendency']), t), commit=True)
         core.log_action('Edit', 'Required Documents', None, 'Course-wise required university documents updated')
     tr = q("SELECT COALESCE(student_doc_pendency,FALSE) AS v FROM tenants WHERE id=%s", (t,), one=True)
-    return jsonify({**doc_rules(t), 'student_doc_pendency': bool(tr and tr['v'])})
+    return jsonify({**doc_rules(t), 'student': doc_rules(t, 'student'), 'student_doc_pendency': bool(tr and tr['v'])})

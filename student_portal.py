@@ -631,9 +631,13 @@ def student_me():
     try:
         t = core.q("SELECT COALESCE(student_doc_pendency,FALSE) AS v FROM tenants WHERE id=%s", (s['tenant_id'],), one=True)
         kh = sys.modules.get('khata')
-        if t and t['v'] and kh:
+        if kh:
             pr = kh.compute_pendency(s['tenant_id'], [s['id']])
-            payload['doc_pendency'] = {'soft': pr[0]['soft'], 'hard': pr[0]['hard']} if pr else {'soft': [], 'hard': []}
+            row = pr[0] if pr else {}
+            # documents the student must submit are always shown; university documents only if the institute allows it
+            payload['doc_pendency'] = {'student': row.get('student') or [], 'student_required': row.get('student_required') or []}
+            if t and t['v']:
+                payload['doc_pendency'].update({'soft': row.get('soft') or [], 'hard': row.get('hard') or []})
     except Exception:
         try: core.get_db().rollback()
         except Exception: pass
