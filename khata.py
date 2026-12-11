@@ -35,6 +35,8 @@ def ensure_schema():
                phone TEXT, email TEXT, universities TEXT, notes TEXT, opening_balance NUMERIC(12,2) DEFAULT 0,
                is_active BOOLEAN DEFAULT TRUE, created_by INTEGER, created_at TIMESTAMP DEFAULT NOW())""",
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_parties_unique ON parties(tenant_id, kind, LOWER(name))",
+        "ALTER TABLE parties ADD COLUMN IF NOT EXISTS address TEXT",
+        "ALTER TABLE parties ADD COLUMN IF NOT EXISTS contact_person TEXT",
         """CREATE TABLE IF NOT EXISTS party_payments (id SERIAL PRIMARY KEY, tenant_id INTEGER, party_id INTEGER REFERENCES parties(id) ON DELETE CASCADE,
                university TEXT, amount NUMERIC(12,2) NOT NULL, pay_date DATE, pay_mode TEXT, ref_no TEXT, remarks TEXT,
                created_by INTEGER, created_at TIMESTAMP DEFAULT NOW())""",
@@ -266,11 +268,12 @@ def parties():
             return jsonify({'error': 'Name is required'}), 400
         if q("SELECT 1 FROM parties WHERE tenant_id=%s AND kind=%s AND LOWER(name)=LOWER(%s)", (tid(), kind, name), one=True):
             return jsonify({'error': f'A {kind.lower()} with this name already exists'}), 409
-        r = q_ret("""INSERT INTO parties (tenant_id,kind,name,phone,email,universities,notes,opening_balance,created_by)
-                     VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
+        r = q_ret("""INSERT INTO parties (tenant_id,kind,name,phone,email,universities,notes,opening_balance,created_by,address,contact_person)
+                     VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
                   (tid(), kind, name[:120], (d.get('phone') or '').strip() or None, (d.get('email') or '').strip().lower() or None,
                    ', '.join(u.strip() for u in (d.get('universities') or []) if u.strip()) if isinstance(d.get('universities'), list) else (d.get('universities') or None),
-                   (d.get('notes') or '').strip() or None, num(d.get('opening_balance')), session['user_id']))
+                   (d.get('notes') or '').strip() or None, num(d.get('opening_balance')), session['user_id'],
+                   str(d.get('address') or '').replace('\r', '').strip()[:600] or None, str(d.get('contact_person') or '').strip()[:120] or None))
         core.log_action('Add', 'Party', r['id'], f"{kind} {name}")
         return jsonify(serialize(r)), 201
     kinds = visible_kinds()
@@ -315,6 +318,10 @@ def party_item(pid):
     q("""UPDATE parties SET name=%s, phone=%s, email=%s, universities=%s, notes=%s, opening_balance=%s, is_active=%s WHERE id=%s""",
       (name[:120], (d.get('phone') or '').strip() or None, (d.get('email') or '').strip().lower() or None, unis or None,
        (d.get('notes') or '').strip() or None, num(d.get('opening_balance', p.get('opening_balance'))), bool(d.get('is_active', True)), pid), commit=True)
+    if 'address' in d or 'contact_person' in d:  # postal address for document envelopes (address_print.py)
+        q("UPDATE parties SET address=%s, contact_person=%s WHERE id=%s",
+          (str(d.get('address', p.get('address')) or '').replace('\r', '').strip()[:600] or None,
+           str(d.get('contact_person', p.get('contact_person')) or '').strip()[:120] or None, pid), commit=True)
     if name != p['name']:
         q(f"UPDATE {table} SET name=%s WHERE party_id=%s", (name, pid), commit=True)
     new = q("SELECT * FROM parties WHERE id=%s", (pid,), one=True)

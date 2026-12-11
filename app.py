@@ -1143,6 +1143,12 @@ except Exception as _pn_ex:
     import traceback; traceback.print_exc()
     print('phd_notices blueprint not loaded:', _pn_ex)
 try:
+    from address_print import ap_bp
+    app.register_blueprint(ap_bp)
+except Exception as _ap_ex:
+    import traceback; traceback.print_exc()
+    print('address_print blueprint not loaded:', _ap_ex)
+try:
     from announcements import ann_bp
     app.register_blueprint(ann_bp)
 except Exception as _an_ex:

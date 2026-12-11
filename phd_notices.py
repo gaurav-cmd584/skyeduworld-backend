@@ -1070,3 +1070,78 @@ def render():
            f'<div class="bar"><b>{title}</b>{warn}<span style="margin-left:auto"></span><button class="p" onclick="window.print()">Print / Save as PDF</button>'
            '<button onclick="window.close()">Close</button></div>' + ''.join(pages) + FIT_JS + '</body></html>')
     return jsonify({'html': doc, 'pages': len(pages), 'blanks': blanks})
+
+
+# --------------------------------------------------------------------------- address slips
+# The envelopes are bigger than a printer takes, so the address is printed on A4 paper, cut out and pasted on the envelope.
+SLIP_LAYOUTS = {  # key -> (label, columns, rows, font pt)
+    'a4_1': ('1 address per A4 page (large)', 1, 1, 22),
+    'a4_2': ('2 addresses per A4 page', 1, 2, 17),
+    'a4_4': ('4 addresses per A4 page', 2, 2, 13),
+    'a4_8': ('8 addresses per A4 page (labels)', 2, 4, 11),
+}
+ENV_WHO = {'ex1': ('eval_examiner_name', 'eval_examiner_address', 'Thesis Evaluation'), 'ex2': ('viva_examiner_name', 'viva_examiner_address', 'Thesis Evaluation / Viva-Voce')}
+
+
+@pn_bp.route('/api/phd-notices/address-slips', methods=['POST'])
+@core.login_required
+def address_slips():
+    """A4 pages with the external examiners' addresses (To, and optional From), with cut lines, to paste on envelopes."""
+    d = request.json or {}
+    ids = [int(x) for x in (d.get('ids') or []) if str(x).isdigit()][:300]
+    who = [w for w in (d.get('who') or ['ex1', 'ex2']) if w in ENV_WHO]
+    lay = SLIP_LAYOUTS.get(d.get('layout') or 'a4_2', SLIP_LAYOUTS['a4_2'])
+    if not ids or not who:
+        return jsonify({'error': 'Choose at least one scholar and one examiner'}), 400
+    recs = [r for r in (_get_rec(i) for i in ids) if r]
+    recs.sort(key=lambda r: ids.index(r['id']))
+    profs, slips, skipped = {}, [], []
+    for r in recs:
+        data = r['data'] or {}
+        u = r['university']
+        if u not in profs:
+            profs[u] = get_profile(r['tenant_id'], u)
+        p = profs[u]
+        for w in who:
+            nk, ak, purpose = ENV_WHO[w]
+            name, addr = str(data.get(nk) or '').strip(), str(data.get(ak) or '').strip()
+            if not name or not addr:
+                skipped.append(f'{data.get("student_name")}: Examiner {w[-1]} ' + ('name' if not name else 'address') + ' is empty')
+                continue
+            to = '<br>'.join(_h(x) for x in [name] + [l.strip() for l in addr.split('\n') if l.strip()])
+            frm = ''
+            if d.get('sender', True):
+                lines = [p.get('dean_title'), p.get('university_name')] + [l for l in str(p.get('from_address') or p.get('address') or '').split('\n') if l.strip()]
+                frm = '<div class="frm"><b>From:</b><br>' + '<br>'.join(_h(x) for x in lines if x) + '</div>'
+            re_line = ''
+            if d.get('scholar_line', True):
+                re_line = f'<div class="re">Ph.D {purpose}: {_h(data.get("student_name"))}' + (f' ({_h(data.get("enrollment_no"))})' if data.get('enrollment_no') else '') + '</div>'
+            slips.append(f'<div class="slip"><div class="to"><div class="lbl">To,</div>{to}</div>{frm}{re_line}</div>')
+    if not slips:
+        return jsonify({'error': 'Nothing to print: ' + '; '.join(skipped[:5])}), 400
+    lbl, cols, rows, fs = lay
+    per = cols * rows
+    pages = ''.join('<section class="sheet">' + ''.join(slips[i:i + per]) + '</section>' for i in range(0, len(slips), per))
+    css = ("@page{size:A4;margin:0}*{box-sizing:border-box}body{margin:0;background:#e5e7eb;font-family:'Times New Roman',Times,serif;color:#000}"
+           f".sheet{{width:210mm;height:297mm;margin:8mm auto;background:#fff;padding:8mm;display:grid;grid-template-columns:repeat({cols},1fr);grid-template-rows:repeat({rows},1fr);"
+           "page-break-after:always;break-after:page;box-shadow:0 2px 8px rgba(0,0,0,.15)}.sheet:last-child{page-break-after:auto;break-after:auto}"
+           f".slip{{border:1px dashed #9ca3af;padding:{max(5, 12 - per)}mm;display:flex;flex-direction:column;justify-content:center;overflow:hidden;font-size:{fs}pt;line-height:1.35}}"
+           ".to .lbl{font-weight:bold}.to{margin-left:8%}.frm{margin-top:6%;font-size:.62em;line-height:1.3}.re{margin-top:4%;font-size:.55em;color:#333}"
+           ".bar{position:sticky;top:0;z-index:5;background:#0f172a;color:#fff;padding:10px 16px;font:13px Arial,sans-serif;display:flex;gap:10px;align-items:center;flex-wrap:wrap}"
+           ".bar button{padding:7px 14px;border:0;border-radius:6px;cursor:pointer;font-weight:bold}.bar .p{background:#1A6CF6;color:#fff}.bar .warn{background:#FEF08A;color:#92400e;padding:3px 8px;border-radius:5px}"
+           "@media print{body{background:#fff}.sheet{margin:0;box-shadow:none}.bar{display:none}}")
+    fit = ("<script>document.querySelectorAll('.slip').forEach(function(s){var f=parseFloat(getComputedStyle(s).fontSize)*0.75;"
+           "while((s.scrollHeight>s.clientHeight+1||s.scrollWidth>s.clientWidth+1)&&f>8){f-=0.5;s.style.fontSize=f+'pt';}});</script>")
+    warn = (f'<span class="warn">{len(skipped)} skipped: ' + _h('; '.join(skipped[:4])) + ('…' if len(skipped) > 4 else '') + '</span>') if skipped else ''
+    core.log_action('Print', 'PhD Notices', None, f'{len(slips)} address slip(s)')
+    n_pages = (len(slips) + per - 1) // per
+    doc = (f'<!DOCTYPE html><html><head><meta charset="utf-8"><title>Addresses ({len(slips)})</title><style>{css}</style></head><body>'
+           f'<div class="bar"><b>{len(slips)} address(es) on {n_pages} A4 page(s)</b>{warn}<span style="margin-left:auto">Cut along the dotted lines and paste on the envelope.</span>'
+           '<button class="p" onclick="window.print()">Print</button><button onclick="window.close()">Close</button></div>' + pages + fit + '</body></html>')
+    return jsonify({'html': doc, 'slips': len(slips), 'pages': n_pages, 'skipped': skipped})
+
+
+@pn_bp.route('/api/phd-notices/slip-layouts')
+@core.login_required
+def slip_layouts():
+    return jsonify([{'key': k, 'label': v[0]} for k, v in SLIP_LAYOUTS.items()])
