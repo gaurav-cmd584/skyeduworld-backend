@@ -1137,6 +1137,12 @@ except Exception as _ex_ex:
     import traceback; traceback.print_exc()
     print('extras blueprint not loaded:', _ex_ex)
 try:
+    from phd_notices import pn_bp
+    app.register_blueprint(pn_bp)
+except Exception as _pn_ex:
+    import traceback; traceback.print_exc()
+    print('phd_notices blueprint not loaded:', _pn_ex)
+try:
     from announcements import ann_bp
     app.register_blueprint(ann_bp)
 except Exception as _an_ex:
