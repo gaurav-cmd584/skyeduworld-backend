@@ -16,7 +16,7 @@ function pmodal(id,title,body,footer,width){
 
 document.head.appendChild(el('<style>'+
 '.pn-body{padding:16px 18px;max-height:74vh;overflow:auto}'+
-'.pn-bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 14px;border-bottom:1px solid var(--bd)}.pn-bar .fi,.pn-bar .fs{width:auto;padding:6px 9px;font-size:12px}'+
+'.pn-bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 14px;border-bottom:1px solid var(--bd)}.pn-bar .fi,.pn-bar .fs{width:auto;padding:6px 9px;font-size:12px}#pn-vr .fi{width:140px}'+
 '.pn-bulk{display:none;gap:8px;align-items:center;padding:8px 14px;background:#EFF6FF;border-bottom:1px solid #BFDBFE;font-size:12.5px;flex-wrap:wrap}.pn-bulk.on{display:flex}'+
 '.pn-stat{cursor:pointer}.pn-stat.on{outline:2px solid var(--sky)}'+
 '.pn-miss{display:inline-block;padding:2px 8px;border-radius:99px;font-size:10.5px;font-weight:700;cursor:pointer}.pn-miss.ok{background:#ECFDF5;color:#065F46}.pn-miss.no{background:#FFF1F4;color:#9F1239}'+
@@ -51,8 +51,11 @@ function build(){
     '<div class="pn-bar"><select class="fs" id="pn-u" onchange="pnLoad()"></select><select class="fs" id="pn-batch" onchange="pnRender()"><option value="">All batches</option></select>'+
     '<select class="fs" id="pn-stage" onchange="pnRender()"><option value="">All stages</option></select>'+
     '<input class="fi" id="pn-q" placeholder="Search name, enrollment, subject, guide…" style="width:230px" oninput="pnRender()">'+
-    '<label class="chk" style="margin:0"><input type="checkbox" id="pn-viva" onchange="pnRender()"> Only with viva date</label></div>'+
-    '<div class="pn-bulk" id="pn-bulk"><b id="pn-bulk-n"></b><button class="btn btn-p btn-sm" onclick="pnPrint()">Print notices</button><button class="btn btn-g btn-sm pn-ed" onclick="pnFill()">Fill empty fields from pattern</button><button class="btn btn-r btn-sm" id="pn-b-del" onclick="pnBulkDel()">Delete</button><button class="btn btn-g btn-sm" onclick="pnClearSel()">Clear</button></div>'+
+    '<select class="fs" id="pn-viva" onchange="pnVivaMode()" title="Filter by viva-voce date"><option value="">Viva date: any</option><option value="has">Viva date filled</option><option value="none">Viva date empty</option>'+
+    '<option value="upcoming">Viva upcoming (from today)</option><option value="past">Viva done (before today)</option><option value="month">Viva this month</option><option value="lastmonth">Viva last month</option><option value="range">Viva between dates…</option></select>'+
+    '<span id="pn-vr" style="display:none;gap:6px;align-items:center"><input class="fi" type="date" id="pn-v1" onchange="pnRender()" title="From"><span class="cm">to</span><input class="fi" type="date" id="pn-v2" onchange="pnRender()" title="To"></span>'+
+    '<select class="fs" id="pn-sort" onchange="pnRender()"><option value="">Sort: name</option><option value="viva_desc">Viva date: newest first</option><option value="viva_asc">Viva date: oldest first</option><option value="miss">Most empty fields first</option></select></div>'+
+    '<div class="pn-bulk" id="pn-bulk"><b id="pn-bulk-n"></b><button class="btn btn-p btn-sm" onclick="pnPrint()">Print notices</button><button class="btn btn-g btn-sm" onclick="pnEnvelope()">&#9993; Print addresses</button><button class="btn btn-g btn-sm pn-ed" onclick="pnFill()">Fill empty fields from pattern</button><button class="btn btn-r btn-sm" id="pn-b-del" onclick="pnBulkDel()">Delete</button><button class="btn btn-g btn-sm" onclick="pnClearSel()">Clear</button></div>'+
     '<div class="tw"><table><thead><tr><th style="width:28px"><input type="checkbox" id="pn-all" onchange="pnAll(this.checked)"></th><th>Scholar</th><th>Subject / Guide</th><th>Batch</th><th>Stage</th><th>Viva Date</th><th>Data</th><th>Printed</th><th></th></tr></thead><tbody id="pn-body"><tr><td colspan="9" style="text-align:center;padding:22px;color:var(--slate)">Loading…</td></tr></tbody></table></div></div>'+
     '</div>'),anchor.nextSibling);
   var b=(typeof navBtn==='function'&&(navBtn('phdtopics')||navBtn('phdext')))||document.querySelector('.nv[onclick*="nav(\'phdext\'"]');
@@ -81,13 +84,31 @@ window.pnLoad=async function(){
 function stageLabel(k){var s=(META.stages||[]).find(function(x){return x.key===k;});return s?s.label:k;}
 var STAGE_TAG={none:'tsl',presub:'tg',eval:'ta',viva:'tg',done:'tgr'};
 function visible(){
-  var qv=(v('pn-q')||'').toLowerCase(),b=v('pn-batch'),st=v('pn-stage'),viva=$('pn-viva')&&$('pn-viva').checked;
-  return REC.filter(function(r){var d=r.data||{};
-    if(b&&r.batch!==b)return false;if(st&&r.stage!==st)return false;if(viva&&!d.viva_date)return false;
+  var qv=(v('pn-q')||'').toLowerCase(),b=v('pn-batch'),st=v('pn-stage'),vm=v('pn-viva'),vr=vivaRange(vm);
+  var out=REC.filter(function(r){var d=r.data||{},vd=isIso(d.viva_date)?d.viva_date:'';
+    if(b&&r.batch!==b)return false;if(st&&r.stage!==st)return false;
+    if(vm==='has'&&!d.viva_date)return false;if(vm==='none'&&d.viva_date)return false;
+    if(vr&&(!vd||(vr[0]&&vd<vr[0])||(vr[1]&&vd>vr[1])))return false;
     if(FILT.k==='ready'&&r.missing.length)return false;if(FILT.k==='need'&&!r.missing.length)return false;if(FILT.k==='warn'&&!r.warnings.length)return false;
     if(FILT.k==='viva'&&!d.viva_date)return false;
     return !qv||[d.student_name,d.enrollment_no,d.subject,d.guide_name,d.approved_topic].join(' ').toLowerCase().indexOf(qv)!==-1;});
+  var so=v('pn-sort'),vk=function(r){return isIso(r.data.viva_date)?r.data.viva_date:'';};
+  if(so==='viva_desc')out.sort(function(a,b){return (vk(b)||'0').localeCompare(vk(a)||'0');});
+  else if(so==='viva_asc')out.sort(function(a,b){return (vk(a)||'9').localeCompare(vk(b)||'9');});
+  else if(so==='miss')out.sort(function(a,b){return b.missing.length-a.missing.length;});
+  return out;
 }
+function iso(d){return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');}
+function vivaRange(m){  // [from, to] ISO strings for the viva filter ('' = open end)
+  var t=new Date(),today=iso(t);
+  if(m==='upcoming')return [today,''];
+  if(m==='past')return ['',iso(new Date(t.getFullYear(),t.getMonth(),t.getDate()-1))];
+  if(m==='month')return [iso(new Date(t.getFullYear(),t.getMonth(),1)),iso(new Date(t.getFullYear(),t.getMonth()+1,0))];
+  if(m==='lastmonth')return [iso(new Date(t.getFullYear(),t.getMonth()-1,1)),iso(new Date(t.getFullYear(),t.getMonth(),0))];
+  if(m==='range')return (v('pn-v1')||v('pn-v2'))?[v('pn-v1'),v('pn-v2')]:null;
+  return null;
+}
+window.pnVivaMode=function(){$('pn-vr').style.display=v('pn-viva')==='range'?'inline-flex':'none';pnRender();};
 window.pnStat=function(k){FILT.k=FILT.k===k?'':k;pnRender();};
 window.pnRender=function(){
   if(!META)return;
@@ -97,7 +118,8 @@ window.pnRender=function(){
   var sc=function(k,l,val,sub,ico,col){return '<div class="sc pn-stat'+(FILT.k===k?' on':'')+'" onclick="pnStat(\''+k+'\')"><div class="sc-lbl">'+l+'</div><div class="sc-val">'+val+'</div><div class="sc-sub">'+sub+'</div><div class="sc-ico '+col+'">'+ico+'</div></div>';};
   $('pn-stats').innerHTML=sc('','Scholars',n.all,'in this list','&#127891;','blue')+sc('viva','Viva date filled',n.viva,'all notices due','&#128197;','blue')+
     sc('ready','Ready to print',n.ready,'no empty field','&#10003;','green')+sc('need','Data needed',n.need,'fields still empty','!','rose')+sc('warn','Date warnings',n.warn,'dates out of order','&#9888;','gold');
-  $('pn-sub').textContent=rows.length+' of '+REC.length+' scholars'+(FILT.k?' · filter: '+({viva:'viva date filled',ready:'ready',need:'data needed',warn:'date warnings'}[FILT.k]):'');
+  var vsel=$('pn-viva');var vlab=vsel&&vsel.value?' · '+vsel.options[vsel.selectedIndex].text+(vsel.value==='range'&&(v('pn-v1')||v('pn-v2'))?' '+dmy(v('pn-v1')||'…')+' – '+dmy(v('pn-v2')||'…'):''):'';
+  $('pn-sub').textContent=rows.length+' of '+REC.length+' scholars'+vlab+(FILT.k?' · filter: '+({viva:'viva date filled',ready:'ready',need:'data needed',warn:'date warnings'}[FILT.k]):'');
   var total=META.notices.length;
   $('pn-body').innerHTML=rows.length?rows.map(function(r){var d=r.data||{},np=Object.keys(r.printed||{}).length;
     var miss=r.stage==='none'?'<span class="cm">—</span>':(r.missing.length?'<span class="pn-miss no" onclick="pnEdit('+r.id+')" title="'+E(r.missing.map(function(k){return F[k]?F[k].label:k;}).join(', '))+'">'+r.missing.length+' empty</span>':'<span class="pn-miss ok">Ready</span>');
@@ -144,7 +166,7 @@ window.pnEdit=async function(id){
     var nn=fs.filter(function(f){return need[f.key];}).length;
     return '<div class="pn-sec"><h4><span>'+E(g.label)+'</span>'+(nn?'<span style="color:#B45309">'+nn+' needed</span>':'')+'</h4><div class="pn-grid">'+fs.map(function(f){return fieldHtml(f,d[f.key]||'',need[f.key]);}).join('')+'</div></div>';}).join('');
   var foot='<div style="display:flex;gap:8px;flex-wrap:wrap">'+(canEdit()?'<button class="btn btn-g" onclick="pnSuggest()">&#10024; Suggest dates</button><span id="pn-sg-acts"></span>':'')+'</div><div style="display:flex;gap:8px">'+
-    (id&&META.can_delete?'<button class="btn btn-r" onclick="pnDel('+id+')">Delete</button>':'')+(id?'<button class="btn btn-g" onclick="closeM(\'m-pn-edit\');pnPrint(['+id+'])">Print</button>':'')+
+    (id&&META.can_delete?'<button class="btn btn-r" onclick="pnDel('+id+')">Delete</button>':'')+(id?'<button class="btn btn-g" onclick="closeM(\'m-pn-edit\');pnEnvelope(['+id+'])">&#9993; Address</button><button class="btn btn-g" onclick="closeM(\'m-pn-edit\');pnPrint(['+id+'])">Print</button>':'')+
     '<button class="btn btn-g" onclick="closeM(\'m-pn-edit\')">Close</button>'+(canEdit()?'<button class="btn btn-p" onclick="pnSave()">Save</button>':'')+'</div>';
   pmodal('m-pn-edit',(id?E(d.student_name):'Add Scholar'),body,foot,900);
   if(!id){var ph=await api('GET','/phd-topics')||[];var s=$('pnf-_stu');if(s){window._pnStu=ph;s.innerHTML+=ph.map(function(x){return '<option value="'+x.id+'">'+E(x.name)+' · '+E(x.university||'')+'</option>';}).join('');}}
@@ -218,6 +240,32 @@ window.pnDoPrint=async function(preview){
   if(!r||!r.html){w.close();return;}
   w.document.open();w.document.write(r.html);w.document.close();
   if(!preview){closeM('m-pn-print');pnLoad();}
+};
+
+/* ------------------------------------------------------------------ examiner addresses on A4, to paste on envelopes */
+var _env=[];
+window.pnEnvelope=async function(ids){
+  _env=ids||Array.from(SEL);if(!_env.length){toast('Select at least one scholar','er');return;}
+  var sizes=await api('GET','/phd-notices/slip-layouts')||[];
+  var recs=_env.map(function(id){return REC.find(function(r){return r.id===id;});}).filter(Boolean);
+  var miss=function(n,a){return recs.filter(function(r){return !r.data[n]||!r.data[a];}).length;};
+  var m1=miss('eval_examiner_name','eval_examiner_address'),m2=miss('viva_examiner_name','viva_examiner_address');
+  var body='<div class="pn-alert i">Addresses of the external examiners of '+recs.length+' scholar(s), printed on A4 paper with dotted cut lines, to paste on the envelope. Name and address come from the scholar record; the sender from Settings.</div>'+
+    '<label class="chk"><input type="checkbox" id="pn-e1" checked> External Examiner 1 (Thesis Evaluation)'+(m1?' <span style="color:#B45309">· name/address empty for '+m1+'</span>':'')+'</label>'+
+    '<label class="chk"><input type="checkbox" id="pn-e2" checked> External Examiner 2 (Viva)'+(m2?' <span style="color:#B45309">· name/address empty for '+m2+'</span>':'')+'</label>'+
+    '<div class="pn-grid" style="padding:10px 0 0"><div class="pn-f full"><label>Addresses per A4 page</label><select class="fs" id="pn-es">'+sizes.map(function(x){return '<option value="'+x.key+'"'+(x.key==='a4_2'?' selected':'')+'>'+E(x.label)+'</option>';}).join('')+'</select></div></div>'+
+    '<label class="chk"><input type="checkbox" id="pn-esnd" checked> Print the sender (From: Dean Research, university address) below the address</label>'+
+    '<label class="chk"><input type="checkbox" id="pn-ere" checked> Print the scholar\'s name and enrollment no. (helps when sending many theses)</label>';
+  pmodal('m-pn-env','Print Addresses for Envelopes',body,'<span></span><button class="btn btn-p" onclick="pnDoEnv()">Open for printing</button>',600);
+};
+window.pnDoEnv=async function(){
+  var who=[];if($('pn-e1').checked)who.push('ex1');if($('pn-e2').checked)who.push('ex2');if(!who.length){toast('Choose at least one examiner','er');return;}
+  var w=window.open('','_blank');if(!w){toast('Allow pop-ups for this site to open the addresses','er');return;}
+  w.document.write('<p style="font:14px Arial;padding:20px">Preparing addresses…</p>');
+  var r=await api('POST','/phd-notices/address-slips',{ids:_env,who:who,layout:v('pn-es'),sender:$('pn-esnd').checked,scholar_line:$('pn-ere').checked});
+  if(!r||!r.html){w.close();return;}
+  w.document.open();w.document.write(r.html);w.document.close();closeM('m-pn-env');
+  if(r.skipped&&r.skipped.length)toast(r.skipped.length+' address(es) skipped: examiner name or address empty','er');
 };
 
 /* ------------------------------------------------------------------ fill from pattern (bulk) */
