@@ -33,7 +33,7 @@ FIELDS = [
     ('presub_notice_ref', 'Pre-submission Notice Ref No.', 'presub', 'text', ['presubmissionnoticerefno', 'presubmissionnoticeref']),
     ('presub_date', 'Pre-submission Seminar Date (15.1)', 'presub', 'date', ['151presubmissiondate', 'presubmissiondate']),
     ('presub_approval_date', 'Pre-submission Approval Date', 'presub', 'date', ['presubmissionapprovaldate']),
-    ('presub_members', 'Pre-submission Committee Members', 'presub', 'long', ['presubmissionmembers']),
+    ('presub_members', 'Pre-submission Committee Members (optional)', 'presub', 'long', ['presubmissionmembers']),
 
     ('thesis_submission_date', 'Thesis Submission Date', 'panel', 'date', ['thesissubmissiondate']),
     ('thesis_submission_ref', 'Thesis Submission Ref No.', 'panel', 'text', ['thesissubmissionrefno', 'thesissubmissionref']),
@@ -208,7 +208,8 @@ def n_presub_notice(r):
             f'<p class="j">Pre-PhD thesis submission presentation of {r("student_name")} will be conducted on {r("presub_date")} in front of '
             f'research advisory committee to evaluate online/offline thesis of {r("student_name")}, Reg No. {r("enrollment_no")} having topic '
             f'“{r("approved_topic")}.”</p>'
-            f'<p class="members">{r("presub_members")}</p>' + _sig(r.p('dean_title')) + _cc(r.prof))
+            + (f'<p class="members">{r("presub_members")}</p>' if str(r.d.get('presub_members') or '').strip() else '')  # optional: printed only when filled
+            + _sig(r.p('dean_title')) + _cc(r.prof))
 
 
 def n_presub_report(r):
@@ -355,7 +356,7 @@ def n_forward_coe(r):
 # key, title, stage, fn, fields it prints
 NOTICES = [
     ('presub_notice', 'Pre-submission Notice', 'presub', n_presub_notice,
-     ['presub_notice_ref', 'presub_notice_date', 'student_name', 'presub_date', 'enrollment_no', 'approved_topic', 'presub_members']),
+     ['presub_notice_ref', 'presub_notice_date', 'student_name', 'presub_date', 'enrollment_no', 'approved_topic']),
     ('presub_report', 'Pre-submission Report', 'presub', n_presub_report, ['presub_approval_date', 'presub_date', 'student_name', 'approved_topic']),
     ('panel_list', 'Panel of Examiners (from Supervisor)', 'eval', n_panel_list,
      ['thesis_submission_date', 'student_name', 'subject', 'enrollment_no', 'approved_topic', 'eval_examiner_name', 'panel_examiner_1',
