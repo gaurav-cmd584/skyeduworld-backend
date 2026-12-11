@@ -4,7 +4,7 @@
 'use strict';
 var $=function(id){return document.getElementById(id);};
 var MOD_NAV={leads:['leads'],accounts:['accounts','expenses','wallets'],khata:['khata'],commission:['associates','references'],partner_portal:['partners'],
-  upi:['payverify'],reminders:['reminders'],documents:['docs-issued','docs-uploaded','docpend'],phd:['guides','phdext','phdtopics'],reports:['reports'],calendar:['calendar']};
+  upi:['payverify'],reminders:['reminders'],documents:['docs-issued','docs-uploaded','docpend'],phd:['guides','phdext','phdtopics','phdnotices'],reports:['reports'],calendar:['calendar']};
 function hasMod(m){var u=currentUser||{};return !u.modules||u.modules.indexOf(m)!==-1;}
 function isOwner(){return isSA()&&!(currentUser&&currentUser.impersonating);}
 function inr(n){return '₹'+(Number(n)||0).toLocaleString('en-IN',{maximumFractionDigits:2});}
