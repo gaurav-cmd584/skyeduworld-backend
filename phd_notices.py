@@ -1308,6 +1308,13 @@ def render():
     d = request.json or {}
     ids = [int(x) for x in (d.get('ids') or []) if str(x).isdigit()][:300]
     keys = [k for k in (d.get('notices') or []) if k in NOTICE]
+    # never print the same evaluation letter twice: the 'both examiners' set holds the single sets and their letters
+    if 'eval_pack_both' in keys:
+        keys = [k for k in keys if k not in ('eval_pack_ex1', 'eval_pack_ex2', 'eval_ex1', 'eval_ex2')]
+    if 'eval_pack_ex1' in keys:
+        keys = [k for k in keys if k != 'eval_ex1']
+    if 'eval_pack_ex2' in keys:
+        keys = [k for k in keys if k != 'eval_ex2']
     if not ids or not keys:
         return jsonify({'error': 'Choose at least one student and one notice'}), 400
     letterhead = d.get('letterhead', True)
