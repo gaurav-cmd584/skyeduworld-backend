@@ -50,6 +50,7 @@ FIELDS = [
     ('consent_letter_date', 'Consent Letter Date', 'eval', 'date', ['consentletterdate']),
     ('consent_eval_date', 'Consent Date for Thesis Evaluation', 'eval', 'date', ['consentdateforthesisevaluation']),
     ('eval_letter_date', 'Thesis Evaluation Letter Date', 'eval', 'date', ['thesisevalutaionletterdate', 'thesisevaluationletterdate']),
+    ('eval_letter_ref', 'Thesis Evaluation Letter Ref No.', 'eval', 'text', ['thesisevaluationletterref', 'thesisevaluationletterrefno', 'tellrefno']),
     ('handover_date', 'Thesis Handover / Sent Date', 'eval', 'date', ['thesishandoverbypostormailcertificatedate', 'thesishandoverdate']),
     ('report_approval_date', 'Thesis Report Approval Date', 'eval', 'date', ['thesisreportapprovaldate']),
 
@@ -117,6 +118,7 @@ PATTERN = [  # shown on the page so staff know where suggestions come from
 ]
 REF_FIELDS = {  # ref field -> (profile prefix key, date it belongs to)
     'presub_notice_ref': ('presub_ref_prefix', 'presub_notice_date'),
+    'eval_letter_ref': ('eval_ref_prefix', 'eval_letter_date'),
     'thesis_submission_ref': ('thesis_ref_prefix', 'thesis_submission_date'),
     'viva_notice_ref': ('viva_ref_prefix', 'viva_notice_date'),
     'notification_ref': ('notification_ref_prefix', 'notification_date'),
@@ -141,7 +143,9 @@ def default_profile(univ):
         'coe_title': 'Controller of Examination', 'viva_venue': f'conference hall, {univ}' if univ else 'conference hall',
         'notice_venue': 'University Campus', 'cc_list': "Hon'ble Vice Chancellor\nHead of Department\nResearch Supervisor\nOffice Copy",
         'presub_ref_prefix': f'{ini}/PPTS/', 'viva_ref_prefix': f'{ini}/PHD/VVE/', 'notification_ref_prefix': f'{ini}/PHD/NO/',
-        'thesis_ref_prefix': '', 'ref_digits': 3, 'schools': DEFAULT_SCHOOLS, 'header_image': '', 'footer_image': '',
+        'thesis_ref_prefix': '', 'eval_ref_prefix': f'{ini}/PHD/TEL/', 'office_caption': 'OFFICE OF THE RESEARCH AND DEVELOPMENT CELL',
+        'norms_text': f'{ini} norms', 'ref_digits': 3, 'examiner_designation': 'Professor', 'supervisor_designation': 'Professor',
+        'eval_fee': 1000, 'viva_fee': 2000, 'default_comment': 'Satisfactory and recommended to award Ph.D. degree', 'schools': DEFAULT_SCHOOLS, 'header_image': '', 'footer_image': '',
     }
 
 
@@ -175,6 +179,13 @@ class _R:
 
     def lines(self, key):
         return '<br>'.join(_h(x) for x in str(self.prof.get(key) or '').split('\n') if x.strip())
+
+    def opt(self, key):
+        """Value or '' (for forms where an empty value is simply left for the person to write in)."""
+        v = str(self.d.get(key) or '').strip()
+        if not v:
+            return ''
+        return _h(fmt_date(v, self.fmt)) if FIELD[key]['type'] == 'date' else _h(v).replace('\n', '<br>')
 
     def person(self, name_key, addr_key):
         a = str(self.d.get(addr_key) or '').strip()
@@ -353,6 +364,226 @@ def n_forward_coe(r):
             + _sig(r.p('dean_title'), r.p('university_name')) + f'<div class="sig left" style="margin-top:28px">({r.p("coe_title")})</div>')
 
 
+
+
+# --------------------------------------------------------------------------- multi-page forms
+# A body may hold several pages: '<!--PAGE:lh-->' starts a page with the letterhead, '<!--PAGE:plain-->' one without.
+def _one_line(addr_html):
+    """Address lines joined with commas for a single dotted line ('Professor,' + 'Dept' -> 'Professor, Dept')."""
+    return ', '.join(x.strip().rstrip(',').strip() for x in addr_html.split('<br>') if x.strip().rstrip(','))
+
+
+def _ln(label, value='', extra=''):
+    """'Label: value' on a dotted line that runs to the right edge (value printed on the line when known)."""
+    return f'<div class="ln"><b>{label}</b><span>{value}</span>{extra}</div>'
+
+
+def _ln2(l1, v1, l2, v2):
+    return f'<div class="ln2">{_ln(l1, v1)}{_ln(l2, v2)}</div>'
+
+
+def _blank_lines(n):
+    return '<div class="bl"></div>' * n
+
+
+_ONES = ['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten', 'Eleven', 'Twelve', 'Thirteen', 'Fourteen',
+         'Fifteen', 'Sixteen', 'Seventeen', 'Eighteen', 'Nineteen']
+_TENS = ['', '', 'Twenty', 'Thirty', 'Forty', 'Fifty', 'Sixty', 'Seventy', 'Eighty', 'Ninety']
+
+
+def rupees_words(n):
+    """1000 -> 'Rupees One Thousand Only' (Indian system: thousand, lakh, crore)."""
+    n = int(n or 0)
+    if n <= 0:
+        return ''
+
+    def two(x):
+        return _ONES[x] if x < 20 else (_TENS[x // 10] + (' ' + _ONES[x % 10] if x % 10 else ''))
+
+    def three(x):
+        return ((_ONES[x // 100] + ' Hundred' + (' ' if x % 100 else '')) if x >= 100 else '') + (two(x % 100) if x % 100 else '')
+    parts = []
+    for div, name in ((10000000, 'Crore'), (100000, 'Lakh'), (1000, 'Thousand')):
+        if n >= div:
+            parts.append(three(n // div) + ' ' + name); n %= div
+    if n:
+        parts.append(three(n))
+    return 'Rupees ' + ' '.join(parts) + ' Only'
+
+
+EMAIL_RE = re.compile(r'[\w.+-]+@[\w-]+(?:\.[\w-]+)+')
+PHONE_RE = re.compile(r'(?<![\w.])\+?\d[\d\s-]{8,15}\d(?![\w@])')
+
+
+def contact_bits(addr):
+    """Email and mobile found in an examiner's address text, and the address without them."""
+    addr = str(addr or '')
+    email = (EMAIL_RE.search(addr) or [None])[0] if EMAIL_RE.search(addr) else ''
+    phone, rest = '', EMAIL_RE.sub('', addr)
+    for m in PHONE_RE.finditer(rest):  # 10 to 12 digits = phone (a 6-digit PIN code is left alone)
+        dg = re.sub(r'\D', '', m.group(0))
+        if 10 <= len(dg) <= 12:
+            phone = phone or (dg[-10:] if dg.startswith('91') and len(dg) == 12 else dg)
+            rest = rest.replace(m.group(0), '')
+    rest = re.sub(r'(?i)\b(e-?mail|mail)(\s*id)?\s*[:.\-]*\s*(?=[,;]|\n|$)|\b(mob(ile)?|ph(one)?|contact|tel)(\s*no\.?)?\s*[:.\-]*\s*(?=[,;]|\n|$)', '', rest)
+    lines = [re.sub(r'\s*,\s*,+', ',', l).strip(' ,;:-') for l in rest.split('\n')]
+    return email, phone, '\n'.join(l for l in lines if l)
+
+
+def subject_code(subj):
+    w = [x for x in re.split(r'[^A-Za-z]+', str(subj or '')) if x and x.lower() not in ('and', 'of', 'the', 'in')]
+    if not w:
+        return 'GEN'
+    return (w[0][:3] if len(w) == 1 else ''.join(x[0] for x in w)).upper()
+
+
+def eval_ref(r, n):
+    """Ref no. of the evaluation letter: the record's own ref, else built from the subject and the letter date, + examiner no."""
+    own = str(r.d.get('eval_letter_ref') or '').strip()
+    if own:
+        return f'{own}/{n}'
+    try:
+        dd = date.fromisoformat(str(r.d.get('eval_letter_date') or '')[:10]).strftime('%d%m%y')
+    except Exception:
+        dd = ''
+    enr = re.sub(r'\W', '', str(r.d.get('enrollment_no') or ''))[-3:]
+    return '/'.join(x for x in [str(r.prof.get('eval_ref_prefix') or '').rstrip('/'), subject_code(r.d.get('subject')), dd, enr, str(n)] if x)
+
+
+def _dept(r):
+    sub = str(r.d.get('subject') or '').strip()
+    return _h(sub if sub.lower().startswith('department') else f'Department of {sub}') if sub else ''
+
+
+def _tick(on):
+    return '<span class="tk">&#10004;</span>' if on else '<span class="tk x">&#10008;</span>'
+
+
+def _bill(r, name_html, desig, email, phone, addr_html, purpose_label, purpose, amount):
+    amt = int(amount or 0)
+    return (f'<!--PAGE:plain--><div style="text-align:center"><b style="font-size:14pt">{r.p("university_name")}</b><br>(Remuneration Bill for Examiner)</div>'
+            '<table class="grid bill">'
+            f'<tr><td>Name of Examiner</td><td><b>{name_html}</b></td></tr><tr><td>Designation</td><td>{_h(desig)}</td></tr><tr><td>Email</td><td>{_h(email)}</td></tr>'
+            f'<tr><td>Official Address</td><td>{addr_html}</td></tr><tr><td>{purpose_label}</td><td>{purpose}</td></tr>'
+            '<tr><td>Bank Name</td><td></td></tr><tr><td>Account Holder Full Name</td><td></td></tr><tr><td>Bank Account Number</td><td></td></tr>'
+            '<tr><td>IFSC Code</td><td></td></tr><tr><td>PAN Number</td><td></td></tr></table><div class="frm" style="margin-top:5mm">'
+            + _ln('Amount (Figures):', f'Rs. {amt:,}/-' if amt else '') + _ln('Amount (Words):', rupees_words(amt)) + _ln('Mobile Number:', _h(phone)) + '</div>'
+            '<p style="text-align:center;margin-top:9mm"><b><u>VOUCHER VERIFIED BY</u></b></p><div class="frm">' + _ln('Dean/HOD (Name &amp; Signature)') + '</div>'
+            '<p style="text-align:center;margin-top:7mm"><b><u>FOR ACCOUNT OFFICE USE ONLY</u></b></p><div class="frm">'
+            + '<div class="ln3">' + _ln('Bill No.') + _ln('Date') + _ln('Amount') + '</div>' + _ln2('Total Rupees paid in digit', '', 'or words', '') + _blank_lines(1)
+            + _ln2('By cash/by cheque no.', '', 'D.D. no.', '') + '</div>'
+            '<div class="two" style="margin-top:22mm"><div>Accountant</div><div style="text-align:center">A.F.O.</div><div>Cashier</div></div>')
+
+
+def _eval_pack(r, name, addr, n):
+    email, phone, clean = contact_bits(r.d.get(addr))
+    ex_addr = '<br>'.join(_h(x) for x in clean.split('\n') if x.strip())
+    full_addr = '<br>'.join(_h(x) for x in str(r.d.get(addr) or '').split('\n') if x.strip())
+    desig = r.prof.get('examiner_designation') or ''
+    comment = _h(r.prof.get('default_comment') or '')
+    frm = r.lines('from_address') or r.lines('address')
+    letter = (f'<div class="ofc">{_h(r.prof.get("office_caption"))}</div>'
+              f'<div class="dl"><span>Ref. No. {_h(eval_ref(r, n))}</span><span>Date: {r("eval_letter_date")}</span></div>'
+              f'<p>To,<br>{r(name)}' + (f'<br>{full_addr}' if full_addr else '') + '</p>'
+              f'<p><b>Subject:</b> Evaluation of Ph.D. Thesis ({r("subject")})</p><p>Dear Sir/Madam,</p>'
+              f'<p class="j">It gives me great pleasure to inform you that you have been appointed as an external examiner by the Vice-Chancellor '
+              f'for evaluation of the Ph.D. Thesis of the following student.</p>'
+              '<table class="grid kv2">'
+              f'<tr><td>Name of Scholar</td><td>{r("student_name")}</td></tr><tr><td>Enrollment No.</td><td>{r("enrollment_no")}</td></tr>'
+              f'<tr><td>Title of Thesis</td><td>{r("approved_topic")}</td></tr></table>'
+              f'<p class="j">Evaluation report and Remuneration bill must be sent by Speed Post/Mail to Research department after evaluation of the '
+              f'thesis. The honorarium will be paid as per {_h(r.prof.get("norms_text"))}.</p>'
+              f'<div class="sig left" style="margin-top:12mm">With Regards<br>{r.p("dean_title")}<br>{r.p("university_name")}' + (f'<br>{frm}' if frm else '') + '</div>'
+              '<p style="margin-top:8mm"><b>Enclosed:</b><br>1. Thesis Copy<br>2. Remuneration Bill<br>3. Examiner Report Proforma</p>')
+    crit = ['Introduction', 'Review of Literature', 'Material and Methods', 'Analysis of data and discussion of findings',
+            'Summary, Conclusion and Recommendation', 'Research Contribution/Publication Originality', 'References - use of proper format']
+    proforma = ('<!--PAGE:plain--><h2 style="margin-top:0">PROFORMA FOR EVALUATION REPORT OF Ph.D. THESIS</h2><div class="frm">'
+                + _ln('Name of Examiner:', r.opt(name))
+                + _ln2('Name of Department:', _dept(r), 'Designation:', _h(desig)) + _ln2('Contact No.:', _h(phone), 'Email:', _h(email))
+                + _ln('Official Address with Pin code:', _one_line(ex_addr)) + ('' if ex_addr else _blank_lines(1))
+                + _ln2('Name of Scholar:', r.opt('student_name'), 'Enrollment No.:', r.opt('enrollment_no'))
+                + _ln2('Reg. No.:', r.opt('enrollment_no'), 'Subject:', r.opt('subject'))
+                + _ln('Name of Supervisor:', r.opt('guide_name')) + _ln('Title of Thesis:', r.opt('approved_topic')) + '</div>'
+                + '<p style="margin:4mm 0 1mm"><b><u>Thesis Evaluation Report</u></b></p><table class="grid crit"><tr><th style="width:9%">S.No.</th><th>Evaluation Criteria</th>'
+                '<th style="width:16%">Satisfied (Yes/No)</th><th style="width:26%">Comments (if Any)</th></tr>'
+                + ''.join(f'<tr><td>{i}</td><td>{c}</td><td style="text-align:center">{_tick(True)} Yes</td><td>Satisfactory</td></tr>' for i, c in enumerate(crit, 1)) + '</table>'
+                '<p><b>I recommend the acceptance of this Thesis as fulfillment of partial requirement for the award of Ph.D. Degree subject to the following:</b></p>'
+                f'<p>8. Without any change in the Thesis ( {_tick(True)} )</p><p class="j">9. I recommend resubmission of thesis after revisions subject to the following '
+                'major corrections/additional research work to be done to the satisfaction of examiners.</p>'
+                '<div class="frm">' + _ln('Comments:', 'Not Applicable') + '</div>'
+                + (f'<div class="frm" style="margin-top:3mm">{_ln("Overall remarks:", comment)}</div>' if comment else '')
+                + f'<div class="sig right" style="margin-top:14mm">{r.opt(name)}<br><span style="font-weight:normal">Name &amp; signature of Examiner with date</span></div>')
+    purpose = f'Evaluation of Ph.D. Thesis of {r.opt("student_name")}' + (f' ({r.opt("enrollment_no")})' if r.opt('enrollment_no') else '')
+    bill = _bill(r, r.opt(name), desig, email, phone, ex_addr, 'Purpose', purpose, r.prof.get('eval_fee') or 0)
+    return letter + proforma + bill
+
+
+def n_eval_pack_ex1(r): return _eval_pack(r, 'eval_examiner_name', 'eval_examiner_address', 1)
+def n_eval_pack_ex2(r): return _eval_pack(r, 'viva_examiner_name', 'viva_examiner_address', 2)
+def n_eval_pack_both(r): return n_eval_pack_ex1(r) + '<!--PAGE:lh-->' + n_eval_pack_ex2(r)  # both external examiners evaluate the thesis
+
+
+def _guide_info(r, name):
+    """Designation / department / phone of a supervisor from the Guides list of the main project (when the guide is there)."""
+    nm = str(name or '').strip()
+    out = {'designation': '', 'mobile': ''}
+    if not nm:
+        return out
+    try:
+        from_guides = q("""SELECT g.name, g.designation, g.mobile FROM guides g JOIN universities u ON u.id=g.university_id
+                           WHERE g.tenant_id=%s AND LOWER(TRIM(u.name))=LOWER(TRIM(%s))""", (r.tid, r.univ)) if getattr(r, 'tid', None) else []
+    except Exception:
+        core.get_db().rollback(); from_guides = []
+    k = guide_key(nm)
+    for g in from_guides:
+        if guide_key(g['name']) == k:
+            out = {'designation': g.get('designation') or '', 'mobile': g.get('mobile') or ''}
+            break
+    return out
+
+
+def n_viva_report(r):
+    email, phone, clean = contact_bits(r.d.get('viva_examiner_address'))
+    ex_addr = '<br>'.join(_h(x) for x in clean.split('\n') if x.strip())
+    comment = _h(r.prof.get('default_comment') or '')
+    uni_addr = ', '.join(x for x in [r.prof.get('university_name')] + [l.strip() for l in str(r.prof.get('address') or r.prof.get('from_address') or '').split('\n') if l.strip()] if x)
+
+    def sup(label, key):
+        nm = str(r.d.get(key) or '').strip()
+        if not nm:
+            return (_ln(f'Name of Ph.D. {label}:') + _ln('Designation &amp; Department:') + _ln('Address and contact no.') + _blank_lines(1) + _ln('Date &amp; Signature'))
+        gi = _guide_info(r, nm)
+        des = gi['designation'] or (r.d.get('guide_designation') if key == 'guide_name' else '') or r.prof.get('supervisor_designation') or ''
+        return (_ln(f'Name of Ph.D. {label}:', _h(nm)) + _ln('Designation &amp; Department:', ', '.join(x for x in [_h(des), _dept(r)] if x))
+                + _ln('Address and contact no.', _h(uni_addr) + (f', Mob: {_h(gi["mobile"])}' if gi['mobile'] else '')) + _ln('Date &amp; Signature'))
+    attended = ''.join(f'<div class="att">{_ln(f"{i}. Name &amp; Designation:")}{_ln("Address:")}<div class="ln2">{_ln("")}{_ln("Phone No.")}</div>{_ln("Sign")}</div>'
+                       for i in range(1, 8))
+    rep_ = ('<!--PAGE:logo--><h2 style="margin:0 0 1mm">VIVA-VOCE REPORT OF A PH.D. STUDENT</h2>'
+            f'<div style="text-align:center;margin-bottom:4mm"><b>Date of viva-voce: {r("viva_date")}</b></div><div class="frm sm">'
+            + _ln2('Name of the Student:', r.opt('student_name'), 'Enrollment No:', r.opt('enrollment_no'))
+            + _ln('Title of the Thesis:', r.opt('approved_topic')) + '<hr>'
+            + sup('Supervisor', 'guide_name') + '<div style="height:3mm"></div>' + sup('Co-Supervisor', 'co_guide') + '<hr></div>'
+            '<p style="margin:2mm 0 1mm"><b><u>Recommendations</u></b></p><p class="j sm">The viva-voce board evaluated the Ph.D. thesis of the candidate taking account the '
+            'queries/doubts raised by the external examiners and recommended that (tick one):</p><ol class="rec sm">'
+            f'<li>The thesis in its present form is recommended for the award of the Ph.D degree.<span class="box">{_tick(True)}</span></li>'
+            '<li>The thesis is commended for the award of the Ph.D. degree. However, suggestions for improving the thesis based on the discussion during '
+            f'the oral examination and detailed in a separate sheet be incorporated in the thesis.<span class="box">{_tick(False)}</span></li>'
+            f'<li>The thesis is not acceptable for the award of the Ph.D. degree.<span class="box">{_tick(False)}</span></li></ol><div class="frm sm">'
+            + _ln('Comments (compulsory filled by examiner):', comment) + ('' if comment else _blank_lines(2))
+            + _ln('Name of External Examiner:', r("viva_examiner_name"))
+            + '<div class="ln"><b>Department &amp; Designation (with full address of University/ Research Institution)</b></div>'
+            + (f'<div class="ln"><span style="margin-left:0">{_one_line(ex_addr)}</span></div>' if ex_addr else _blank_lines(2))
+            + _ln('Permanent Address:') + _blank_lines(1) + _ln('Date &amp; Signature of External Examiner:') + '</div>')
+    att = '<!--PAGE:plain--><p><b><u>Viva Voce attended by:</u></b></p><div class="frm sm">' + attended + '</div>'
+    sheet = ('<!--PAGE:lh--><h2 style="margin-top:6mm">Ph.D Viva Voce Attendance</h2><table class="kv att2">'
+             f'<tr><td>Student Name -</td><td>{r("student_name")}</td></tr><tr><td>Enrollment No -</td><td>{r("enrollment_no")}</td></tr>'
+             f'<tr><td>Topic -</td><td>{r("approved_topic")}</td></tr><tr><td>Supervisor -</td><td>{r("guide_name")}</td></tr>'
+             f'<tr><td>Date -</td><td>{r("viva_date")}</td></tr></table><div class="sig right" style="margin-top:22mm">Signature</div>')
+    purpose = f'Viva-Voce Examination of {r.opt("student_name")}' + (f' ({r.opt("enrollment_no")})' if r.opt('enrollment_no') else '') + (f' on {r.opt("viva_date")}' if r.opt('viva_date') else '')
+    bill = _bill(r, r.opt('viva_examiner_name'), r.prof.get('examiner_designation') or '', email, phone, ex_addr, 'Purpose of Visit', purpose, r.prof.get('viva_fee') or 0)
+    return rep_ + bill  # the 'attended by' list and the attendance sheet are not needed
+
+
 # key, title, stage, fn, fields it prints
 NOTICES = [
     ('presub_notice', 'Pre-submission Notice', 'presub', n_presub_notice,
@@ -376,6 +607,12 @@ NOTICES = [
      ['handover_date', 'eval_examiner_name', 'viva_examiner_name', 'student_name', 'enrollment_no', 'subject', 'approved_topic']),
     ('report_to_vc', 'Evaluation Report to VC', 'eval', n_report_to_vc,
      ['report_approval_date', 'student_name', 'subject', 'enrollment_no', 'viva_examiner_name', 'eval_examiner_name']),
+    ('eval_pack_both', 'Thesis Evaluation Set – both External Examiners (6 pages)', 'eval', n_eval_pack_both,
+     ['eval_letter_date', 'eval_examiner_name', 'viva_examiner_name', 'subject', 'student_name', 'enrollment_no', 'approved_topic']),
+    ('eval_pack_ex1', 'Thesis Evaluation Set – Examiner 1, Thesis Evaluation Examiner (3 pages)', 'eval', n_eval_pack_ex1,
+     ['eval_letter_date', 'eval_examiner_name', 'subject', 'student_name', 'enrollment_no', 'approved_topic']),
+    ('eval_pack_ex2', 'Thesis Evaluation Set – Examiner 2, Viva-Voce Examiner (3 pages)', 'eval', n_eval_pack_ex2,
+     ['eval_letter_date', 'viva_examiner_name', 'subject', 'student_name', 'enrollment_no', 'approved_topic']),
     ('viva_consent_request', 'Viva Consent Request', 'viva', n_viva_consent_request,
      ['viva_consent_request_date', 'viva_examiner_name', 'viva_examiner_address', 'student_name', 'subject', 'enrollment_no']),
     ('viva_consent', 'Consent for Viva-Voce', 'viva', n_viva_consent,
@@ -385,6 +622,8 @@ NOTICES = [
     ('viva_notice', 'Viva-Voce Notice', 'viva', n_viva_notice,
      ['viva_notice_ref', 'viva_notice_date', 'student_name', 'enrollment_no', 'subject', 'approved_topic', 'viva_date']),
     ('viva_result', 'Viva-Voce Result Approval', 'viva', n_viva_result, ['viva_date', 'student_name', 'subject']),
+    ('viva_report', 'Viva-Voce Report & Viva Remuneration Bill (2 pages)', 'viva', n_viva_report,
+     ['viva_date', 'student_name', 'enrollment_no', 'approved_topic', 'guide_name', 'viva_examiner_name']),
     ('forward_coe', 'Forwarding PhD File to CoE', 'viva', n_forward_coe, ['viva_date', 'student_name', 'subject', 'department_school']),
 ]
 NOTICE = {n[0]: n for n in NOTICES}
@@ -687,7 +926,8 @@ def meta():
         'fields': [dict(FIELD[k]) for k in KEYS], 'groups': [{'key': a, 'label': b} for a, b in GROUPS],
         'notices': [{'key': n[0], 'title': n[1], 'stage': n[2], 'fields': n[4]} for n in NOTICES],
         'stages': [{'key': a, 'label': b} for a, b in STAGES], 'pattern': [{'step': a, 'gap': b, 'kind': c} for a, b, c in PATTERN],
-        'can_edit': bool(_can_edit()), 'can_settings': bool(_can_settings()), 'can_delete': bool(core.is_admin() or core.has_any_perm('can_delete_student')),
+        'can_edit': bool(_can_edit()), 'can_settings': bool(_can_settings()),
+        'can_sync': bool(core.is_admin() or (core.has_any_perm('can_edit_student') and core.has_any_perm('can_manage_universities'))), 'can_delete': bool(core.is_admin() or core.has_any_perm('can_delete_student')),
     })
 
 
@@ -974,6 +1214,11 @@ def profile():
                 return jsonify({'error': 'Letterhead must be a PNG, JPG, GIF or WEBP image'}), 400
             if len(v) > 1_400_000:
                 return jsonify({'error': 'Letterhead image is too large (max 1 MB)'}), 400
+        elif k in ('eval_fee', 'viva_fee'):
+            try:
+                v = max(0, min(10000000, int(float(v or 0))))
+            except Exception:
+                v = 0
         elif k == 'ref_digits':
             try:
                 v = max(1, min(6, int(v)))
@@ -1011,7 +1256,22 @@ p{margin:0 0 2.8mm}.j{text-align:justify}.ind{text-indent:12mm}
 table.kv{margin:4mm 0;border-collapse:collapse}table.kv td{padding:1.2mm 2mm;vertical-align:top}table.kv td:first-child{white-space:nowrap;font-weight:bold}
 table.grid{width:100%;border-collapse:collapse;margin:4mm 0}table.grid td,table.grid th{border:1px solid #000;padding:2mm 3mm;vertical-align:top;width:50%}
 table.kv2 td:first-child{font-weight:bold;width:38%}
-ol.ex{margin:0 0 3mm 10mm}.members{white-space:pre-line;margin-top:4mm}
+ol.ex{margin:0 0 3mm 10mm}
+.page.form .body{top:14mm;bottom:12mm;left:20mm;right:18mm}
+.page.logo .hdl{position:absolute;top:7mm;left:20mm;right:18mm;text-align:center}.page.logo .hdl img{max-height:20mm;max-width:100%}
+.page.logo .body{top:31mm;bottom:9mm;left:20mm;right:18mm}
+.ofc{text-align:center;font-weight:bold;text-decoration:underline;margin-bottom:5mm}
+.frm .ln{display:flex;align-items:flex-end;margin:0 0 2.4mm;min-height:6mm}.frm .ln b{font-weight:normal;white-space:nowrap}
+.frm .ln span{flex:1;border-bottom:1px dotted #000;margin-left:2mm;padding:0 1mm;min-height:5mm;font-weight:bold}
+.frm .ln2,.frm .ln3{display:flex;gap:4mm}.frm .ln2>.ln,.frm .ln3>.ln{flex:1}
+.bl{border-bottom:1px solid #555;height:7mm}.frm .bl{border-bottom-style:dotted}
+.sm{font-size:10.5pt}.frm.sm .ln{margin-bottom:1.6mm}hr{border:0;border-top:1px solid #000;margin:2mm 0}
+table.crit td,table.crit th{padding:1.4mm 2mm;font-size:11pt}table.bill td{padding:2mm 3mm}table.bill td:first-child{width:38%}
+ol.rec{margin:1mm 0 2mm;padding-left:6mm}ol.rec li{position:relative;padding-right:10mm;margin-bottom:1.5mm}
+.box{position:absolute;right:0;top:0;width:5mm;height:5mm;border:1px solid #000;text-align:center;line-height:5mm}
+.tk{font-family:'Segoe UI Symbol','DejaVu Sans',Arial,sans-serif;font-weight:bold;color:#000}.box .tk{font-size:10pt}
+.att{margin-bottom:3mm}table.att2 td{padding:3mm 2mm;font-size:12.5pt}table.att2 td:first-child{width:38mm}
+.two div{flex:1}.members{white-space:pre-line;margin-top:4mm}
 .blank{background:#FEF08A;border-bottom:1px dashed #b45309;padding:0 2px;font-family:Arial,sans-serif;font-size:9pt;color:#92400e}
 .bar{position:sticky;top:0;z-index:5;background:#0f172a;color:#fff;padding:10px 16px;font:13px Arial,sans-serif;display:flex;gap:10px;align-items:center}
 .bar button{padding:7px 14px;border:0;border-radius:6px;cursor:pointer;font-weight:bold}.bar .p{background:#1A6CF6;color:#fff}
@@ -1051,14 +1311,24 @@ def render():
         if u not in profs:
             profs[u] = get_profile(r['tenant_id'], u)
         p = profs[u]
-        body = NOTICE[k][3](_R(r['data'] or {}, p, fmt))
+        rr = _R(r['data'] or {}, p, fmt); rr.tid, rr.univ = r['tenant_id'], u
+        body = NOTICE[k][3](rr)
         blanks += body.count('class="blank"')
         hd = ''
         if letterhead:
             hd = ('<div class="hd">' + (f'<img src="{p["header_image"]}" alt="">' if p.get('header_image') else f'<div style="font-size:18pt;font-weight:bold">{_h(p.get("university_name"))}</div>')
                   + (f'<div class="cap">{_h(p.get("header_caption"))}</div>' if p.get('header_caption') else '') + '</div>'
                   + (f'<div class="ft"><img src="{p["footer_image"]}" alt=""></div>' if p.get('footer_image') else ''))
-        pages.append(f'<section class="page{"" if letterhead else " plain"}">{hd}<div class="body">{body}</div></section>')
+        parts = re.split(r'<!--PAGE:(lh|plain|logo)-->', body)  # [first, mode, body, mode, body ...]
+        segs = ([('lh', parts[0])] if parts[0].strip() else []) + [(parts[i], parts[i + 1]) for i in range(1, len(parts) - 1, 2)]
+        for mode, b in segs:
+            if mode == 'plain':  # inner pages of a form: no letterhead, more room for writing
+                pages.append(f'<section class="page form"><div class="body">{b}</div></section>')
+            elif mode == 'logo':  # long forms: only a small letterhead image on top, no footer
+                logo = (f'<div class="hdl"><img src="{p["header_image"]}" alt=""></div>' if p.get('header_image') else f'<div class="hdl"><b style="font-size:15pt">{_h(p.get("university_name"))}</b></div>') if letterhead else ''
+                pages.append(f'<section class="page logo">{logo}<div class="body">{b}</div></section>')
+            else:
+                pages.append(f'<section class="page{"" if letterhead else " plain"}">{hd}<div class="body">{b}</div></section>')
     if not d.get('preview'):
         tid = _tid()
         for r, k in pairs:
@@ -1145,3 +1415,136 @@ def address_slips():
 @core.login_required
 def slip_layouts():
     return jsonify([{'key': k, 'label': v[0]} for k, v in SLIP_LAYOUTS.items()])
+
+
+# --------------------------------------------------------------------------- sync into the main student records
+TITLE_RE = re.compile(r'^(dr|prof|professor|mr|mrs|ms|miss|shri|smt)\b\.?\s*', re.I)
+
+
+def guide_key(name):
+    """'Dr. D. Sucharitha' and 'D Sucharitha' are the same guide."""
+    s = re.sub(r'[^\w\s]', ' ', str(name or '')).strip()
+    prev = None
+    while prev != s:
+        prev = s; s = TITLE_RE.sub('', s).strip()
+    return norm(s)
+
+
+def _clean_guide_name(name):
+    return re.sub(r'\s+', ' ', str(name or '')).strip()[:120]
+
+
+@pn_bp.route('/api/phd-notices/sync-students', methods=['POST'])
+@core.login_required
+def sync_students():
+    """Copy guide, co-guide, topic, enrollment no. and viva date from the notice records into the matching students.
+    {university, ids?, overwrite, create_guides, dry_run}. Only fills empty values unless overwrite is set."""
+    if not (core.is_admin() or (core.has_any_perm('can_edit_student') and core.has_any_perm('can_manage_universities'))):
+        return _deny('Only an Admin (or staff who can edit students and manage universities) can do this.')
+    tid, d = _tid(), request.json or {}
+    univ = (d.get('university') or '').strip()
+    if not _allowed_univ(univ):
+        return _deny('You do not have access to this university.')
+    dry, overwrite, create = bool(d.get('dry_run', True)), bool(d.get('overwrite')), bool(d.get('create_guides', True))
+    u = q("SELECT id, name FROM universities WHERE tenant_id=%s AND LOWER(TRIM(name))=LOWER(TRIM(%s))", (tid, univ), one=True)
+    sql, params = "SELECT * FROM phd_notice_records WHERE tenant_id=%s AND university=%s", [tid, univ]
+    ids = [int(x) for x in (d.get('ids') or []) if str(x).isdigit()]
+    if not ids:  # only the scholars the user picked: the sheet also holds students of other businesses
+        return jsonify({'error': 'Tick the scholars to copy first'}), 400
+    sql += " AND id = ANY(%s)"; params.append(ids)
+    recs = q(sql + " ORDER BY batch, (data->>'student_name')", params)
+    studs = q("SELECT id, name, course, subject, university, enroll_no, research_topic, viva_date FROM students WHERE tenant_id=%s", (tid,))
+    by_enr = {re.sub(r'\s+', '', str(s['enroll_no'] or '')).upper(): s for s in studs if s.get('enroll_no')}
+    by_name = {}
+    for s in studs:
+        if norm(s.get('university')) == norm(univ):
+            by_name.setdefault(norm(s['name']), []).append(s)
+    guides = {}
+    if u:
+        for gr in q("SELECT id, name, designation, subject FROM guides WHERE tenant_id=%s AND university_id=%s", (tid, u['id'])):
+            guides.setdefault(guide_key(gr['name']), gr)
+    current = {}
+    for gs in q("""SELECT gs.student_id, COALESCE(gs.role,'guide') AS role, g.id, g.name FROM guide_students gs JOIN guides g ON g.id=gs.guide_id
+                   WHERE g.tenant_id=%s""", (tid,)):
+        current[(gs['student_id'], gs['role'])] = gs
+    rep = {'records': len(recs), 'matched': 0, 'unmatched': [], 'not_phd': [], 'topic': 0, 'viva_date': 0, 'enroll_no': 0,
+           'guide': 0, 'co_guide': 0, 'new_guides': [], 'conflicts': [], 'errors': [], 'linked': 0, 'details': []}
+    if not u:
+        rep['errors'].append(f'"{univ}" is not in your Universities list, so guides cannot be attached. Add the university first.')
+    new_guides = {}
+    for r in recs:
+        data = r['data'] or {}
+        enr = re.sub(r'\s+', '', str(data.get('enrollment_no') or '')).upper()
+        s = None
+        if r.get('student_id'):
+            s = next((x for x in studs if x['id'] == r['student_id']), None)
+        if not s and enr:
+            s = by_enr.get(enr)
+        if not s:
+            cands = by_name.get(norm(data.get('student_name')), [])
+            s = cands[0] if len(cands) == 1 else None
+        if not s:
+            rep['unmatched'].append(f'{data.get("student_name")} ({data.get("enrollment_no") or "no enrollment"})'); continue
+        rep['matched'] += 1
+        chg = []
+        rep['details'].append({'name': s['name'], 'changes': chg})
+        if not dry and r.get('student_id') != s['id']:
+            q("UPDATE phd_notice_records SET student_id=%s WHERE id=%s", (s['id'], r['id']), commit=True); rep['linked'] += 1
+        if not core.is_phd_course(s.get('course')):
+            rep['not_phd'].append(f'{s["name"]} (course: {s.get("course") or "empty"})'); continue
+        topic = str(data.get('approved_topic') or '').strip()
+        if topic and (overwrite or not str(s.get('research_topic') or '').strip()) and norm(topic) != norm(s.get('research_topic')):
+            rep['topic'] += 1; chg.append('topic')
+            if not dry:
+                core.save_phd_topic(s['id'], {'research_topic': topic, 'topic_status': 'Approved'})
+        if enr and not s.get('enroll_no'):
+            rep['enroll_no'] += 1; chg.append('enrollment no.')
+            if not dry:
+                q("UPDATE students SET enroll_no=%s WHERE id=%s", (data.get('enrollment_no').strip(), s['id']), commit=True)
+        vd = parse_date(data.get('viva_date'))
+        if vd and (overwrite or not s.get('viva_date')) and str(s.get('viva_date') or '')[:10] != vd:
+            rep['viva_date'] += 1; chg.append('viva date ' + fmt_date(vd))
+            if not dry:
+                q("UPDATE students SET viva_date=%s WHERE id=%s", (vd, s['id']), commit=True)
+        if not u:
+            continue
+        for role, fld in (('guide', 'guide_name'), ('co_guide', 'co_guide')):
+            gname = _clean_guide_name(data.get(fld))
+            if not gname or guide_key(gname) in ('', 'na', 'nil', 'none'):
+                continue
+            k = guide_key(gname)
+            gr = guides.get(k)
+            if not gr:
+                if not create:
+                    rep['errors'].append(f'{gname} is not a guide of {univ}'); continue
+                if k not in new_guides:
+                    new_guides[k] = gname; rep['new_guides'].append(gname)
+                if dry:
+                    gr = {'id': None, 'name': gname}
+                else:
+                    gr = q_ret("INSERT INTO guides (tenant_id,university_id,name,designation,subject,created_by) VALUES (%s,%s,%s,'',%s,%s) RETURNING id, name, designation, subject",
+                               (tid, u['id'], gname, data.get('subject') or s.get('subject') or None, session['user_id']))
+                    core.log_action('Add', 'Guide', gr['id'], f'{gname} (from PhD Notices)')
+                guides[k] = gr
+            cur = current.get((s['id'], role))
+            if cur and gr.get('id') and cur['id'] == gr['id']:
+                continue
+            if cur and guide_key(cur['name']) == k:
+                continue
+            if cur and not overwrite:
+                rep['conflicts'].append(f'{s["name"]}: {"co-guide" if role == "co_guide" else "guide"} in the system is {cur["name"]}, the sheet says {gname}')
+                continue
+            other = current.get((s['id'], 'co_guide' if role == 'guide' else 'guide'))
+            if other and gr.get('id') and other['id'] == gr['id']:
+                rep['conflicts'].append(f'{s["name"]}: {gname} is both guide and co-guide in the sheet'); continue
+            rep[role] += 1; chg.append(('co-guide ' if role == 'co_guide' else 'guide ') + gr['name'])
+            if not dry:
+                try:
+                    core.assign_student_to_guide(s['id'], gr['id'], role, check_subject=False)
+                    current[(s['id'], role)] = {'id': gr['id'], 'name': gr['name']}
+                except ValueError as ex:
+                    rep['errors'].append(f'{s["name"]}: {ex}')
+    if not dry:
+        core.log_action('Edit', 'PhD Notices', None, f'Copied to students ({univ}): {rep["matched"]} matched, topics {rep["topic"]}, guides {rep["guide"]}, co-guides {rep["co_guide"]}, viva dates {rep["viva_date"]}')
+    rep['dry_run'] = dry
+    return jsonify(rep)

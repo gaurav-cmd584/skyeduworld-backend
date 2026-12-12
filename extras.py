@@ -1289,7 +1289,7 @@ def phd_topics():
     fs, fp = core.student_filter(uid, 's')
     rows = q(f"""SELECT s.id, s.student_code, s.name, s.course, s.subject, s.branch, s.university, s.status, s.adm_date,
                         s.research_topic, s.topic_status, s.topic_updated_at,
-                        (SELECT g.name FROM guide_students gs JOIN guides g ON g.id=gs.guide_id WHERE gs.student_id=s.id ORDER BY gs.id DESC LIMIT 1) AS guide
+                        (SELECT g.name FROM guide_students gs JOIN guides g ON g.id=gs.guide_id WHERE gs.student_id=s.id AND COALESCE(gs.role,'guide')='guide' ORDER BY gs.id DESC LIMIT 1) AS guide
                  FROM students s WHERE TRUE {fs} ORDER BY s.name""", fp)
     return jsonify([serialize(r) for r in rows if core.is_phd_course(r.get('course'))])
 
@@ -1342,7 +1342,7 @@ def partner_student_detail(sid):
         try:
             out['phd_progress'] = q("SELECT stage_order, stage_name, status, remarks, updated_at FROM student_phd_stages WHERE student_id=%s ORDER BY stage_order", (sid,))
             out['progress_reports'] = q("SELECT report_no, status, updated_at FROM student_progress_reports WHERE student_id=%s ORDER BY report_no", (sid,))
-            gd = q("SELECT g.name FROM guide_students gs JOIN guides g ON g.id=gs.guide_id WHERE gs.student_id=%s ORDER BY gs.id DESC LIMIT 1", (sid,), one=True)
+            gd = q("SELECT g.name FROM guide_students gs JOIN guides g ON g.id=gs.guide_id WHERE gs.student_id=%s AND COALESCE(gs.role,'guide')='guide' ORDER BY gs.id DESC LIMIT 1", (sid,), one=True)
         except Exception:
             core.get_db().rollback(); out['phd_progress'] = []; out['progress_reports'] = []; gd = None
         out['guide'] = gd['name'] if gd else None

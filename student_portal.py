@@ -622,7 +622,7 @@ def student_me():
     try:
         guide = core.q("""SELECT g.name, g.email, g.mobile AS phone, g.department, g.designation
                           FROM guide_students gs JOIN guides g ON g.id=gs.guide_id
-                          WHERE gs.student_id=%s ORDER BY gs.id DESC LIMIT 1""", (s['id'],), one=True)
+                          WHERE gs.student_id=%s AND COALESCE(gs.role,'guide')='guide' ORDER BY gs.id DESC LIMIT 1""", (s['id'],), one=True)
     except Exception:
         try: core.get_db().rollback()
         except Exception: pass
@@ -976,6 +976,9 @@ def update_phd_stage(sid, stage_id):
     if not stage:
         return jsonify({'error': 'Stage not found'}), 404
     core.log_action('Update', 'PHD Stage', sid, f"{stage['stage_name']}: {status}")
+    if stage['stage_name'] == 'Viva-Voce' and status == 'Completed' and not student.get('viva_date'):
+        # the guide's seat is free from the viva-voce; today is the best date we have when none was entered
+        core.q("UPDATE students SET viva_date=CURRENT_DATE WHERE id=%s", (sid,), commit=True)
     notify_student(student, 'PhD progress update', f"{stage['stage_name']} is now '{status}'.")
     return jsonify({'success': True})
 

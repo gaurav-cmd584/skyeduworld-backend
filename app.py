@@ -1060,6 +1060,9 @@ def init_db():
               "ALTER TABLE guides ADD COLUMN IF NOT EXISTS file_path TEXT",
               "ALTER TABLE guides ADD COLUMN IF NOT EXISTS file_name TEXT",
               "CREATE TABLE IF NOT EXISTS guide_students (id SERIAL PRIMARY KEY, guide_id INTEGER NOT NULL REFERENCES guides(id) ON DELETE CASCADE, student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE, created_at TIMESTAMP DEFAULT NOW(), UNIQUE(guide_id,student_id))",
+              "ALTER TABLE guide_students ADD COLUMN IF NOT EXISTS role TEXT DEFAULT 'guide'",
+              "UPDATE guide_students SET role='guide' WHERE role IS NULL",
+              "ALTER TABLE students ADD COLUMN IF NOT EXISTS viva_date DATE",
               "ALTER TABLE user_permissions ADD COLUMN IF NOT EXISTS can_save_partial_student BOOLEAN DEFAULT FALSE",
               "ALTER TABLE university_payables ADD COLUMN IF NOT EXISTS fee_type TEXT DEFAULT 'Tuition'",
               "ALTER TABLE fee_payments ADD COLUMN IF NOT EXISTS recorded_by INTEGER",
@@ -1899,9 +1902,11 @@ def add_student():
         q_ret("INSERT INTO university_payables (tenant_id,student_id,created_by,university,student,amount,fee_type,status,remarks) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id", (tid,row['id'],uid,d.get('university'),d.get('name'),d.get('univ_fee',0),'Tuition','Pending','Auto from student admission'))
     if row and isinstance(d.get('commissions'), dict):
         warnings += _sync_commissions(row['id'], d['commissions'])
-    if row and d.get('guide_id'):
+    if row and (d.get('guide_id') or d.get('co_guide_id') or d.get('viva_date')):
         try:
-            assign_student_to_guide(row['id'], d.get('guide_id'))
+            if d.get('viva_date'): save_viva_date(row['id'], d.get('viva_date'))
+            if d.get('guide_id'): assign_student_to_guide(row['id'], d.get('guide_id'))
+            if d.get('co_guide_id'): assign_student_to_guide(row['id'], d.get('co_guide_id'), 'co_guide')
         except ValueError as e:
             return jsonify({'error':str(e)}), 400
     log_action('Add','Student',row['id'] if row else None, d.get('name'))
@@ -1926,7 +1931,9 @@ def get_student(sid):
     references = q("SELECT * FROM references_ WHERE tenant_id=%s AND LOWER(TRIM(COALESCE(student,'')))=LOWER(TRIM(%s)) ORDER BY id DESC", (tid,row.get('name')))
     followups = q("SELECT f.*, u.full_name AS by_name FROM follow_ups f LEFT JOIN users u ON u.id=f.created_by WHERE f.student_id=%s AND f.tenant_id=%s ORDER BY f.created_at DESC", (sid,tid))
     docs = q("SELECT * FROM documents WHERE student_id=%s AND tenant_id=%s ORDER BY id DESC", (sid,tid))
-    guide = q("SELECT g.*, u.name AS university FROM guide_students gs JOIN guides g ON g.id=gs.guide_id JOIN universities u ON u.id=g.university_id WHERE gs.student_id=%s AND g.tenant_id=%s ORDER BY gs.id DESC LIMIT 1", (sid,tid), one=True)
+    guide = q("SELECT g.*, u.name AS university FROM guide_students gs JOIN guides g ON g.id=gs.guide_id JOIN universities u ON u.id=g.university_id WHERE gs.student_id=%s AND g.tenant_id=%s AND COALESCE(gs.role,'guide')='guide' ORDER BY gs.id DESC LIMIT 1", (sid,tid), one=True)
+    co_guide = q("SELECT g.id, g.name, g.designation, u.name AS university FROM guide_students gs JOIN guides g ON g.id=gs.guide_id JOIN universities u ON u.id=g.university_id WHERE gs.student_id=%s AND g.tenant_id=%s AND gs.role='co_guide' ORDER BY gs.id DESC LIMIT 1", (sid,tid), one=True)
+    row['co_guide'] = serialize(co_guide) if co_guide else None
     row['photo'] = serialize(photo) if photo else None
     row['payments'] = [serialize(r) for r in payments]
     row['installments'] = [serialize(r) for r in installments]
@@ -1985,7 +1992,9 @@ def update_student(sid):
     row = q_ret("""UPDATE students SET name=%s,father=%s,mother=%s,dob=%s,gender=%s,mobile=%s,email=%s,aadhar=%s,address=%s,state=%s,district=%s,pincode=%s,course=%s,branch=%s,subject=%s,university=%s,batch=%s,enroll_no=%s,roll_no=%s,adm_date=%s,remarks=%s,total_fee=%s,univ_fee=%s,pay_mode=%s,utr=%s,doc_notes=%s,status=%s,apaar_id=%s WHERE id=%s RETURNING *""",
                (safe_name,d.get('father'),d.get('mother'),d.get('dob') or None,d.get('gender'),d.get('mobile'),d.get('email'),d.get('aadhar'),d.get('address'),d.get('state'),d.get('district'),d.get('pincode'),d.get('course'),d.get('branch'),d.get('subject'),d.get('university'),d.get('batch'),d.get('enroll_no'),d.get('roll_no'),d.get('adm_date') or None,d.get('remarks'),d.get('total_fee',0),d.get('univ_fee',0),d.get('pay_mode'),d.get('utr'),d.get('doc_notes'),d.get('status','Active'),d.get('apaar_id'),sid))
     try:
+        if 'viva_date' in d: save_viva_date(sid, d.get('viva_date'))
         assign_student_to_guide(sid, d.get('guide_id'))
+        if 'co_guide_id' in d: assign_student_to_guide(sid, d.get('co_guide_id'), 'co_guide')
     except ValueError as e:
         return jsonify({'error':str(e)}), 400
     # Totals always follow the components when components exist (the typed
@@ -2862,24 +2871,93 @@ def norm_text(v):
 def is_phd_course(v):
     return 'phd' in norm_text(v).replace('.', '')
 
-def serialize_guide(r):
-    g = serialize(r)
-    cap = guide_capacity(g.get('designation'))
-    linked = q("SELECT s.id,s.student_code,s.name,s.course,s.subject,s.university FROM guide_students gs JOIN students s ON s.id=gs.student_id WHERE gs.guide_id=%s ORDER BY s.name", (g.get('id'),)) if g.get('id') else []
-    used = len(linked) if linked else int(g.get('assigned_students') or 0)
-    g['capacity'] = cap
-    g['assigned_students'] = used
-    g['available_seats'] = max(cap - used, 0)
-    g['students'] = [serialize(s) for s in linked]
-    if g.get('file_path') and is_admin():
-        g['file_url'] = f'/uploads/{g["file_path"]}'
-    return g
+# A Ph.D seat is taken from the day the student is attached to a guide (or co-guide) until the viva-voce:
+# on and after the viva date the seat is free again. Dropped / cancelled students do not hold a seat either.
+SEAT_FREE_STATUSES = ('dropped', 'cancelled', 'canceled', 'refund')
+GUIDE_ROLES = ('guide', 'co_guide')
+ROLE_LABEL = {'guide': 'Guide', 'co_guide': 'Co-Guide'}
 
-def sync_guide_students(gid, student_ids):
+
+def _seat_holds(st):
+    vd = st.get('viva_date')
+    if vd and str(vd)[:10] <= date.today().isoformat():
+        return False
+    return str(st.get('status') or '').strip().lower() not in SEAT_FREE_STATUSES
+
+
+def guide_seats(gid, role='guide', exclude_student=None):
+    """(seats held, capacity, students) for one guide and role."""
+    rows = q("""SELECT s.id, s.student_code, s.name, s.course, s.subject, s.university, s.status, s.viva_date, s.enroll_no, s.batch
+                FROM guide_students gs JOIN students s ON s.id=gs.student_id
+                WHERE gs.guide_id=%s AND COALESCE(gs.role,'guide')=%s ORDER BY s.name""", (gid, role))
+    held = sum(1 for r in rows if _seat_holds(r) and r['id'] != exclude_student)
+    return held, rows
+
+
+def _seat_warning(guide, role, held):
+    cap = guide_capacity(guide.get('designation'))
+    if not cap:
+        return f"{guide.get('name')}: designation not set, so the seat limit is unknown"
+    if held > cap:
+        art = 'an' if str(guide.get('designation') or '')[:1].lower() in 'aeiou' else 'a'
+        return f"{guide.get('name')} now has {held} {ROLE_LABEL[role].lower()} students, {held - cap} more than the {cap} seats of {art} {guide.get('designation')}"
+    return None
+
+
+def _add_warning(msg):
+    if msg:
+        if not hasattr(g, 'seat_warnings'):
+            g.seat_warnings = []
+        if msg not in g.seat_warnings:
+            g.seat_warnings.append(msg)
+
+
+@app.after_request
+def _attach_seat_warnings(resp):
+    """Guide seat warnings never block a save; they ride along in the JSON answer as 'seat_warnings'."""
+    w = getattr(g, 'seat_warnings', None)
+    if w and resp.is_json and resp.status_code < 400:
+        try:
+            data = resp.get_json()
+            if isinstance(data, dict):
+                data['seat_warnings'] = w
+                resp.set_data(json.dumps(data, default=str))
+        except Exception:
+            pass
+    return resp
+
+
+def serialize_guide(r):
+    gd = serialize(r)
+    cap = guide_capacity(gd.get('designation'))
+    gd['capacity'] = cap
+    for role, key in (('guide', ''), ('co_guide', 'co_')):
+        held, rows = guide_seats(gd['id'], role) if gd.get('id') else (0, [])
+        studs = []
+        for s in rows:
+            o = serialize(s)
+            o['holds_seat'] = _seat_holds(s)
+            studs.append(o)
+        gd[key + 'students'] = studs
+        gd[key + 'active'] = held
+        gd[key + 'completed'] = sum(1 for s in rows if s.get('viva_date') and str(s['viva_date'])[:10] <= date.today().isoformat())
+        gd[key + 'available_seats'] = max(cap - held, 0)
+        gd[key + 'over'] = max(held - cap, 0) if cap else 0
+    gd['assigned_students'] = gd['active']  # seats in use (used by the guide pickers)
+    if gd.get('file_path') and is_admin():
+        gd['file_url'] = f'/uploads/{gd["file_path"]}'
+    return gd
+
+
+def _refresh_assigned(gid):
+    held, _ = guide_seats(gid, 'guide')
+    q("UPDATE guides SET assigned_students=%s WHERE id=%s", (int(held), gid), commit=True)
+
+
+def sync_guide_students(gid, student_ids, role='guide'):
     gid = int(gid)
     guide = q("SELECT * FROM guides WHERE id=%s", (gid,), one=True)
     if not guide: return
-    cap = guide_capacity(guide.get('designation'))
     ids = []
     for x in (student_ids or []):
         try:
@@ -2887,45 +2965,62 @@ def sync_guide_students(gid, student_ids):
             if sid not in ids: ids.append(sid)
         except Exception:
             pass
-    if cap and len(ids) > cap:
-        raise ValueError(f"A {guide.get('designation')} can supervise at most {cap} students")
     if ids:
-        rows = q("SELECT id,name,course,subject FROM students WHERE id = ANY(%s)", (ids,))
+        rows = q("SELECT id,name,course,subject FROM students WHERE id = ANY(%s) AND tenant_id=%s", (ids, guide.get('tenant_id')))
         found = {int(r['id']): r for r in rows}
         guide_subject = norm_text(guide.get('subject'))
         for sid in ids:
             st = found.get(int(sid))
-            if not st or not is_phd_course(st.get('course')) or norm_text(st.get('subject')) != guide_subject:
+            if not st or not is_phd_course(st.get('course')) or (guide_subject and norm_text(st.get('subject')) != guide_subject):
                 raise ValueError('Only Ph.D students of the guide\'s subject can be added')
-    affected = [gid] + [r['guide_id'] for r in q("SELECT DISTINCT guide_id FROM guide_students WHERE student_id = ANY(%s)", (ids,))] if ids else [gid]
-    q("DELETE FROM guide_students WHERE guide_id=%s", (gid,), commit=True)
+    affected = [gid] + ([r['guide_id'] for r in q("SELECT DISTINCT guide_id FROM guide_students WHERE student_id = ANY(%s) AND COALESCE(role,'guide')=%s", (ids, role))] if ids else [])
+    q("DELETE FROM guide_students WHERE guide_id=%s AND COALESCE(role,'guide')=%s", (gid, role), commit=True)
     for sid in ids:
-        q("DELETE FROM guide_students WHERE student_id=%s AND guide_id<>%s", (sid,gid), commit=True)
-        q("INSERT INTO guide_students (guide_id,student_id) VALUES (%s,%s) ON CONFLICT DO NOTHING", (gid,sid), commit=True)
+        q("DELETE FROM guide_students WHERE student_id=%s AND (COALESCE(role,'guide')=%s OR guide_id=%s)", (sid, role, gid), commit=True)
+        q("INSERT INTO guide_students (guide_id,student_id,role) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING", (gid, sid, role), commit=True)
     for agid in list(dict.fromkeys(affected)):
-        total = q("SELECT COUNT(*) AS c FROM guide_students WHERE guide_id=%s", (agid,), one=True)['c']
-        q("UPDATE guides SET assigned_students=%s WHERE id=%s", (int(total or 0),agid), commit=True)
+        _refresh_assigned(agid)
+    held, _ = guide_seats(gid, role)
+    _add_warning(_seat_warning(guide, role, held))
 
-def assign_student_to_guide(student_id, guide_id):
-    old_rows = q("SELECT guide_id FROM guide_students WHERE student_id=%s", (student_id,))
-    old_ids = [r['guide_id'] for r in old_rows]
-    if guide_id:
-        gid = int(guide_id)
+
+def assign_student_to_guide(student_id, guide_id, role='guide', check_subject=True):
+    """Attach a student to a guide (role 'guide') or co-guide (role 'co_guide'); empty guide_id removes it.
+    A full guide does not block the save: a warning is returned in the answer instead."""
+    old_ids = [r['guide_id'] for r in q("SELECT guide_id FROM guide_students WHERE student_id=%s AND COALESCE(role,'guide')=%s", (student_id, role))]
+    gid = int(guide_id) if guide_id else None
+    if gid:
         guide = q("SELECT * FROM guides WHERE id=%s", (gid,), one=True)
         if not guide: return
-        st = q("SELECT id,course,subject FROM students WHERE id=%s", (student_id,), one=True)
-        if not st or not is_phd_course(st.get('course')) or norm_text(st.get('subject')) != norm_text(guide.get('subject')):
+        st = q("SELECT id,course,subject,tenant_id FROM students WHERE id=%s", (student_id,), one=True)
+        if not st or st.get('tenant_id') != guide.get('tenant_id') or not is_phd_course(st.get('course')):
+            raise ValueError('Only Ph.D students can be assigned to a guide')
+        if check_subject and role == 'guide' and guide.get('subject') and norm_text(st.get('subject')) != norm_text(guide.get('subject')):
             raise ValueError('Only Ph.D students of the guide\'s subject can be assigned')
-        current = q("SELECT COUNT(*) AS c FROM guide_students WHERE guide_id=%s AND student_id<>%s", (gid,student_id), one=True)['c']
-        cap = guide_capacity(guide.get('designation'))
-        if cap and int(current or 0) >= cap:
-            raise ValueError(f"{guide.get('name')} has no free seats")
-    q("DELETE FROM guide_students WHERE student_id=%s", (student_id,), commit=True)
-    if guide_id:
-        q("INSERT INTO guide_students (guide_id,student_id) VALUES (%s,%s) ON CONFLICT DO NOTHING", (int(guide_id),student_id), commit=True)
-    for gid in list(dict.fromkeys(old_ids + ([int(guide_id)] if guide_id else []))):
-        total = q("SELECT COUNT(*) AS c FROM guide_students WHERE guide_id=%s", (gid,), one=True)['c']
-        q("UPDATE guides SET assigned_students=%s WHERE id=%s", (int(total or 0),gid), commit=True)
+        other = 'co_guide' if role == 'guide' else 'guide'
+        if q("SELECT 1 FROM guide_students WHERE student_id=%s AND guide_id=%s AND COALESCE(role,'guide')=%s", (student_id, gid, other), one=True):
+            raise ValueError(f"{guide.get('name')} is already this student's {ROLE_LABEL[other].lower()}")
+        if old_ids == [gid]:
+            return
+    q("DELETE FROM guide_students WHERE student_id=%s AND COALESCE(role,'guide')=%s", (student_id, role), commit=True)
+    if gid:
+        q("INSERT INTO guide_students (guide_id,student_id,role) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING", (gid, student_id, role), commit=True)
+        held, _ = guide_seats(gid, role)
+        _add_warning(_seat_warning(guide, role, held))
+    for x in list(dict.fromkeys(old_ids + ([gid] if gid else []))):
+        _refresh_assigned(x)
+
+
+def save_viva_date(student_id, v):
+    """Viva-voce date of a Ph.D student (frees the guide seats from that day). '' clears it."""
+    d = None
+    if v:
+        try:
+            d = datetime.strptime(str(v)[:10], '%Y-%m-%d').date()
+        except Exception:
+            raise ValueError('Viva-voce date is not a valid date')
+    q("UPDATE students SET viva_date=%s WHERE id=%s", (d, student_id), commit=True)
+
 
 @app.route('/api/guides', methods=['GET'])
 @login_required
