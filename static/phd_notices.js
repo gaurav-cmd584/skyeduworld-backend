@@ -231,7 +231,7 @@ window.pnPrint=async function(ids){
 window.pnPick=function(k){var recs=_pr.map(function(id){return REC.find(function(r){return r.id===id;});}).filter(Boolean);
   var single={eval_pack_ex1:1,eval_pack_ex2:1};  // the 'both examiners' set already holds these
   document.querySelectorAll('.pn-nk').forEach(function(c){c.checked=!single[c.value]&&(k==='all'||c.dataset.st===k||(k==='due'&&recs[0]&&recs[0].notices[c.value]&&recs[0].notices[c.value].due));});pnCount();};
-var PN_PAGES={eval_pack_both:8,eval_pack_ex1:4,eval_pack_ex2:4,viva_report:3};
+var PN_PAGES={eval_pack_both:6,eval_pack_ex1:3,eval_pack_ex2:3,viva_report:2};
 function pnCount(){var ks=[].map.call(document.querySelectorAll('.pn-nk:checked'),function(c){return c.value;});var pg=ks.reduce(function(a,k){return a+(PN_PAGES[k]||1);},0);
   $('pn-pc').textContent=ks.length+' notice(s) × '+_pr.length+' scholar(s) = '+(pg*_pr.length)+' page(s)';}
 window.pnDoPrint=async function(preview){
@@ -375,7 +375,8 @@ window.pnDoImport=async function(){
 var PROF_FIELDS=[['university_name','University name (as printed)'],['header_caption','Caption under the letterhead'],['address','University address (in "To" lines)','long'],
   ['from_address','Address in "From" lines','long'],['vc_title','Vice Chancellor title'],['dean_title','Dean / signatory title'],['registrar_title','Registrar title (viva notice)'],
   ['coe_title','Controller of Examination title'],['viva_venue','Viva-voce venue (invitation letter)'],['notice_venue','Venue (viva notice)'],['cc_list','CC to (one per line)','long'],
-  ['office_caption','Heading of the thesis evaluation letter'],['norms_text','Honorarium "as per …" (evaluation letter)'],['presub_ref_prefix','Pre-submission notice ref prefix'],['eval_ref_prefix','Thesis evaluation letter ref prefix'],['viva_ref_prefix','Viva notice ref prefix'],['notification_ref_prefix','Ph.D notification ref prefix'],['thesis_ref_prefix','Thesis submission ref prefix'],
+  ['office_caption','Heading of the thesis evaluation letter'],['examiner_designation','Designation printed for the external examiners'],['supervisor_designation','Supervisor designation (when not in the Guides list)'],
+  ['eval_fee','Thesis evaluation fee (Rs.)'],['viva_fee','Viva-voce fee (Rs.)'],['default_comment','Default comment (evaluation proforma and viva report)'],['norms_text','Honorarium "as per …" (evaluation letter)'],['presub_ref_prefix','Pre-submission notice ref prefix'],['eval_ref_prefix','Thesis evaluation letter ref prefix'],['viva_ref_prefix','Viva notice ref prefix'],['notification_ref_prefix','Ph.D notification ref prefix'],['thesis_ref_prefix','Thesis submission ref prefix'],
   ['ref_digits','Digits in ref numbers'],['schools','School of each subject (School: subject, subject…)','long']];
 var _prof=null;
 window.pnSettings=async function(){
