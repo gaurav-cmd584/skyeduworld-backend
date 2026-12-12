@@ -1258,10 +1258,12 @@ table.grid{width:100%;border-collapse:collapse;margin:4mm 0}table.grid td,table.
 table.kv2 td:first-child{font-weight:bold;width:38%}
 ol.ex{margin:0 0 3mm 10mm}
 .page.form .body{top:14mm;bottom:12mm;left:20mm;right:18mm}
-.page.logo .hdl{position:absolute;top:7mm;left:20mm;right:18mm;text-align:center}.page.logo .hdl img{max-height:20mm;max-width:100%}
-.page.logo .body{top:31mm;bottom:9mm;left:20mm;right:18mm}
+.page.logo .hdl{position:absolute;top:8mm;left:20mm;right:18mm;text-align:center}.page.logo .hdl img{max-height:27mm;max-width:100%}
+.page.logo .body{top:38mm;bottom:10mm;left:20mm;right:18mm}
+.tight p{margin-bottom:1.6mm}.tight .frm .ln{margin-bottom:1.3mm;min-height:5mm}.tight .sig{margin-top:6mm}.tight table.grid td,.tight table.grid th{padding-top:1mm;padding-bottom:1mm}
+.tight .bl{height:5.5mm}.tight h2{margin:1mm 0 3mm}.tight .two{margin-top:12mm!important}.tight .cc{margin-top:3mm}
 .ofc{text-align:center;font-weight:bold;text-decoration:underline;margin-bottom:5mm}
-.frm .ln{display:flex;align-items:flex-end;margin:0 0 2.4mm;min-height:6mm}.frm .ln b{font-weight:normal;white-space:nowrap}
+.frm .ln{display:flex;align-items:baseline;margin:0 0 2.4mm;min-height:6mm}.frm .ln b{font-weight:normal;white-space:nowrap}
 .frm .ln span{flex:1;border-bottom:1px dotted #000;margin-left:2mm;padding:0 1mm;min-height:5mm;font-weight:bold}
 .frm .ln2,.frm .ln3{display:flex;gap:4mm}.frm .ln2>.ln,.frm .ln3>.ln{flex:1}
 .bl{border-bottom:1px solid #555;height:7mm}.frm .bl{border-bottom-style:dotted}
@@ -1282,9 +1284,20 @@ ol.rec{margin:1mm 0 2mm;padding-left:6mm}ol.rec li{position:relative;padding-rig
 
 # A long address or topic can push a letter past one page: shrink that page's text a little (not below 10.5pt)
 # and say so in the top bar if it still does not fit.
-FIT_JS = """<script>(function(){var over=0;document.querySelectorAll('.page .body').forEach(function(b){var fs=12;
-while(b.scrollHeight>b.clientHeight+1&&fs>10.5){fs-=0.25;b.style.fontSize=fs+'pt';}
-if(b.scrollHeight>b.clientHeight+1){over++;b.parentNode.style.outline='3px solid #dc2626';}});
+FIT_JS = """<script>(function(){
+/* Same text size on every page of the same kind (letters 12pt, forms 11pt). A page that does not fit first gets tighter
+   spacing, then smaller text (not below 10pt); then every page of that kind takes the size of the smallest one so the
+   set looks even. */
+function base(s){return s.classList.contains('form')||s.classList.contains('logo')?11:12;}
+function fits(b){return b.scrollHeight<=b.clientHeight+1;}
+var need={};
+document.querySelectorAll('.page').forEach(function(s){var b=s.querySelector('.body'),k=base(s),fs=k;b.style.fontSize=fs+'pt';
+  if(!fits(b))s.classList.add('tight');
+  while(!fits(b)&&fs>10){fs-=0.25;b.style.fontSize=fs+'pt';}
+  var g=s.classList.contains('form')||s.classList.contains('logo')?'form':'letter';need[g]=Math.min(need[g]||99,fs);s.dataset.g=g;});
+var over=0;
+document.querySelectorAll('.page').forEach(function(s){var b=s.querySelector('.body');b.style.fontSize=need[s.dataset.g]+'pt';
+  if(!fits(b))s.classList.add('tight');if(!fits(b)){over++;s.style.outline='3px solid #dc2626';}});
 if(over){var w=document.createElement('span');w.className='warn';w.style.background='#FECACA';w.style.color='#991B1B';
 w.textContent=over+' page(s) too long for one sheet (red border): shorten the address or topic';document.querySelector('.bar b').after(w);}})();</script>"""
 
