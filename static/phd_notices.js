@@ -225,12 +225,18 @@ window.pnPrint=async function(ids){
     '<div class="pn-f"><label>Date format</label><select class="fs" id="pn-df"><option>DD-MM-YYYY</option><option>DD/MM/YYYY</option><option>DD.MM.YYYY</option><option>D Month YYYY</option></select></div>'+
     (recs.length>1?'<div class="pn-f full"><label>Order</label><select class="fs" id="pn-ord"><option value="student">Scholar by scholar (all notices of one scholar together)</option><option value="notice">Notice by notice (one notice for every scholar, then the next)</option></select></div>':'')+'</div>';
   pmodal('m-pn-print','Print Ph.D Notices',body,'<span class="cm" id="pn-pc"></span><div style="display:flex;gap:8px"><button class="btn btn-g" onclick="pnDoPrint(true)">Preview</button><button class="btn btn-p" onclick="pnDoPrint(false)">Open for printing</button></div>',720);
-  document.querySelectorAll('.pn-nk').forEach(function(c){c.addEventListener('change',pnCount);});
+  document.querySelectorAll('.pn-nk').forEach(function(c){c.addEventListener('change',function(){pnClash(c);pnCount();});});
   pnPick(one?'due':'all');
 };
 window.pnPick=function(k){var recs=_pr.map(function(id){return REC.find(function(r){return r.id===id;});}).filter(Boolean);
-  var single={eval_pack_ex1:1,eval_pack_ex2:1};  // the 'both examiners' set already holds these
-  document.querySelectorAll('.pn-nk').forEach(function(c){c.checked=!single[c.value]&&(k==='all'||c.dataset.st===k||(k==='due'&&recs[0]&&recs[0].notices[c.value]&&recs[0].notices[c.value].due));});pnCount();};
+  // the 'both examiners' set already holds the single-examiner sets and its own evaluation letters
+  var skip={eval_pack_ex1:1,eval_pack_ex2:1,eval_ex1:1,eval_ex2:1};
+  document.querySelectorAll('.pn-nk').forEach(function(c){c.checked=!skip[c.value]&&(k==='all'||c.dataset.st===k||(k==='due'&&recs[0]&&recs[0].notices[c.value]&&recs[0].notices[c.value].due));});pnCount();};
+/* Thesis evaluation letters come in three overlapping forms; ticking one unticks the ones that would print the same letter again. */
+var PN_CLASH={eval_pack_both:['eval_pack_ex1','eval_pack_ex2','eval_ex1','eval_ex2'],eval_pack_ex1:['eval_pack_both','eval_ex1'],eval_pack_ex2:['eval_pack_both','eval_ex2'],
+  eval_ex1:['eval_pack_both','eval_pack_ex1'],eval_ex2:['eval_pack_both','eval_pack_ex2']};
+function pnClash(c){if(!c.checked||!PN_CLASH[c.value])return;var off=[];PN_CLASH[c.value].forEach(function(k){var o=document.querySelector('.pn-nk[value="'+k+'"]');if(o&&o.checked){o.checked=false;off.push(o.parentNode.textContent.trim());}});
+  if(off.length)toast('Unticked so the evaluation letter does not print twice: '+off.join(', '),'');}
 var PN_PAGES={eval_pack_both:6,eval_pack_ex1:3,eval_pack_ex2:3,viva_report:2};
 function pnCount(){var ks=[].map.call(document.querySelectorAll('.pn-nk:checked'),function(c){return c.value;});var pg=ks.reduce(function(a,k){return a+(PN_PAGES[k]||1);},0);
   $('pn-pc').textContent=ks.length+' notice(s) × '+_pr.length+' scholar(s) = '+(pg*_pr.length)+' page(s)';}
