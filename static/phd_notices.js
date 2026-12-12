@@ -47,7 +47,7 @@ function build(){
   anchor.parentNode.insertBefore(el('<div class="view" id="view-phdnotices">'+
     '<div class="stats-row" id="pn-stats" style="grid-template-columns:repeat(5,1fr)"></div>'+
     '<div class="card"><div class="card-hd"><div><div class="card-title">Ph.D Notices <span class="tip" data-tip="Every date, ref no. and examiner needed for the Ph.D letters, from the pre-submission notice to the viva-voce. Import your master Excel, fill the gaps, then print the notices on the letterhead.">i</span></div><div class="card-sub" id="pn-sub">Pre-submission, thesis evaluation and viva-voce letters</div></div>'+
-    '<div class="card-acts"><button class="btn btn-g btn-sm" onclick="pnPattern()">How dates are suggested</button><button class="btn btn-g btn-sm" id="pn-b-set" onclick="pnSettings()">Settings</button><button class="btn btn-g btn-sm" onclick="pnExport()">Excel</button><button class="btn btn-g btn-sm pn-ed" onclick="pnImport()">Import Excel</button><button class="btn btn-p btn-sm pn-ed" onclick="pnEdit(0)">+ Add Scholar</button></div></div>'+
+    '<div class="card-acts"><button class="btn btn-g btn-sm" onclick="pnPattern()">How dates are suggested</button><button class="btn btn-g btn-sm" id="pn-b-set" onclick="pnSettings()">Settings</button><button class="btn btn-g btn-sm" onclick="pnExport()">Excel</button><button class="btn btn-g btn-sm" id="pn-b-sync" onclick="pnSync()" title="Copy guide, co-guide, topic, enrollment no. and viva date into the students already in the software">Copy to Students</button><button class="btn btn-g btn-sm pn-ed" onclick="pnImport()">Import Excel</button><button class="btn btn-p btn-sm pn-ed" onclick="pnEdit(0)">+ Add Scholar</button></div></div>'+
     '<div class="pn-bar"><select class="fs" id="pn-u" onchange="pnLoad()"></select><select class="fs" id="pn-batch" onchange="pnRender()"><option value="">All batches</option></select>'+
     '<select class="fs" id="pn-stage" onchange="pnRender()"><option value="">All stages</option></select>'+
     '<input class="fi" id="pn-q" placeholder="Search name, enrollment, subject, guide…" style="width:230px" oninput="pnRender()">'+
@@ -66,7 +66,7 @@ function build(){
 window.pnOpen=async function(){
   await loadMeta();if(!META)return;
   document.querySelectorAll('#view-phdnotices .pn-ed').forEach(function(x){x.style.display=canEdit()?'':'none';});
-  $('pn-b-set').style.display=META.can_settings?'':'none';$('pn-b-del').style.display=META.can_delete?'':'none';
+  $('pn-b-set').style.display=META.can_settings?'':'none';$('pn-b-sync').style.display=META.can_sync?'':'none';$('pn-b-del').style.display=META.can_delete?'':'none';
   $('pn-stage').innerHTML='<option value="">All stages</option>'+META.stages.map(function(s){return '<option value="'+s.key+'">'+E(s.label)+'</option>';}).join('');
   UNIVS=await api('GET','/phd-notices/universities')||[];
   var cur=v('pn-u'),withRec=UNIVS.filter(function(u){return u.records;});
@@ -229,8 +229,11 @@ window.pnPrint=async function(ids){
   pnPick(one?'due':'all');
 };
 window.pnPick=function(k){var recs=_pr.map(function(id){return REC.find(function(r){return r.id===id;});}).filter(Boolean);
-  document.querySelectorAll('.pn-nk').forEach(function(c){c.checked=k==='all'||c.dataset.st===k||(k==='due'&&recs[0]&&recs[0].notices[c.value]&&recs[0].notices[c.value].due);});pnCount();};
-function pnCount(){var n=document.querySelectorAll('.pn-nk:checked').length;$('pn-pc').textContent=n+' notice(s) × '+_pr.length+' scholar(s) = '+(n*_pr.length)+' page(s)';}
+  var single={eval_pack_ex1:1,eval_pack_ex2:1};  // the 'both examiners' set already holds these
+  document.querySelectorAll('.pn-nk').forEach(function(c){c.checked=!single[c.value]&&(k==='all'||c.dataset.st===k||(k==='due'&&recs[0]&&recs[0].notices[c.value]&&recs[0].notices[c.value].due));});pnCount();};
+var PN_PAGES={eval_pack_both:8,eval_pack_ex1:4,eval_pack_ex2:4,viva_report:3};
+function pnCount(){var ks=[].map.call(document.querySelectorAll('.pn-nk:checked'),function(c){return c.value;});var pg=ks.reduce(function(a,k){return a+(PN_PAGES[k]||1);},0);
+  $('pn-pc').textContent=ks.length+' notice(s) × '+_pr.length+' scholar(s) = '+(pg*_pr.length)+' page(s)';}
 window.pnDoPrint=async function(preview){
   var keys=[].map.call(document.querySelectorAll('.pn-nk:checked'),function(c){return c.value;});
   if(!keys.length){toast('Choose at least one notice','er');return;}
@@ -286,6 +289,32 @@ window.pnFillRun=async function(dry){
   $('pn-f-prev').innerHTML='<div class="cm" style="margin-bottom:6px">'+r.records+' scholar(s) · '+Object.keys(r.fields).map(function(k){return E(k)+' ×'+r.fields[k];}).join(', ')+'</div>'+
     '<table class="pn-tbl"><thead><tr><th>Scholar</th><th>Will be filled</th></tr></thead><tbody>'+r.preview.map(function(p){return '<tr><td><b>'+E(p.student_name)+'</b></td><td>'+
       Object.keys(p.fill).map(function(k){return '<span style="display:inline-block;margin:0 10px 3px 0'+(p.kinds[k]==='estimate'?';background:#FFFBEB':'')+'">'+E(F[k]?F[k].label:k)+': <b>'+E(F[k]&&F[k].type==='date'?dmy(p.fill[k]):p.fill[k])+'</b></span>';}).join('')+'</td></tr>';}).join('')+'</tbody></table>';
+};
+
+/* ------------------------------------------------------------------ copy guide / topic / viva date into the students */
+window.pnSync=async function(){
+  var u=v('pn-u');if(!u){toast('Choose the university first','er');return;}
+  var ids=Array.from(SEL);if(!ids.length){toast('First tick the scholars of your business, then press Copy to Students','er');return;}
+  var body='<div class="pn-alert i">Copies <b>guide, co-guide, approved topic, enrollment no. and viva date</b> from the <b>'+ids.length+' ticked scholar(s)</b> of <b>'+E(u)+'</b> into the same students in the software (matched by enrollment no., or by name in this university). No new student is created: scholars who are not in your software are only listed and left alone.</div>'+
+    '<label class="chk"><input type="checkbox" id="pn-s-cg" checked> Add guides that are not yet in the Guides list of this university (their designation must be set later)</label>'+
+    '<label class="chk"><input type="checkbox" id="pn-s-ow"> Replace values already in the student record (otherwise only empty ones are filled)</label>'+
+    '<div id="pn-s-res" style="margin-top:12px"></div>';
+  pmodal('m-pn-sync','Copy to Students',body,'<button class="btn btn-g" onclick="pnSyncRun(true)">Check first</button><button class="btn btn-p" id="pn-s-go" onclick="pnSyncRun(false)" disabled>Copy now</button>',760);
+  pnSyncRun(true);
+};
+function syncList(title,arr,cls){if(!arr||!arr.length)return '';return '<details style="margin-top:8px"><summary style="cursor:pointer;font-weight:700;font-size:12.5px'+(cls?';color:'+cls:'')+'">'+title+' ('+arr.length+')</summary><div class="cm" style="margin-top:4px;line-height:1.6">'+arr.map(E).join('<br>')+'</div></details>';}
+window.pnSyncRun=async function(dry){
+  var ids=Array.from(SEL);
+  if(!dry&&!confirm('Copy into the student records now?'))return;
+  var r=await api('POST','/phd-notices/sync-students',{university:v('pn-u'),ids:ids,overwrite:$('pn-s-ow').checked,create_guides:$('pn-s-cg').checked,dry_run:dry});if(!r)return;
+  var line=function(n,l){return '<tr><td>'+l+'</td><td><b>'+n+'</b></td></tr>';};
+  $('pn-s-res').innerHTML=(r.errors||[]).map(function(e){return '<div class="pn-alert r">'+E(e)+'</div>';}).join('')+
+    '<div class="pn-alert '+(dry?'w':'i')+'"><b>'+(dry?'Nothing changed yet. This is what will be copied:':'Done.')+'</b></div>'+
+    '<table class="pn-tbl"><tbody>'+line(r.matched+' of '+r.records,'Scholars found in the software')+line(r.guide,'Guide '+(dry?'to attach':'attached'))+line(r.co_guide,'Co-guide '+(dry?'to attach':'attached'))+
+    line(r.topic,'Topic '+(dry?'to fill':'filled'))+line(r.viva_date,'Viva date '+(dry?'to fill':'filled'))+line(r.enroll_no,'Enrollment no. '+(dry?'to fill':'filled'))+line(r.new_guides.length,'New guides '+(dry?'to add':'added'))+'</tbody></table>'+
+    syncList('Students that will be updated',(r.details||[]).filter(function(x){return x.changes.length;}).map(function(x){return x.name+': '+x.changes.join(', ');}))+syncList('New guides',r.new_guides)+syncList('Different guide already in the software (not changed)',r.conflicts,'#B45309')+syncList('Course is not Ph.D in the software (skipped)',r.not_phd,'#B45309')+syncList('Not found in the software',r.unmatched,'#64748B');
+  $('pn-s-go').disabled=!dry;
+  if(!dry){$('pn-s-go').textContent='Copied';if(typeof loadGuides==='function')loadGuides();pnLoad();}
 };
 
 /* ------------------------------------------------------------------ import */
@@ -346,7 +375,7 @@ window.pnDoImport=async function(){
 var PROF_FIELDS=[['university_name','University name (as printed)'],['header_caption','Caption under the letterhead'],['address','University address (in "To" lines)','long'],
   ['from_address','Address in "From" lines','long'],['vc_title','Vice Chancellor title'],['dean_title','Dean / signatory title'],['registrar_title','Registrar title (viva notice)'],
   ['coe_title','Controller of Examination title'],['viva_venue','Viva-voce venue (invitation letter)'],['notice_venue','Venue (viva notice)'],['cc_list','CC to (one per line)','long'],
-  ['presub_ref_prefix','Pre-submission notice ref prefix'],['viva_ref_prefix','Viva notice ref prefix'],['notification_ref_prefix','Ph.D notification ref prefix'],['thesis_ref_prefix','Thesis submission ref prefix'],
+  ['office_caption','Heading of the thesis evaluation letter'],['norms_text','Honorarium "as per …" (evaluation letter)'],['presub_ref_prefix','Pre-submission notice ref prefix'],['eval_ref_prefix','Thesis evaluation letter ref prefix'],['viva_ref_prefix','Viva notice ref prefix'],['notification_ref_prefix','Ph.D notification ref prefix'],['thesis_ref_prefix','Thesis submission ref prefix'],
   ['ref_digits','Digits in ref numbers'],['schools','School of each subject (School: subject, subject…)','long']];
 var _prof=null;
 window.pnSettings=async function(){
