@@ -2064,6 +2064,7 @@ function parseAndPreviewMulti(wb){
     return'<tr><td style="padding:7px 10px;font-weight:600">'+escH(name)+'</td><td style="padding:7px 10px">'+rows.length+'</td><td style="padding:7px 10px">'+escH(sampleText)+'</td></tr>';
   }).join('');
   var btn=document.getElementById('imp-confirm-btn');
+  btn.onclick=confirmImport;  // a new file always imports, even if the last import's window was closed with the X
   btn.disabled=valid===0 || errors.length>0;
   btn.textContent=errors.length?'Fix errors to continue':'Multi Import Confirm';
   document.getElementById('m-import').classList.add('open');
@@ -2139,6 +2140,7 @@ function parseAndPreview(raw){
   document.getElementById('imp-tbody').innerHTML=tbody||'<tr><td colspan="15" style="text-align:center;padding:20px;color:var(--rose)">No valid rows found. Please check the errors.</td></tr>';
 
   var btn=document.getElementById('imp-confirm-btn');
+  btn.onclick=confirmImport;  // a new file always imports, even if the last import's window was closed with the X
   btn.disabled=validRows.length===0;
   btn.textContent=validRows.length===0?'No valid rows':'Import '+validRows.length+' students';
 
