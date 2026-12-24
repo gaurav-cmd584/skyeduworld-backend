@@ -55,7 +55,7 @@ function build(){
     '<option value="upcoming">Viva upcoming (from today)</option><option value="past">Viva done (before today)</option><option value="month">Viva this month</option><option value="lastmonth">Viva last month</option><option value="range">Viva between dates…</option></select>'+
     '<span id="pn-vr" style="display:none;gap:6px;align-items:center"><input class="fi" type="date" id="pn-v1" onchange="pnRender()" title="From"><span class="cm">to</span><input class="fi" type="date" id="pn-v2" onchange="pnRender()" title="To"></span>'+
     '<select class="fs" id="pn-sort" onchange="pnRender()"><option value="">Sort: name</option><option value="viva_desc">Viva date: newest first</option><option value="viva_asc">Viva date: oldest first</option><option value="miss">Most empty fields first</option></select></div>'+
-    '<div class="pn-bulk" id="pn-bulk"><b id="pn-bulk-n"></b><button class="btn btn-p btn-sm" onclick="pnPrint()">Print notices</button><button class="btn btn-g btn-sm" onclick="pnEnvelope()">&#9993; Print addresses</button><button class="btn btn-g btn-sm pn-ed" onclick="pnFill()">Fill empty fields from pattern</button><button class="btn btn-r btn-sm" id="pn-b-del" onclick="pnBulkDel()">Delete</button><button class="btn btn-g btn-sm" onclick="pnClearSel()">Clear</button></div>'+
+    '<div class="pn-bulk" id="pn-bulk"><b id="pn-bulk-n"></b><button class="btn btn-p btn-sm" onclick="pnPrint(null,\'reg\')">&#128196; Print letters</button><button class="btn btn-p btn-sm" onclick="pnPrint()">Print notices</button><button class="btn btn-g btn-sm" onclick="pnEnvelope()">&#9993; Print addresses</button><button class="btn btn-g btn-sm pn-ed" onclick="pnFill()">Fill empty fields from pattern</button><button class="btn btn-r btn-sm" id="pn-b-del" onclick="pnBulkDel()">Delete</button><button class="btn btn-g btn-sm" onclick="pnClearSel()">Clear</button></div>'+
     '<div class="tw"><table><thead><tr><th style="width:28px"><input type="checkbox" id="pn-all" onchange="pnAll(this.checked)"></th><th>Scholar</th><th>Subject / Guide</th><th>Batch</th><th>Stage</th><th>Viva Date</th><th>Data</th><th>Printed</th><th></th></tr></thead><tbody id="pn-body"><tr><td colspan="9" style="text-align:center;padding:22px;color:var(--slate)">Loading…</td></tr></tbody></table></div></div>'+
     '</div>'),anchor.nextSibling);
   var b=(typeof navBtn==='function'&&(navBtn('phdtopics')||navBtn('phdext')))||document.querySelector('.nv[onclick*="nav(\'phdext\'"]');
@@ -129,7 +129,7 @@ window.pnRender=function(){
       '<td>'+E(d.subject||'—')+'<div class="cm">'+E(d.guide_name||'')+'</div></td><td style="white-space:nowrap">'+E(r.batch||'—')+'</td>'+
       '<td><span class="tag '+(STAGE_TAG[r.stage]||'tsl')+'">'+E(stageLabel(r.stage))+'</span></td><td style="white-space:nowrap">'+(d.viva_date?E(dmy(d.viva_date)):'—')+'</td><td style="white-space:nowrap">'+miss+'</td>'+
       '<td class="cm">'+(np?np+'/'+total:'—')+'</td>'+
-      '<td style="white-space:nowrap"><button class="btn btn-g btn-sm" onclick="pnEdit('+r.id+')">'+(canEdit()?'Edit':'View')+'</button> <button class="btn btn-p btn-sm" onclick="pnPrint(['+r.id+'])">Print</button></td></tr>';}).join('')
+      '<td style="white-space:nowrap"><button class="btn btn-g btn-sm" onclick="pnEdit('+r.id+')">'+(canEdit()?'Edit':'View')+'</button> <button class="btn btn-g btn-sm" onclick="pnPrint(['+r.id+'],\'reg\')" title="Registration &amp; topic approval, admission letter, course work certificate…">Letters</button> <button class="btn btn-p btn-sm" onclick="pnPrint(['+r.id+'])">Print</button></td></tr>';}).join('')
     :'<tr><td colspan="9" style="text-align:center;padding:26px;color:var(--slate)">'+(REC.length?'No scholar matches the filters':'No scholars yet. Use <b>Import Excel</b> to bring in your master sheet, or <b>+ Add Scholar</b>.')+'</td></tr>';
   syncBulk();
 };
@@ -208,8 +208,16 @@ window.pnBulkDel=async function(){var ids=Array.from(SEL);if(!ids.length)return;
 
 /* ------------------------------------------------------------------ print */
 var _pr=[];
-window.pnPrint=async function(ids){
+async function ensureLetters(){
+  if(META.letters&&META.letters.length)return META.letters;
+  var x=await api('GET','/phd-notices/letter-templates');
+  META.letters=x&&x.templates?x.templates.filter(function(t){return t.active!==false;}):[];
+  if(!x)toast('Letter formats could not be loaded. Upload the new phd_notices.py to the server as well.','er');
+  return META.letters;
+}
+window.pnPrint=async function(ids,preset){
   await loadMeta();_pr=ids||Array.from(SEL);if(!_pr.length){toast('Select at least one scholar','er');return;}
+  await ensureLetters();
   var recs=_pr.map(function(id){return REC.find(function(r){return r.id===id;});}).filter(Boolean);
   var byStage={presub:'Pre-submission',eval:'Thesis evaluation',viva:'Viva-voce'};
   var list=Object.keys(byStage).map(function(st){return '<div style="grid-column:1/-1;font-weight:700;font-size:12px;margin-top:6px;color:var(--slate);text-transform:uppercase;letter-spacing:.04em">'+byStage[st]+'</div>'+
@@ -218,11 +226,12 @@ window.pnPrint=async function(ids){
       return '<label><input type="checkbox" class="pn-nk" value="'+n.key+'" data-st="'+n.stage+'"><span>'+E(n.title)+(miss?'<small>'+(recs.length>1?miss+' of '+recs.length+' scholars have':'has')+' empty fields</small>':'')+'</span></label>';}).join('');}).join('');
   var unis={};recs.forEach(function(r){unis[r.university]=1;});
   var lets=(META.letters||[]).filter(function(t){return !t.university||unis[t.university];});
-  if(lets.length)list='<div style="grid-column:1/-1;font-weight:700;font-size:12px;margin-top:6px;color:var(--slate);text-transform:uppercase;letter-spacing:.04em">Admission &amp; registration letters</div>'+
+  list='<div style="grid-column:1/-1;font-weight:700;font-size:12px;margin-top:6px;color:var(--slate);text-transform:uppercase;letter-spacing:.04em">Admission &amp; registration letters</div>'+
     lets.map(function(t){var miss=recs.filter(function(r){return (!t.university||t.university===r.university)&&t.fields.some(function(f){return f!==t.date_field&&!String((r.data||{})[f]||'').trim();});}).length;
       var nodate=t.date_field?recs.filter(function(r){return !String((r.data||{})[t.date_field]||'').trim();}).length:0;
       return '<label><input type="checkbox" class="pn-nk" value="'+t.key+'" data-st="reg"><span>'+E(t.name)+(t.university?' <span class="cm">('+E(t.university)+')</span>':'')+
-        (miss?'<small>'+(recs.length>1?miss+' of '+recs.length+' scholars have':'has')+' empty fields</small>':'')+(nodate?'<small style="color:#1E40AF">'+(recs.length>1?nodate+' without':'No')+' letter date: give it below</small>':'')+'</span></label>';}).join('')+list;
+        (miss?'<small>'+(recs.length>1?miss+' of '+recs.length+' scholars have':'has')+' empty fields</small>':'')+(nodate?'<small style="color:#1E40AF">'+(recs.length>1?nodate+' without':'No')+' letter date: give it below</small>':'')+'</span></label>';}).join('')+
+    (lets.length?'':'<div class="cm" style="grid-column:1/-1">No letter format found. Open <b>Letter formats</b> on the page to add one.</div>')+list;
   var one=recs.length===1?recs[0]:null;
   var body='<div class="pn-alert i">'+recs.length+' scholar(s) selected. Choose the notices to print. Empty fields print as a yellow box so you can spot them before printing.</div>'+
     '<div class="pn-chips">'+(lets.length?'<span class="pn-chip" onclick="pnPick(\'reg\')">Letters</span>':'')+'<span class="pn-chip" onclick="pnPick(\'presub\')">Pre-submission set</span><span class="pn-chip" onclick="pnPick(\'eval\')">Evaluation set</span><span class="pn-chip" onclick="pnPick(\'viva\')">Viva set</span>'+
@@ -234,7 +243,7 @@ window.pnPrint=async function(ids){
     (recs.length>1?'<div class="pn-f full"><label>Order</label><select class="fs" id="pn-ord"><option value="student">Scholar by scholar (all notices of one scholar together)</option><option value="notice">Notice by notice (one notice for every scholar, then the next)</option></select></div>':'')+'</div>';
   pmodal('m-pn-print','Print Ph.D Notices',body,'<span class="cm" id="pn-pc"></span><div style="display:flex;gap:8px"><button class="btn btn-g" onclick="pnDoPrint(true)">Preview</button><button class="btn btn-p" onclick="pnDoPrint(false)">Open for printing</button></div>',720);
   document.querySelectorAll('.pn-nk').forEach(function(c){c.addEventListener('change',function(){pnClash(c);pnCount();});});
-  pnPick(one?'due':'all');
+  pnPick(preset||(one?'due':'all'));
 };
 window.pnPick=function(k){var recs=_pr.map(function(id){return REC.find(function(r){return r.id===id;});}).filter(Boolean);
   // the 'both examiners' set already holds the single-examiner sets and its own evaluation letters
