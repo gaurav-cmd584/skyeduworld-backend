@@ -47,7 +47,7 @@ function build(){
   anchor.parentNode.insertBefore(el('<div class="view" id="view-phdnotices">'+
     '<div class="stats-row" id="pn-stats" style="grid-template-columns:repeat(5,1fr)"></div>'+
     '<div class="card"><div class="card-hd"><div><div class="card-title">Ph.D Notices <span class="tip" data-tip="Every date, ref no. and examiner needed for the Ph.D letters, from the pre-submission notice to the viva-voce. Import your master Excel, fill the gaps, then print the notices on the letterhead.">i</span></div><div class="card-sub" id="pn-sub">Pre-submission, thesis evaluation and viva-voce letters</div></div>'+
-    '<div class="card-acts"><button class="btn btn-g btn-sm" onclick="pnPattern()">How dates are suggested</button><button class="btn btn-g btn-sm" id="pn-b-set" onclick="pnSettings()">Settings</button><button class="btn btn-g btn-sm" onclick="pnExport()">Excel</button><button class="btn btn-g btn-sm" id="pn-b-sync" onclick="pnSync()" title="Copy guide, co-guide, topic, enrollment no. and viva date into the students already in the software">Copy to Students</button><button class="btn btn-g btn-sm pn-ed" onclick="pnImport()">Import Excel</button><button class="btn btn-p btn-sm pn-ed" onclick="pnEdit(0)">+ Add Scholar</button></div></div>'+
+    '<div class="card-acts"><button class="btn btn-g btn-sm" onclick="pnPattern()">How dates are suggested</button><button class="btn btn-g btn-sm" onclick="pnLetters()" title="Registration &amp; topic approval letter and your own letter formats">Letter formats</button><button class="btn btn-g btn-sm" id="pn-b-set" onclick="pnSettings()">Settings</button><button class="btn btn-g btn-sm" onclick="pnExport()">Excel</button><button class="btn btn-g btn-sm" id="pn-b-sync" onclick="pnSync()" title="Copy guide, co-guide, topic, enrollment no. and viva date into the students already in the software">Copy to Students</button><button class="btn btn-g btn-sm pn-ed" onclick="pnImport()">Import Excel</button><button class="btn btn-p btn-sm pn-ed" onclick="pnEdit(0)">+ Add Scholar</button></div></div>'+
     '<div class="pn-bar"><select class="fs" id="pn-u" onchange="pnLoad()"></select><select class="fs" id="pn-batch" onchange="pnRender()"><option value="">All batches</option></select>'+
     '<select class="fs" id="pn-stage" onchange="pnRender()"><option value="">All stages</option></select>'+
     '<input class="fi" id="pn-q" placeholder="Search name, enrollment, subject, guide…" style="width:230px" oninput="pnRender()">'+
@@ -120,7 +120,7 @@ window.pnRender=function(){
     sc('ready','Ready to print',n.ready,'no empty field','&#10003;','green')+sc('need','Data needed',n.need,'fields still empty','!','rose')+sc('warn','Date warnings',n.warn,'dates out of order','&#9888;','gold');
   var vsel=$('pn-viva');var vlab=vsel&&vsel.value?' · '+vsel.options[vsel.selectedIndex].text+(vsel.value==='range'&&(v('pn-v1')||v('pn-v2'))?' '+dmy(v('pn-v1')||'…')+' – '+dmy(v('pn-v2')||'…'):''):'';
   $('pn-sub').textContent=rows.length+' of '+REC.length+' scholars'+vlab+(FILT.k?' · filter: '+({viva:'viva date filled',ready:'ready',need:'data needed',warn:'date warnings'}[FILT.k]):'');
-  var total=META.notices.length;
+  var total=META.notices.length+(META.letters||[]).length;
   $('pn-body').innerHTML=rows.length?rows.map(function(r){var d=r.data||{},np=Object.keys(r.printed||{}).length;
     var miss=r.stage==='none'?'<span class="cm">—</span>':(r.missing.length?'<span class="pn-miss no" onclick="pnEdit('+r.id+')" title="'+E(r.missing.map(function(k){return F[k]?F[k].label:k;}).join(', '))+'">'+r.missing.length+' empty</span>':'<span class="pn-miss ok">Ready</span>');
     if(r.warnings.length)miss+='<span class="pn-warn" title="'+E(r.warnings.join('\n'))+'">&#9888; '+r.warnings.length+'</span>';
@@ -216,12 +216,20 @@ window.pnPrint=async function(ids){
     META.notices.filter(function(n){return n.stage===st;}).map(function(n){
       var miss=recs.filter(function(r){return r.notices&&r.notices[n.key]&&r.notices[n.key].missing.length;}).length;
       return '<label><input type="checkbox" class="pn-nk" value="'+n.key+'" data-st="'+n.stage+'"><span>'+E(n.title)+(miss?'<small>'+(recs.length>1?miss+' of '+recs.length+' scholars have':'has')+' empty fields</small>':'')+'</span></label>';}).join('');}).join('');
+  var unis={};recs.forEach(function(r){unis[r.university]=1;});
+  var lets=(META.letters||[]).filter(function(t){return !t.university||unis[t.university];});
+  if(lets.length)list='<div style="grid-column:1/-1;font-weight:700;font-size:12px;margin-top:6px;color:var(--slate);text-transform:uppercase;letter-spacing:.04em">Admission &amp; registration letters</div>'+
+    lets.map(function(t){var miss=recs.filter(function(r){return (!t.university||t.university===r.university)&&t.fields.some(function(f){return f!==t.date_field&&!String((r.data||{})[f]||'').trim();});}).length;
+      var nodate=t.date_field?recs.filter(function(r){return !String((r.data||{})[t.date_field]||'').trim();}).length:0;
+      return '<label><input type="checkbox" class="pn-nk" value="'+t.key+'" data-st="reg"><span>'+E(t.name)+(t.university?' <span class="cm">('+E(t.university)+')</span>':'')+
+        (miss?'<small>'+(recs.length>1?miss+' of '+recs.length+' scholars have':'has')+' empty fields</small>':'')+(nodate?'<small style="color:#1E40AF">'+(recs.length>1?nodate+' without':'No')+' letter date: give it below</small>':'')+'</span></label>';}).join('')+list;
   var one=recs.length===1?recs[0]:null;
   var body='<div class="pn-alert i">'+recs.length+' scholar(s) selected. Choose the notices to print. Empty fields print as a yellow box so you can spot them before printing.</div>'+
-    '<div class="pn-chips"><span class="pn-chip" onclick="pnPick(\'presub\')">Pre-submission set</span><span class="pn-chip" onclick="pnPick(\'eval\')">Evaluation set</span><span class="pn-chip" onclick="pnPick(\'viva\')">Viva set</span>'+
+    '<div class="pn-chips">'+(lets.length?'<span class="pn-chip" onclick="pnPick(\'reg\')">Letters</span>':'')+'<span class="pn-chip" onclick="pnPick(\'presub\')">Pre-submission set</span><span class="pn-chip" onclick="pnPick(\'eval\')">Evaluation set</span><span class="pn-chip" onclick="pnPick(\'viva\')">Viva set</span>'+
     (one?'<span class="pn-chip" onclick="pnPick(\'due\')">Due for this stage</span>':'')+'<span class="pn-chip" onclick="pnPick(\'all\')">All</span><span class="pn-chip" onclick="pnPick(\'none\')">None</span></div>'+
     '<div class="pn-nl">'+list+'</div><hr style="border:0;border-top:1px solid var(--bd);margin:14px 0">'+
     '<div class="pn-grid" style="padding:0"><div class="pn-f"><label>Letterhead</label><select class="fs" id="pn-lh"><option value="1">Print the letterhead (from Settings)</option><option value="0">Blank top, for pre-printed letterhead paper</option></select></div>'+
+    (lets.length?'<div class="pn-f"><label>Letter date <span class="tip" data-tip="Used only for scholars whose letter date (e.g. Registration &amp; Topic Approval Letter Date) is still empty. After printing it is saved in that field, and the letter keeps the same date and ref no. when printed again.">i</span></label><input class="fi" type="date" id="pn-ld"></div>':'')+
     '<div class="pn-f"><label>Date format</label><select class="fs" id="pn-df"><option>DD-MM-YYYY</option><option>DD/MM/YYYY</option><option>DD.MM.YYYY</option><option>D Month YYYY</option></select></div>'+
     (recs.length>1?'<div class="pn-f full"><label>Order</label><select class="fs" id="pn-ord"><option value="student">Scholar by scholar (all notices of one scholar together)</option><option value="notice">Notice by notice (one notice for every scholar, then the next)</option></select></div>':'')+'</div>';
   pmodal('m-pn-print','Print Ph.D Notices',body,'<span class="cm" id="pn-pc"></span><div style="display:flex;gap:8px"><button class="btn btn-g" onclick="pnDoPrint(true)">Preview</button><button class="btn btn-p" onclick="pnDoPrint(false)">Open for printing</button></div>',720);
@@ -231,7 +239,7 @@ window.pnPrint=async function(ids){
 window.pnPick=function(k){var recs=_pr.map(function(id){return REC.find(function(r){return r.id===id;});}).filter(Boolean);
   // the 'both examiners' set already holds the single-examiner sets and its own evaluation letters
   var skip={eval_pack_ex1:1,eval_pack_ex2:1,eval_ex1:1,eval_ex2:1};
-  document.querySelectorAll('.pn-nk').forEach(function(c){c.checked=!skip[c.value]&&(k==='all'||c.dataset.st===k||(k==='due'&&recs[0]&&recs[0].notices[c.value]&&recs[0].notices[c.value].due));});pnCount();};
+  document.querySelectorAll('.pn-nk').forEach(function(c){c.checked=!skip[c.value]&&((k==='all'&&c.dataset.st!=='reg')||c.dataset.st===k||(k==='due'&&recs[0]&&recs[0].notices[c.value]&&recs[0].notices[c.value].due));});pnCount();};
 /* Thesis evaluation letters come in three overlapping forms; ticking one unticks the ones that would print the same letter again. */
 var PN_CLASH={eval_pack_both:['eval_pack_ex1','eval_pack_ex2','eval_ex1','eval_ex2'],eval_pack_ex1:['eval_pack_both','eval_ex1'],eval_pack_ex2:['eval_pack_both','eval_ex2'],
   eval_ex1:['eval_pack_both','eval_pack_ex1'],eval_ex2:['eval_pack_both','eval_pack_ex2']};
@@ -245,7 +253,7 @@ window.pnDoPrint=async function(preview){
   if(!keys.length){toast('Choose at least one notice','er');return;}
   var w=window.open('','_blank');if(!w){toast('Allow pop-ups for this site to open the notices','er');return;}
   w.document.write('<p style="font:14px Arial;padding:20px">Preparing notices…</p>');
-  var r=await api('POST','/phd-notices/render',{ids:_pr,notices:keys,letterhead:v('pn-lh')!=='0',date_format:v('pn-df'),order:v('pn-ord')||'student',preview:!!preview});
+  var r=await api('POST','/phd-notices/render',{ids:_pr,notices:keys,letterhead:v('pn-lh')!=='0',date_format:v('pn-df'),order:v('pn-ord')||'student',preview:!!preview,letter_date:($('pn-ld')&&v('pn-ld'))||''});
   if(!r||!r.html){w.close();return;}
   w.document.open();w.document.write(r.html);w.document.close();
   if(!preview){closeM('m-pn-print');pnLoad();}
@@ -383,7 +391,7 @@ var PROF_FIELDS=[['university_name','University name (as printed)'],['header_cap
   ['coe_title','Controller of Examination title'],['viva_venue','Viva-voce venue (invitation letter)'],['notice_venue','Venue (viva notice)'],['cc_list','CC to (one per line)','long'],
   ['office_caption','Heading of the thesis evaluation letter'],['examiner_designation','Designation printed for the external examiners'],['supervisor_designation','Supervisor designation (when not in the Guides list)'],
   ['eval_fee','Thesis evaluation fee (Rs.)'],['viva_fee','Viva-voce fee (Rs.)'],['default_comment','Default comment (evaluation proforma and viva report)'],['norms_text','Honorarium "as per …" (evaluation letter)'],['presub_ref_prefix','Pre-submission notice ref prefix'],['eval_ref_prefix','Thesis evaluation letter ref prefix'],['viva_ref_prefix','Viva notice ref prefix'],['notification_ref_prefix','Ph.D notification ref prefix'],['thesis_ref_prefix','Thesis submission ref prefix'],
-  ['ref_digits','Digits in ref numbers'],['schools','School of each subject (School: subject, subject…)','long']];
+  ['ref_digits','Digits in ref numbers'],['research_email','Research office e-mail (admission letter)'],['city_line','University place under the signature (e.g. Namchi, Sikkim)'],['regulation_old','UGC regulation for scholars admitted before the change','long'],['regulation_new','UGC regulation for scholars admitted after the change','long'],['regulation_from','Date the new UGC regulation applies from (YYYY-MM-DD)'],['schools','School of each subject (School: subject, subject…)','long']];
 var _prof=null;
 window.pnSettings=async function(){
   var u=v('pn-u');if(!u){toast('Import or add a university first','er');return;}
@@ -416,6 +424,78 @@ window.pnExport=function(){
   var head=['University','Batch','Stage','Empty fields'].concat(META.fields.map(function(f){return f.label;}));
   dlExcel(head,rows.map(function(r){return [r.university,r.batch||'',stageLabel(r.stage),r.missing.map(function(k){return F[k]?F[k].label:k;}).join(', ')].concat(META.fields.map(function(f){var x=r.data[f.key]||'';return f.type==='date'&&isIso(x)?dmy(x):x;}));}),'PhD_Notices.xlsx','PhD Notices');
 };
+
+/* ------------------------------------------------------------------ letter formats (student letters) */
+var LT=null,_lt=null,_ltFocus=null;
+async function ltLoad(){LT=await api('GET','/phd-notices/letter-templates');return LT;}
+async function ltRefreshMeta(){META=null;await loadMeta();}
+window.pnLetters=async function(){
+  await loadMeta();if(!await ltLoad())return;
+  var rows=LT.templates.map(function(t){return '<tr><td><b>'+E(t.name)+'</b>'+(t.active?'':' <span class="tag tsl">Hidden</span>')+'<div class="cm">'+E(t.university||'All universities')+(t.ref_prefix?' · Ref '+E(t.ref_prefix)+'001…':'')+(t.date_field&&F[t.date_field]?' · Date: '+E(F[t.date_field].label):'')+'</div></td>'+
+    '<td style="white-space:nowrap;text-align:right">'+(META.can_settings?'<button class="btn btn-g btn-sm" onclick="pnLtEdit('+t.id+')">Edit</button> <button class="btn btn-g btn-sm" onclick="pnLtEdit('+t.id+',1)">Copy</button>':'')+'</td></tr>';}).join('');
+  var body='<div class="pn-alert i">Letters issued to scholars, such as the <b>Registration &amp; Topic Approval Letter</b>. Each format takes the scholar\'s details (name, enrollment no., topic, guide, RAC date…) from this page, so tick the scholars, click <b>Print notices</b> and choose the letter. Ref no. and date stay the same when a letter is printed again.</div>'+
+    '<table class="pn-tbl"><tbody>'+(rows||'<tr><td class="cm">No letter formats yet</td></tr>')+'</tbody></table>';
+  pmodal('m-pn-lts','Letter formats',body,'<button class="btn btn-g" onclick="pnLtIssued()">Letters issued (register)</button><div style="display:flex;gap:8px"><button class="btn btn-g" onclick="closeM(\'m-pn-lts\')">Close</button>'+(META.can_settings?'<button class="btn btn-p" onclick="pnLtEdit(0)">+ New letter format</button>':'')+'</div>',720);
+};
+var LT_BOXES=[['title','Heading','text'],['to_block','To / address block (date is printed on the right of its first line)','area',4],['subject','Subject line','text'],['salutation','Salutation','text'],
+  ['body','Letter text','area',14],['closing','Closing and signatory (empty lines = space for the signature)','area',5],['cc','Cc (one per line; leave empty for none)','area',3]];
+window.pnLtEdit=async function(id,copy){
+  if(!LT&&!await ltLoad())return;
+  var t=id?LT.templates.find(function(x){return x.id===id;}):null;
+  _lt=t?Object.assign({},t):{name:'',university:'',title:'',to_block:'To,\n{{student_name}}\n**Enrollment No.:** {{enrollment_no}}',subject:'',salutation:'Dear {{student_name}},',body:'',closing:'**Sincerely,**\n\n\n{{dean_title}}\n{{university_name}}',cc:'',date_field:'',date_style:'long',ref_prefix:'',show_caption:false,active:true};
+  if(copy){_lt.id=0;_lt.name=_lt.name+' (copy)';}else _lt.id=id||0;
+  var dates=META.fields.filter(function(f){return f.type==='date';});
+  var unis=UNIVS.map(function(u){return '<option'+(u.name===_lt.university?' selected':'')+'>'+E(u.name)+'</option>';}).join('');
+  var ph=function(kind,label){return '<div style="font-size:11px;font-weight:700;color:var(--slate);margin:8px 0 4px">'+label+'</div>'+LT.placeholders.filter(function(p){return p.kind===kind;}).map(function(p){
+    return '<span class="pn-chip" style="display:inline-block;margin:0 4px 4px 0" title="{{'+p.key+'}}" onclick="pnLtIns(\''+p.key+'\')">'+E(p.label)+'</span>'+(p.date?'<span class="pn-chip" style="display:inline-block;margin:0 4px 4px 0;font-size:10.5px" title="{{'+p.key+':long}} e.g. 10th April 2024" onclick="pnLtIns(\''+p.key+':long\')">… as 10th April</span>':'');}).join('');};
+  var form='<div class="pn-grid" style="padding:0"><div class="pn-f"><label>Name of the letter</label><input class="fi" id="plt-name" value="'+E(_lt.name)+'" placeholder="e.g. Course Work Completion Certificate"></div>'+
+    '<div class="pn-f"><label>University</label><select class="fs" id="plt-university"><option value="">All universities</option>'+unis+(_lt.university&&!UNIVS.some(function(u){return u.name===_lt.university;})?'<option selected>'+E(_lt.university)+'</option>':'')+'</select></div>'+
+    LT_BOXES.map(function(b){var val=_lt[b[0]]||'';return '<div class="pn-f full"><label>'+E(b[1])+'</label>'+(b[2]==='area'?'<textarea class="ft plt-tx" id="plt-'+b[0]+'" rows="'+b[3]+'">'+E(val)+'</textarea>':'<input class="fi plt-tx" id="plt-'+b[0]+'" value="'+E(val)+'">')+'</div>';}).join('')+
+    '<div class="pn-f"><label>Letter date comes from <span class="tip" data-tip="The scholar field that holds this letter\'s date. When it is empty, the date given while printing is used and saved into it.">i</span></label><select class="fs" id="plt-date_field"><option value="">— (date given while printing)</option>'+dates.map(function(f){return '<option value="'+f.key+'"'+(f.key===_lt.date_field?' selected':'')+'>'+E(f.label)+'</option>';}).join('')+'</select></div>'+
+    '<div class="pn-f"><label>Letter date style</label><select class="fs" id="plt-date_style"><option value="long"'+(_lt.date_style!=='format'?' selected':'')+'>10th April 2024</option><option value="format"'+(_lt.date_style==='format'?' selected':'')+'>Same as the print date format (10-04-2024)</option></select></div>'+
+    '<div class="pn-f"><label>Ref no. prefix (optional) <span class="tip" data-tip="e.g. SAU/RTA/ gives SAU/RTA/001, 002… in the order letters are issued. Leave empty for letters without a ref no.">i</span></label><input class="fi" id="plt-ref_prefix" value="'+E(_lt.ref_prefix)+'"></div>'+
+    '<div class="pn-f" style="display:flex;flex-direction:column;gap:6px;justify-content:flex-end"><label style="display:flex;gap:6px;align-items:center;font-weight:500"><input type="checkbox" id="plt-show_caption"'+(_lt.show_caption?' checked':'')+'> Print the caption under the letterhead (Settings)</label>'+
+    '<label style="display:flex;gap:6px;align-items:center;font-weight:500"><input type="checkbox" id="plt-active"'+(_lt.active!==false?' checked':'')+'> Show in Print notices</label></div></div>';
+  var help='<div class="pn-alert i" style="margin-bottom:8px">Click a field to put it where the cursor is. <b>**bold**</b>, __underline__, lines starting 1. 2. 3. become a numbered list, an empty line starts a new paragraph. <code>left &gt;&gt; right</code> prints both ends of one line, <code>&gt;&gt; text</code> prints a line on the right. <code>[[co_guide| and co-supervision of {{co_guide}}]]</code> prints that part only when the field is filled.</div>';
+  var body='<div style="display:grid;grid-template-columns:minmax(0,1fr) 250px;gap:14px"><div>'+form+'</div><div style="border-left:1px solid var(--bd);padding-left:12px;max-height:64vh;overflow:auto">'+help+ph('field','Scholar fields')+ph('letter','Letter')+ph('settings','From Settings')+'</div></div>';
+  var foot='<div>'+(_lt.id?'<button class="btn btn-r" onclick="pnLtDel('+_lt.id+')">Delete</button>':'')+'</div><div style="display:flex;gap:8px"><button class="btn btn-g" onclick="closeM(\'m-pn-lt\')">Cancel</button><button class="btn btn-g" onclick="pnLtSave(1)">Save &amp; preview</button><button class="btn btn-p" onclick="pnLtSave(0)">Save</button></div>';
+  pmodal('m-pn-lt',_lt.id?'Edit letter format':'New letter format',body,foot,1060);
+  _ltFocus=$('plt-body');
+  document.querySelectorAll('.plt-tx').forEach(function(x){x.addEventListener('focus',function(){_ltFocus=x;});});
+};
+window.pnLtIns=function(k){var x=_ltFocus||$('plt-body');if(!x)return;var t='{{'+k+'}}',a=x.selectionStart==null?x.value.length:x.selectionStart,b=x.selectionEnd==null?a:x.selectionEnd;
+  x.value=x.value.slice(0,a)+t+x.value.slice(b);x.focus();x.selectionStart=x.selectionEnd=a+t.length;};
+window.pnLtSave=async function(preview){
+  var d={};['name','university','date_field','date_style','ref_prefix'].concat(LT_BOXES.map(function(b){return b[0];})).forEach(function(k){d[k]=$('plt-'+k).value;});
+  d.show_caption=$('plt-show_caption').checked;d.active=$('plt-active').checked;
+  if(!d.name.trim()){toast('Give the letter a name','er');return;}
+  var r=_lt.id?await api('PUT','/phd-notices/letter-templates/'+_lt.id,d):await api('POST','/phd-notices/letter-templates',d);
+  if(!r||!r.success)return;_lt.id=r.id;toast('Letter format saved','ok');await ltRefreshMeta();await ltLoad();
+  if(preview){var ids=Array.from(SEL);if(!ids.length&&REC.length)ids=[visible()[0]?visible()[0].id:REC[0].id];
+    if(!ids.length){toast('Add a scholar first to see the preview','er');return;}
+    var w=window.open('','_blank');if(!w){toast('Allow pop-ups for this site','er');return;}
+    var x=await api('POST','/phd-notices/render',{ids:ids.slice(0,5),notices:['tpl:'+r.id],preview:true,date_format:'DD-MM-YYYY'});
+    if(!x||!x.html){w.close();return;}w.document.open();w.document.write(x.html);w.document.close();return;}
+  closeM('m-pn-lt');pnLetters();
+};
+window.pnLtDel=function(id){
+  var go=async function(){var r=await api('DELETE','/phd-notices/letter-templates/'+id);if(r&&r.success){toast('Letter format deleted','ok');closeM('m-pn-lt');await ltRefreshMeta();pnLetters();}};
+  if(typeof showConfirm==='function')showConfirm('Delete this letter format? Letters already issued stay in the register.',go);else if(confirm('Delete this letter format?'))go();
+};
+window.pnLtIssued=async function(){
+  var rows=await api('GET','/phd-notices/letter-issues')||[];window._ltIss=rows;
+  var body='<input class="fi" id="plt-q" placeholder="Search scholar, enrollment, letter, ref no.…" oninput="pnLtIssRender()" style="margin-bottom:10px"><div id="plt-iss"></div>';
+  pmodal('m-pn-iss','Letters issued',body,'<button class="btn btn-g" onclick="pnLtIssXls()">Excel</button><button class="btn btn-g" onclick="closeM(\'m-pn-iss\')">Close</button>',860);pnLtIssRender();
+};
+function ltIssFiltered(){var qv=(v('plt-q')||'').toLowerCase();return (window._ltIss||[]).filter(function(r){return !qv||[r.student_name,r.enrollment_no,r.letter,r.ref_no,r.university,r.batch].join(' ').toLowerCase().indexOf(qv)!==-1;});}
+window.pnLtIssRender=function(){var rows=ltIssFiltered();
+  $('plt-iss').innerHTML=rows.length?'<table class="pn-tbl"><thead><tr><th>Scholar</th><th>Letter</th><th>Ref No.</th><th>Letter date</th><th>Printed on</th><th></th></tr></thead><tbody>'+rows.map(function(r){
+    return '<tr><td><b>'+E(r.student_name)+'</b><div class="cm">'+E(r.enrollment_no||'')+' · '+E(r.batch||'')+'</div></td><td>'+E(r.letter||'(format deleted)')+'</td><td>'+E(r.ref_no||'—')+'</td><td>'+E(r.letter_date?dmy(r.letter_date):'—')+'</td><td class="cm">'+E(r.issued_at?dmy(r.issued_at):'')+'</td>'+
+      '<td>'+(r.template_id?'<button class="btn btn-g btn-sm" onclick="pnLtReprint('+r.record_id+','+r.template_id+')">Print again</button>':'')+'</td></tr>';}).join('')+'</tbody></table>':'<div class="cm" style="padding:16px;text-align:center">No letters issued yet</div>';};
+window.pnLtReprint=async function(rid,tid){var w=window.open('','_blank');if(!w){toast('Allow pop-ups for this site','er');return;}
+  var x=await api('POST','/phd-notices/render',{ids:[rid],notices:['tpl:'+tid],preview:true});if(!x||!x.html){w.close();return;}w.document.open();w.document.write(x.html);w.document.close();};
+window.pnLtIssXls=function(){var rows=ltIssFiltered();if(!rows.length){toast('No data to export','er');return;}
+  dlExcel(['Scholar','Enrollment No.','University','Batch','Letter','Ref No.','Letter Date','Printed On'],rows.map(function(r){return [r.student_name,r.enrollment_no||'',r.university,r.batch||'',r.letter||'',r.ref_no||'',r.letter_date?dmy(r.letter_date):'',r.issued_at?dmy(r.issued_at):''];}),'Letters_Issued.xlsx','Letters Issued');};
 
 build();
 var _navPN=nav;nav=function(id,btn){build();var r=_navPN.apply(this,arguments);if(id==='phdnotices')pnOpen();return r;};
