@@ -5304,8 +5304,12 @@ def import_multi():
                             ORDER BY id DESC LIMIT 1""",
                            (tid, d['name'], d['father'], d['course'], d['subject'], d['university']), one=True)
                 if st:
-                    q("""UPDATE students SET external_id=COALESCE(NULLIF(%s,''),external_id),name=%s,father=%s,mother=%s,dob=%s,gender=%s,mobile=%s,email=%s,aadhar=%s,address=%s,course=%s,subject=%s,university=%s,batch=%s,enroll_no=%s,roll_no=%s,adm_date=%s,remarks=%s,total_fee=%s,univ_fee=%s,import_key=%s,status=COALESCE(status,'Active') WHERE id=%s AND tenant_id=%s""",
-                      (d['external_id'],d['name'],d['father'],d['mother'],d['dob'],d['gender'],d['mobile'],d['email'],d['aadhar'],d['address'],d['course'],d['subject'],d['university'],d['batch'],d['enroll_no'],d['roll_no'],d['adm_date'],d['remarks'],d['total_fee'],d['univ_fee'],imp_key,st['id'],tid), commit=True)
+                    q("""UPDATE students SET external_id=COALESCE(NULLIF(%s,''),external_id),name=%s,father=COALESCE(NULLIF(%s,''),father),mother=COALESCE(NULLIF(%s,''),mother),dob=COALESCE(%s::date,dob),gender=COALESCE(NULLIF(%s,''),gender),mobile=COALESCE(NULLIF(%s,''),mobile),email=COALESCE(NULLIF(%s,''),email),aadhar=COALESCE(NULLIF(%s,''),aadhar),address=COALESCE(NULLIF(%s,''),address),course=COALESCE(NULLIF(%s,''),course),subject=COALESCE(NULLIF(%s,''),subject),university=COALESCE(NULLIF(%s,''),university),batch=COALESCE(NULLIF(%s,''),batch),enroll_no=COALESCE(NULLIF(%s,''),enroll_no),roll_no=COALESCE(NULLIF(%s,''),roll_no),adm_date=COALESCE(%s::date,adm_date),remarks=COALESCE(NULLIF(%s,''),remarks),total_fee=CASE WHEN %s>0 THEN %s ELSE total_fee END,univ_fee=CASE WHEN %s>0 THEN %s ELSE univ_fee END,import_key=%s,status=COALESCE(status,'Active') WHERE id=%s AND tenant_id=%s""",
+                      (d['external_id'],d['name'],d['father'],d['mother'],d['dob'],d['gender'],d['mobile'],d['email'],d['aadhar'],d['address'],d['course'],d['subject'],d['university'],d['batch'],d['enroll_no'],d['roll_no'],d['adm_date'],d['remarks'],d['total_fee'],d['total_fee'],d['univ_fee'],d['univ_fee'],imp_key,st['id'],tid), commit=True)
+                    # a blank cell keeps what is already saved (address, mobile ... added in the software are not wiped);
+                    # a blank Total Fee / Univ Fee cell must not wipe the fees; with a fee structure the totals come from its components
+                    if q("SELECT 1 FROM fee_installments WHERE student_id=%s LIMIT 1", (st['id'],), one=True): refresh_student_fee_total(st['id'])
+                    if q("SELECT 1 FROM university_payables WHERE student_id=%s LIMIT 1", (st['id'],), one=True): refresh_student_univ_fee(st['id'])
                     stats['students_updated'] += 1
                 else:
                     new_student = q_ret("""INSERT INTO students (tenant_id,created_by,session_id,external_id,name,father,mother,dob,gender,mobile,email,aadhar,address,course,subject,university,batch,enroll_no,roll_no,adm_date,remarks,total_fee,paid,univ_fee,import_key,status) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,0,%s,%s,'Active') RETURNING id""",
@@ -5353,8 +5357,20 @@ def import_multi():
                 if is_duplicate_student_payment(st['id'], amount, pay_date, pay_mode, fee_type, ref_no, remarks):
                     stats['duplicates_skipped'] += 1
                     continue
-                q_ret("INSERT INTO fee_payments (tenant_id,student_id,recorded_by,amount,fee_type,pay_mode,ref_no,pay_date,remarks,account_bucket) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
-                      (tid,st['id'],uid,amount,fee_type,pay_mode,ref_no,pay_date,remarks,'student_receivable'))
+                # put the payment against the student's fee component of the same type that still has a balance,
+                # so that component shows Paid / Pending correctly (Document Fee paid -> Document Fee component Paid)
+                inst = q("""SELECT fi.id, fi.amount, COALESCE((SELECT SUM(amount) FROM fee_payments fp WHERE fp.installment_id=fi.id),0) AS got
+                             FROM fee_installments fi WHERE fi.student_id=%s
+                               AND TRIM(REGEXP_REPLACE(LOWER(COALESCE(fi.fee_type,'')), '\\s*fees?\\y', '', 'g'))
+                                   = TRIM(REGEXP_REPLACE(LOWER(COALESCE(%s,'')), '\\s*fees?\\y', '', 'g'))
+                             ORDER BY (fi.amount - COALESCE((SELECT SUM(amount) FROM fee_payments fp WHERE fp.installment_id=fi.id),0)) <= 0,
+                                      fi.due_date NULLS LAST, fi.id LIMIT 1""", (st['id'], fee_type), one=True)
+                inst_id = inst['id'] if inst and float(inst['amount'] or 0) > float(inst['got'] or 0) else None
+                q_ret("INSERT INTO fee_payments (tenant_id,student_id,recorded_by,amount,fee_type,pay_mode,ref_no,pay_date,remarks,account_bucket,installment_id) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+                      (tid,st['id'],uid,amount,fee_type,pay_mode,ref_no,pay_date,remarks,'student_receivable',inst_id))
+                if inst_id:
+                    q("""UPDATE fee_installments SET status=CASE WHEN COALESCE((SELECT SUM(amount) FROM fee_payments WHERE installment_id=%s),0) >= amount
+                                 THEN 'Paid' ELSE 'Pending' END WHERE id=%s""", (inst_id, inst_id), commit=True)
                 q("UPDATE students SET paid=COALESCE((SELECT SUM(amount) FROM fee_payments WHERE student_id=%s AND tenant_id=%s),0) WHERE id=%s AND tenant_id=%s", (st['id'],tid,st['id'],tid), commit=True)
                 stats['student_payments'] += 1
             except Exception as ex:
@@ -5369,7 +5385,7 @@ def import_multi():
                 if not st or (payable <= 0 and paid <= 0):
                     errors.append({'sheet':'University Payments','row':idx,'error':'Valid existing student and payable/paid amount required'}); continue
                 if payable < 0: payable = 0
-                status = 'Paid' if payable > 0 and paid >= payable else 'Pending'
+                status = 'Paid' if payable > 0 and paid >= payable else ('Partial' if paid > 0 else 'Pending')
                 fee_type = clean_fee_type(first_val(raw,'Fee Type','University Fee Type'))
                 pay_date = parse_date_value(first_val(raw,'Payment Date','Paid Date'))
                 pay_mode = first_val(raw,'Payment Mode','Mode','Pay Mode')
@@ -5450,7 +5466,7 @@ def import_multi():
 def import_students():
     rows=request.json or []
     if not isinstance(rows,list): return jsonify({'error':'Invalid import data'}),400
-    uid=session['user_id']; tid=current_tenant_id(); ok=0; errors=[]
+    uid=session['user_id']; tid=current_tenant_id(); ok=0; errors=[]; dup=0
     for i,d in enumerate(rows, start=1):
         try:
 
@@ -5462,6 +5478,8 @@ def import_students():
                 st = q("SELECT * FROM students WHERE tenant_id=%s AND LOWER(name)=LOWER(%s) ORDER BY id DESC LIMIT 1", (tid,row_name), one=True)
                 if not st:
                     errors.append({'row':i,'error':f'Student not found for payment row: {row_name}'}); continue
+                if q("SELECT 1 FROM fee_payments WHERE tenant_id=%s AND student_id=%s AND amount=%s AND pay_date IS NOT DISTINCT FROM %s::date LIMIT 1", (tid,st['id'],row_amount,row_date or date.today().isoformat()), one=True):
+                    dup+=1; continue  # same payment already imported earlier
                 q_ret("INSERT INTO fee_payments (tenant_id,student_id,recorded_by,amount,fee_type,pay_mode,ref_no,pay_date,remarks,account_bucket) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id", (tid,st['id'],uid,row_amount,d.get('fee_type') or 'Imported Payment',d.get('payment_mode') or d.get('mode') or d.get('pay_mode') or 'Cash',d.get('ref_no') or d.get('utr') or d.get('utr_no') or '',row_date or date.today().isoformat(),d.get('remarks') or d.get('remark') or '', 'student_receivable'))
                 q("UPDATE students SET paid=COALESCE(paid,0)+%s WHERE id=%s AND tenant_id=%s", (row_amount,st['id'],tid), commit=True)
                 univ_paid_row=parse_amount(d.get('university_paid') or d.get('univ_paid'))
@@ -5471,10 +5489,15 @@ def import_students():
                 continue
             if not d.get('name'):
                 errors.append({'row':i,'error':'Required fields missing'}); continue
+            # same name + father + (mobile or enrollment) already present -> skip, so re-importing a file does not duplicate students
+            if q("""SELECT 1 FROM students WHERE tenant_id=%s AND LOWER(TRIM(name))=LOWER(TRIM(%s)) AND LOWER(TRIM(COALESCE(father,'')))=LOWER(TRIM(COALESCE(%s,'')))
+                   AND ((COALESCE(%s,'')<>'' AND mobile=%s) OR (COALESCE(%s,'')<>'' AND enroll_no=%s) OR (COALESCE(%s,'')='' AND COALESCE(%s,'')='')) LIMIT 1""",
+                 (tid,d.get('name'),d.get('father'),d.get('mobile') or '',d.get('mobile') or '',d.get('enroll_no') or '',d.get('enroll_no') or '',d.get('mobile') or '',d.get('enroll_no') or ''), one=True):
+                dup+=1; continue
             student_total=parse_amount(d.get('total_fee'))
             legacy_paid=parse_amount(d.get('paid'))
             univ_fee=parse_amount(d.get('univ_fee'))
-            row=q_ret("""INSERT INTO students (tenant_id,created_by,session_id,name,father,mother,dob,gender,mobile,email,aadhar,address,course,subject,university,batch,enroll_no,roll_no,adm_date,remarks,total_fee,paid,univ_fee,pay_mode,utr,doc_notes,status) VALUES (%s,%s,(SELECT id FROM academic_sessions WHERE is_active=TRUE AND tenant_id=%s LIMIT 1),%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""", (tid,uid,tid,d.get('name'),d.get('father'),d.get('mother'),parse_date_value(d.get('dob')),d.get('gender'),d.get('mobile'),d.get('email'),d.get('aadhar'),d.get('address'),d.get('course'),d.get('subject'),d.get('university'),d.get('batch'),d.get('enroll_no'),d.get('roll_no'),parse_date_value(d.get('adm_date')),d.get('remarks') or d.get('student_remarks'),student_total,legacy_paid,univ_fee,d.get('pay_mode'),d.get('utr'),d.get('doc_notes'),'Active'))
+            row=q_ret("""INSERT INTO students (tenant_id,created_by,session_id,name,father,mother,dob,gender,mobile,email,aadhar,address,course,subject,university,batch,enroll_no,roll_no,adm_date,remarks,total_fee,paid,univ_fee,pay_mode,utr,doc_notes,status) VALUES (%s,%s,(SELECT id FROM academic_sessions WHERE is_active=TRUE AND tenant_id=%s LIMIT 1),%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""", (tid,uid,tid,d.get('name'),d.get('father'),d.get('mother'),parse_date_value(d.get('dob')),d.get('gender'),d.get('mobile'),d.get('email'),d.get('aadhar'),d.get('address'),d.get('course'),d.get('subject'),d.get('university'),d.get('batch'),d.get('enroll_no'),d.get('roll_no'),parse_date_value(d.get('adm_date')),d.get('remarks') or d.get('student_remarks'),student_total,legacy_paid,univ_fee,d.get('pay_mode'),d.get('utr'),d.get('doc_notes'),'Active'))
             sid=row['id']
             assign_student_code(sid); ensure_phd_tracking(sid)
             student_payments=collect_numbered_payments(d,'pay',5,d.get('fee_type') or 'Initial Payment',d.get('pay_mode') or 'Cash') or parse_payment_entries(d.get('student_payments') or d.get('fee_payments'), d.get('fee_type') or 'Initial Payment', d.get('pay_mode') or 'Cash')
@@ -5506,7 +5529,7 @@ def import_students():
     try: q(RECONCILE_UNIV_ENTRIES_SQL, commit=True)
     except Exception: get_db().rollback()
     log_action('Import','Students',None,f'{ok} rows')
-    return jsonify({'success':ok,'errors':errors})
+    return jsonify({'success':ok,'errors':errors,'stats':{'duplicates_skipped':dup}})
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT',5000))
