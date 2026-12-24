@@ -1152,6 +1152,12 @@ except Exception as _ap_ex:
     import traceback; traceback.print_exc()
     print('address_print blueprint not loaded:', _ap_ex)
 try:
+    from fee_margin import fm_bp
+    app.register_blueprint(fm_bp)
+except Exception as _fm_ex:
+    import traceback; traceback.print_exc()
+    print('fee_margin blueprint not loaded:', _fm_ex)
+try:
     from announcements import ann_bp
     app.register_blueprint(ann_bp)
 except Exception as _an_ex:
