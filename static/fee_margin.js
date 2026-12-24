@@ -112,3 +112,52 @@ if(typeof RPT_CFG==='object'){
   if(card&&!document.querySelector('.rep-card[onclick*="feemargin"]'))card.insertAdjacentElement('afterend',el('<div class="rep-card" onclick="openReport(\'feemargin\')"><div class="rep-ico" style="background:var(--gold-lt,#FFF8EC)"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M9 15h6M12 12v6"/></svg></div><div><div style="font-size:13.5px;font-weight:700;color:var(--ink)">Fee Type Margin</div><div style="font-size:11.5px;color:var(--slate);margin-top:2px">Document fee &amp; other fees: charged, paid to university, margin</div></div></div>'));
 }
 })();
+
+/* ------------------------------------------------------------------ where money goes: Pay University + clearer student ledger */
+(function(){
+'use strict';
+var $=function(id){return document.getElementById(id);};
+function el(html){var t=document.createElement('div');t.innerHTML=html.trim();return t.firstChild;}
+function canPayUni(){return typeof canManageAccounts==='function'&&canManageAccounts();}
+
+// 1. "Pay University" in the sidebar, right under Receive Fee: opens the payment to university (one or many students at once)
+window.fmPayUniversity=async function(btn,univ){
+  if(!canPayUni()){toast('You do not have permission to record university payments','er');return;}
+  if(btn&&typeof nav==='function'){nav('accounts',btn);if(typeof acctTab==='function')acctTab('upay');}
+  await openUniBulkPay();
+  if(univ&&$('pp-uni')){var o=[].find.call($('pp-uni').options,function(x){return x.value===univ;});if(o){$('pp-uni').value=univ;await ppUniChange();}}
+};
+function addNav(){
+  var rf=document.querySelector('.nv[onclick*="nav(\'feereceive\'"]');if(!rf||$('nv-payuni'))return;
+  var b=el('<button class="nv" id="nv-payuni" onclick="fmPayUniversity(this)" title="Record money you pay to a university, for one or many students"><span class="ni"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 21h18M5 21V10M19 21V10M12 3 3 8h18z"/><path d="M9 21v-6h6v6"/></svg></span>Pay University</button>');
+  rf.insertAdjacentElement('afterend',b);
+}
+addNav();
+if(typeof applyPermsPhase2==='function'){var _apF=applyPermsPhase2;applyPermsPhase2=function(){var r=_apF.apply(this,arguments);addNav();var b=$('nv-payuni');if(b)b.style.display=canPayUni()?'':'none';return r;};}
+
+// 2. Student detail: "Pay University" next to the University Payments heading
+if(typeof showStudentDetail==='function'){var _ssdP=showStudentDetail;showStudentDetail=async function(id){var r=await _ssdP.apply(this,arguments);
+  try{var body=$('student-detail-body'),s=(typeof _detailStudent!=='undefined'&&_detailStudent)||{};
+    var add=body&&[].find.call(body.querySelectorAll('button'),function(b){return /addDetailUniversityPay/.test(b.getAttribute('onclick')||'');});
+    if(add&&!$('fm-payuni-btn')&&canPayUni())add.insertAdjacentElement('beforebegin',el('<button class="btn btn-g btn-sm" id="fm-payuni-btn" style="margin-right:6px" onclick="closeM(\'m-student-detail\');fmPayUniversity(null,'+JSON.stringify(String(s.university||'')).replace(/"/g,'&quot;')+')">Pay University</button>'));
+  }catch(e){}return r;};}
+
+// 3. Student Fee Ledger: say what an entry is and where it is saved
+function ledgerHelp(){
+  var lt=$('m-ledger');if(lt&&!$('fm-ledger-help')){var btn=[].find.call(lt.querySelectorAll('button'),function(b){return /addLedgerPayment/.test(b.getAttribute('onclick')||'');});
+    if(btn){btn.innerHTML='+ Add Payment Received';btn.title='Money received from this student';
+      btn.parentNode.insertBefore(el('<div class="cm" id="fm-ledger-help" style="flex:1;line-height:1.5">This ledger lists the money <b>received from this student</b>. Each entry is saved in the student\u2019s <b>Student Payments</b>, Fee Management (Paid / Balance) and the <b>Day Book</b>, with a receipt no. Money you pay to the university is not here: use <b>Pay University</b>.</div>'),btn);
+      var sp=btn.parentNode.querySelector('span[style*="flex:1"]');if(sp)sp.remove();}}
+  var lp=$('m-ledger-pay');if(lp&&!$('fm-lp-help')){var fg=lp.querySelector('.form-grid');if(fg)fg.insertAdjacentElement('beforebegin',el('<div class="cm" id="fm-lp-help" style="padding:12px 18px 0;line-height:1.5">Records money <b>received from the student</b> (same as Receive Fee). Choose mode <b>Direct to University Account</b> when the student paid the university himself: the university payable of this student is then marked paid too.</div>'));}
+}
+ledgerHelp();
+if(typeof addLedgerPayment==='function'){var _alp=addLedgerPayment;addLedgerPayment=function(){var r=_alp.apply(this,arguments);ledgerHelp();var t=$('ledger-pay-title');if(t)t.textContent='Add Payment Received from Student';return r;};}
+
+// 4. A ledger entry made "Direct to University Account" also pays the university side (as Receive Fee already does)
+var _apiL=api;api=async function(method,path,body){
+  if(method==='POST'&&/^\/students\/\d+\/payments$/.test(path)&&body&&typeof body==='object'&&$('m-ledger-pay')&&$('m-ledger-pay').classList.contains('open')&&/direct/i.test(body.pay_mode||''))body.direct_to_university=true;
+  var r=await _apiL.apply(this,arguments);
+  if(method==='POST'&&/^\/students\/\d+\/payments$/.test(path)&&r&&r.receipt_no&&$('m-ledger-pay')&&$('m-ledger-pay').classList.contains('open'))setTimeout(function(){toast('Saved as receipt '+r.receipt_no+' in Student Payments and the Day Book','ok');},300);
+  return r;
+};
+})();
