@@ -625,9 +625,12 @@ def after_fee_payment(student, payment_id, d):
     if d.get('direct_to_university'):
         q("UPDATE fee_payments SET direct_to_university=TRUE WHERE id=%s", (payment_id,), commit=True)
         left = amount
-        ups = q("""SELECT * FROM university_payables WHERE student_id=%s AND COALESCE(amount,0) > COALESCE(paid_amount,0)
-                   ORDER BY due_date NULLS LAST, id""", (student['id'],))
         pay = q("SELECT * FROM fee_payments WHERE id=%s", (payment_id,), one=True)
+        # the university component of the same fee type first (a Document Fee paid directly clears the university's Document Fee)
+        ups = q("""SELECT * FROM university_payables WHERE student_id=%s AND COALESCE(amount,0) > COALESCE(paid_amount,0)
+                   ORDER BY CASE WHEN TRIM(REGEXP_REPLACE(LOWER(COALESCE(fee_type,'')), '\\s*fees?\\y', '', 'g'))
+                                    = TRIM(REGEXP_REPLACE(LOWER(COALESCE(%s,'')), '\\s*fees?\\y', '', 'g')) THEN 0 ELSE 1 END,
+                            due_date NULLS LAST, id""", (student['id'], (pay or {}).get('fee_type')))
         for up in ups:
             if left <= 0:
                 break
