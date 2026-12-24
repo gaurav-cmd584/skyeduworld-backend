@@ -29,6 +29,20 @@ FIELDS = [
     ('co_guide', 'Co-Guide', 'student', 'text', ['coguidename', 'coguide']),
     ('approved_topic', 'Approved Topic', 'student', 'long', ['approvedtopic', 'researchtopic', 'thesistitle', 'topic']),
 
+    ('father_name', "Father's Name", 'reg', 'text', ['fathersname', 'fathername']),
+    ('mother_name', "Mother's Name", 'reg', 'text', ['mothername', 'mothersname']),
+    ('gender', 'Gender', 'reg', 'text', ['gender']),
+    ('dob', 'Date of Birth', 'reg', 'text', ['dob', 'dateofbirth']),
+    ('scholar_mode', 'Part-Time / Full-Time', 'reg', 'text', ['parttimefulltime', 'studymode']),
+    ('mobile', 'Contact No.', 'reg', 'text', ['contactno', 'mobileno', 'mobile']),
+    ('email', 'E-mail ID', 'reg', 'text', ['emailid', 'email']),
+    ('student_address', 'Scholar Address', 'reg', 'long', ['address', 'studentaddress']),
+    ('admission_letter_date', 'Admission Letter Date', 'reg', 'date', ['givenadmissionletter', 'admissionletterdate']),
+    ('cw_certificate_date', 'Course Work Certificate Date', 'reg', 'date', ['givencwcertificate', 'cwcertificatedate']),
+    ('cwe_date', 'Course Work Exam Date', 'reg', 'date', ['cwedate', 'courseworkexamdate']),
+    ('drc_date', 'RAC / DRC Meeting Date (topic approved)', 'reg', 'date', ['givendrcdate', 'drcdate', 'racdate', 'racmeetingdate']),
+    ('drc_letter_date', 'Registration & Topic Approval Letter Date', 'reg', 'date', ['givendrcletter', 'drcletterdate', 'topicapprovalletterdate']),
+
     ('presub_notice_date', 'Pre-submission Notice Date', 'presub', 'date', ['presubmissionnoticedate']),
     ('presub_notice_ref', 'Pre-submission Notice Ref No.', 'presub', 'text', ['presubmissionnoticerefno', 'presubmissionnoticeref']),
     ('presub_date', 'Pre-submission Seminar Date (15.1)', 'presub', 'date', ['151presubmissiondate', 'presubmissiondate']),
@@ -74,7 +88,7 @@ ALIAS = {}
 for _k, _l, _g, _t, _al in FIELDS:
     for _a in _al:
         ALIAS.setdefault(_a, _k)
-GROUPS = [('student', 'Scholar'), ('presub', 'Pre-submission'), ('panel', 'Thesis Submission & Panel'),
+GROUPS = [('student', 'Scholar'), ('reg', 'Admission & Registration'), ('presub', 'Pre-submission'), ('panel', 'Thesis Submission & Panel'),
           ('eval', 'Examiners & Thesis Evaluation'), ('viva', 'Viva-Voce'), ('result', 'Result')]
 
 # order in which the dates normally happen (used to warn about dates out of order)
@@ -98,11 +112,13 @@ RULES = [
     ('viva_notice_date', 'viva_invitation_date', 0), ('viva_invitation_date', 'viva_notice_date', 0),
 ]
 ESTIMATES = [  # tried in this order, one at a time
+    ('drc_letter_date', 'drc_date', 4), ('drc_date', 'drc_letter_date', -4),
     ('viva_notice_date', 'viva_date', -7), ('report_approval_date', 'handover_date', 6), ('handover_date', 'report_approval_date', -6),
     ('presub_date', 'presub_notice_date', 4), ('presub_notice_date', 'presub_date', -4), ('viva_date', 'viva_notice_date', 7),
     ('presub_approval_date', 'thesis_submission_date', -23), ('thesis_submission_date', 'presub_approval_date', 23),
 ]
 PATTERN = [  # shown on the page so staff know where suggestions come from
+    ('RAC / DRC meeting → topic approval letter', 'about 4 days (2–6)', 'estimate'),
     ('Pre-submission seminar → approval', 'same day', 'rule'),
     ('Thesis submission → panel approval', '+1 day (sometimes same day)', 'rule'),
     ('Panel approval → consent letter', 'same day', 'rule'),
@@ -146,6 +162,9 @@ def default_profile(univ):
         'thesis_ref_prefix': '', 'eval_ref_prefix': f'{ini}/PHD/TEL/', 'office_caption': 'OFFICE OF THE RESEARCH AND DEVELOPMENT CELL',
         'norms_text': f'{ini} norms', 'ref_digits': 3, 'examiner_designation': 'Professor', 'supervisor_designation': 'Professor',
         'eval_fee': 1000, 'viva_fee': 2000, 'default_comment': 'Satisfactory and recommended to award Ph.D. degree', 'schools': DEFAULT_SCHOOLS, 'header_image': '', 'footer_image': '',
+        'research_email': '', 'city_line': '', 'regulation_from': '2022-11-07',
+        'regulation_old': 'UGC (Minimum Standards and Procedure for the Award of M.Phil./Ph.D. Degrees) Regulations, 2016',
+        'regulation_new': 'UGC Ph.D Regulations 2022',
     }
 
 
@@ -694,6 +713,8 @@ def clean_val(key, v):
     if isinstance(v, float) and v.is_integer():
         v = int(v)
     s = str(v).replace('\r\n', '\n').replace('\r', '\n').strip()
+    if key == 'scholar_mode':  # 'Part-Time', 'part time ' -> 'Part time' (as printed in the letters)
+        return re.sub(r'[\s_-]+', ' ', s).strip().capitalize()
     return s if FIELD[key]['type'] == 'long' else re.sub(r'[ \t]+', ' ', s)
 
 
@@ -849,6 +870,14 @@ def ensure_schema():
         """CREATE TABLE IF NOT EXISTS phd_notice_log (id SERIAL PRIMARY KEY, tenant_id INTEGER, record_id INTEGER, notice TEXT,
                printed_by INTEGER, printed_at TIMESTAMP DEFAULT NOW())""",
         "CREATE INDEX IF NOT EXISTS idx_pnl_rec ON phd_notice_log(record_id)",
+        """CREATE TABLE IF NOT EXISTS phd_letter_templates (id SERIAL PRIMARY KEY, tenant_id INTEGER NOT NULL, university TEXT NOT NULL DEFAULT '',
+               code TEXT, name TEXT NOT NULL, title TEXT, to_block TEXT, subject TEXT, salutation TEXT, body TEXT, closing TEXT, cc TEXT,
+               date_field TEXT, date_style TEXT DEFAULT 'long', ref_prefix TEXT DEFAULT '', show_caption BOOLEAN DEFAULT FALSE,
+               active BOOLEAN DEFAULT TRUE, sort_order INTEGER DEFAULT 0, created_at TIMESTAMP DEFAULT NOW(), updated_at TIMESTAMP DEFAULT NOW())""",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_plt_code ON phd_letter_templates(tenant_id, code) WHERE code IS NOT NULL",
+        """CREATE TABLE IF NOT EXISTS phd_letter_issues (id SERIAL PRIMARY KEY, tenant_id INTEGER NOT NULL,
+               record_id INTEGER NOT NULL REFERENCES phd_notice_records(id) ON DELETE CASCADE, template_id INTEGER REFERENCES phd_letter_templates(id) ON DELETE SET NULL,
+               ref_no TEXT, letter_date DATE, issued_by INTEGER, issued_at TIMESTAMP DEFAULT NOW(), UNIQUE (record_id, template_id))""",
     ]:
         try:
             q(sql, commit=True)
@@ -919,12 +948,315 @@ def _link_student(tid, enr):
 
 
 # --------------------------------------------------------------------------- routes
+# --------------------------------------------------------------------------- letter formats (student letters)
+# Letters such as the Registration & Topic Approval letter are kept as editable formats: plain text with {{field}}
+# placeholders, **bold**, __underline__, numbered lines, and [[field| text ]] for a part printed only when the field is filled.
+LT_TEXT_KEYS = ('title', 'to_block', 'subject', 'salutation', 'body', 'closing', 'cc')
+PROFILE_PH = {'university_name': 'University name', 'dean_title': 'Dean title', 'registrar_title': 'Registrar title',
+              'vc_title': 'Vice Chancellor title', 'coe_title': 'Controller of Examination title',
+              'research_email': 'Research office e-mail', 'city_line': 'University place (e.g. Namchi, Sikkim)'}
+EXTRA_PH = {'letter_date': 'Letter date', 'ref_no': 'Letter ref no.', 'mr_ms': 'Mr./Ms. (from gender)', 'he_she': 'he/she',
+            'his_her': 'his/her', 'him_her': 'him/her', 'today': "Today's date", 'batch': 'Batch / session (e.g. 2022-23)',
+            'letter_year': 'Year of the letter date', 'univ_code': 'University short code (e.g. SAU)',
+            'ugc_regulations': 'UGC regulation that applies (2016 or 2022, from admission date)', 'cw_exam_month': 'Course work exam month (e.g. February 2023)'}
+DEFAULT_LETTERS = [{
+    'code': 'reg_topic_approval', 'name': 'Registration & Topic Approval Letter (RAC / DRC)',
+    'title': 'REGISTRATION AND TOPIC APPROVAL LETTER',
+    'to_block': 'To,\n{{student_name}}\n**Enrollment No.:** {{enrollment_no}}\nRegular ({{scholar_mode}}) Ph.D. Research Scholar in {{subject}}.',
+    'subject': 'Registration and Approval of Research Topic',
+    'salutation': '**Dear {{student_name}},**',
+    'body': ('We are pleased to inform you that your research proposal titled **"{{approved_topic}}"** has been duly approved by the '
+             'Research Advisory Committee (RAC) in its meeting held on {{drc_date}}.\n\n'
+             'You are expected to pursue your research on the aforementioned topic under the supervision of **{{guide_name}}**'
+             '[[co_guide| and co-supervision of **{{co_guide}}**]]. The submission of your thesis shall be governed by the '
+             "university's Ph.D. ordinance in accordance with the {{ugc_regulations}}.\n\n"
+             'Additionally, you are advised to adhere to the following guidelines during the course of your research:\n\n'
+             '1. **Research Publications and Conferences:** You must publish at least **two research papers** related to your research work '
+             'in peer-reviewed national or international journals in collaboration with your supervisor. You are also required to **attend at '
+             'least two national or international seminars/conferences**, and present your research paper in at least **one of them**.\n'
+             '2. **Progress Reports:** You are required to submit a **semester-wise progress report every six months** during the Research '
+             'Review Meetings. A **minimum of four such reports** must be submitted and presented before your RAC prior to your '
+             'pre-submission presentation.\n'
+             '3. **Pre-submission Presentation:** After successful submission of the four mandatory semester progress reports, you are '
+             'required to make a **pre-submission presentation** of your research work.\n\n'
+             'We wish you all the best for your research journey.'),
+    'closing': '**Sincerely,**\n\n\n{{dean_title}}\n{{university_name}}',
+    'cc': 'Members of RAC\nDepartment File\nStudent File',
+    'date_field': 'drc_letter_date', 'date_style': 'long', 'ref_prefix': '', 'show_caption': False,
+}, {
+    'code': 'provisional_admission', 'name': 'Provisional Admission Letter (Confirmation of Admission)', 'title': '',
+    'to_block': '**Ref. No.: {{univ_code}}/PhD/{{letter_year}}/____** >> **Date: {{letter_date}}**\n\n**To,**\n{{student_name}}\n{{student_address}}',
+    'subject': '**Confirmation of Admission to Ph.D. Programme in {{subject}}.**',
+    'salutation': 'Dear {{mr_ms}} {{student_name}},',
+    'body': ('It gives me immense pleasure to inform you that you have successfully qualified the **Ph.D. Entrance Examination** and '
+             '**Personal Interview** conducted by **{{university_name}}** for the academic session {{batch}}. Based on your performance and '
+             'fulfillment of the eligibility criteria as per the UGC Regulations, your **provisional admission** to the **Doctor of Philosophy '
+             '(Ph.D.) programme in the Department of {{subject}}** has been approved.\n\n'
+             'You are hereby required to complete the following formalities at the earliest:\n\n'
+             '1. **Submission of Original Documents** (for verification) along with two sets of self-attested copies.\n'
+             '2. **Payment of Admission Fees** as per the university fee structure.\n'
+             '3. **Completion of Enrollment Formalities** at the Office of the Dean (Research).\n'
+             '4. You will be required to undergo semester-long coursework classes, which are mandatory as per UGC regulations. The schedule '
+             'for the same will be intimated to you by the Research Department in due course.\n\n'
+             'Please treat this letter as your **official confirmation of admission**. We congratulate you on this achievement and extend our '
+             'best wishes for your research journey at {{university_name}}.\n\n'
+             '[[research_email|For any queries or clarifications, you may contact the Office of Dean (Research) at **{{research_email}}**.]]'),
+    'closing': 'With regards,\n\n\nDean, Research\n{{university_name}}[[city_line|\n{{city_line}}]]',
+    'cc': '', 'date_field': 'admission_letter_date', 'date_style': 'format', 'ref_prefix': '', 'show_caption': False,
+}, {
+    'code': 'cw_completion', 'name': 'Course Work Completion Certificate', 'title': 'Course Work Completion Certificate',
+    'to_block': '>> Date: {{letter_date}}', 'subject': '', 'salutation': '',
+    'body': ('This is to certify that {{student_name}}, bearing Enrollment No. {{enrollment_no}}, has successfully qualified the Ph.D. Course '
+             'Work Examination conducted in {{cw_exam_month}}. This qualification fulfills the requirements of the Ph.D. programme in '
+             'accordance with the {{ugc_regulations}}.'),
+    'closing': '\n\n\n>> Dean (Research)\n>> {{university_name}}',
+    'cc': '', 'date_field': 'cw_certificate_date', 'date_style': 'format', 'ref_prefix': '', 'show_caption': False,
+}]
+PH_RE = re.compile(r'\{\{\s*([a-z0-9_]+)(?::(long|month))?\s*\}\}')
+COND_RE = re.compile(r'\[\[\s*([a-z0-9_]+)\s*\|(.*?)\]\]', re.S)
+
+
+def ordinal_date(v):
+    try:
+        d = date.fromisoformat(str(v)[:10])
+    except Exception:
+        return str(v or '')
+    n = d.day
+    suf = 'th' if 10 <= n % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')
+    return f'{n}{suf} {d.strftime("%B %Y")}'
+
+
+def lt_fields(t):
+    """Scholar fields a format needs (placeholders outside [[...]] parts, plus its date field)."""
+    out = []
+    for k in LT_TEXT_KEYS:
+        for m in PH_RE.finditer(COND_RE.sub('', str(t.get(k) or ''))):
+            if m.group(1) in FIELD and m.group(1) not in out:
+                out.append(m.group(1))
+    df = t.get('date_field')
+    if df in FIELD and df not in out:
+        out.append(df)
+    return out
+
+
+def lt_out(row):
+    o = serialize(row)
+    o['key'] = f'tpl:{row["id"]}'
+    o['fields'] = lt_fields(row)
+    return o
+
+
+def _gender_words(g):
+    g = str(g or '').strip().lower()
+    if g.startswith('f'):
+        return {'mr_ms': 'Ms.', 'he_she': 'she', 'his_her': 'her', 'him_her': 'her'}
+    if g.startswith('m'):
+        return {'mr_ms': 'Mr.', 'he_she': 'he', 'his_her': 'his', 'him_her': 'him'}
+    return {'mr_ms': 'Mr./Ms.', 'he_she': 'he/she', 'his_her': 'his/her', 'him_her': 'him/her'}
+
+
+def _lt_value(r, key, style, ctx):
+    if key in ctx:
+        return ctx[key]
+    if key in PROFILE_PH:
+        return r.p(key)
+    if key in FIELD:
+        if style and FIELD[key]['type'] == 'date' and str(r.d.get(key) or '').strip() and parse_date(r.d.get(key)):
+            dv = parse_date(r.d.get(key))
+            return _h(ordinal_date(dv) if style == 'long' else date.fromisoformat(dv).strftime('%B %Y'))
+        return r(key)
+    return f'<span class="blank">{{{{{_h(key)}}}}}</span>'
+
+
+def _lr(line):
+    """'left >> right' prints both ends of one line; '>> text' prints the line on the right. None for ordinary lines."""
+    if '&gt;&gt;' not in line:
+        return None
+    a, b = line.split('&gt;&gt;', 1)
+    return f'<div class="lr"><span>{a.strip()}</span><span>{b.strip()}</span></div>'
+
+
+def lt_text(text, r, ctx, block=True):
+    """Format text -> HTML. block=False keeps every line (address / signature blocks)."""
+    text = str(text or '').replace('\r\n', '\n')
+    filled = lambda k: str(r.d.get(k) or '').strip() or (k in ctx and ctx[k] and 'class="blank"' not in ctx[k]) or (k in PROFILE_PH and str(r.prof.get(k) or '').strip())
+    text = COND_RE.sub(lambda m: m.group(2) if filled(m.group(1)) else '', text)
+    t = htmlmod.escape(text, quote=False)
+    t = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', t, flags=re.S)
+    t = re.sub(r'__(.+?)__', r'<u>\1</u>', t, flags=re.S)
+    if block:
+        parts = []
+        for para in re.split(r'\n\s*\n', t.strip()):
+            lines = [x for x in para.split('\n') if x.strip()]
+            if not lines:
+                continue
+            if all(re.match(r'^\s*\d+[.)]\s+', x) for x in lines):
+                parts.append('<ol class="lt">' + ''.join('<li>' + re.sub(r'^\s*\d+[.)]\s+', '', x) + '</li>' for x in lines) + '</ol>')
+            elif all(re.match(r'^\s*[-•]\s+', x) for x in lines):
+                parts.append('<ul class="lt">' + ''.join('<li>' + re.sub(r'^\s*[-•]\s+', '', x) + '</li>' for x in lines) + '</ul>')
+            elif all(_lr(x) for x in lines):
+                parts.append(''.join(_lr(x) for x in lines))
+            else:
+                parts.append('<p class="j">' + '<br>'.join(lines) + '</p>')
+        t = ''.join(parts)
+    else:
+        t = ''.join((_lr(x) or (x + '<br>')) if x.strip() else '<span class="gap"></span>' for x in t.strip('\n').split('\n'))
+        t = re.sub(r'<br>$', '', t)
+    return PH_RE.sub(lambda m: _lt_value(r, m.group(1), m.group(2), ctx), t)
+
+
+def ugc_regulation(data, batch, prof):
+    """Scholars admitted before the UGC 2022 regulations came in (7 Nov 2022) stay under the 2016 regulations."""
+    adm = parse_date(data.get('admission_letter_date'))
+    if not adm:
+        m = re.match(r'\s*(\d{4})', str(batch or ''))
+        adm = f'{m.group(1)}-08-01' if m else None  # admissions are in July/August
+    cut = parse_date(prof.get('regulation_from')) or '2022-11-07'
+    return prof.get('regulation_old') if adm and adm < cut else prof.get('regulation_new')
+
+
+def lt_body(r, t, letter_date, ref_no, fmt):
+    ctx = dict(_gender_words(r.d.get('gender')))
+    ld = parse_date(letter_date) if letter_date else None
+    if ld:
+        ctx['letter_date'] = _h(ordinal_date(ld) if (t.get('date_style') or 'long') == 'long' else fmt_date(ld, fmt))
+    else:
+        ctx['letter_date'] = f'<span class="blank">{_h(FIELD[t["date_field"]]["label"] if t.get("date_field") in FIELD else "Letter date")}</span>'
+    ctx['ref_no'] = _h(ref_no) if ref_no else ''
+    ctx['today'] = _h(ordinal_date(date.today().isoformat()))
+    ctx['batch'] = _h(getattr(r, 'batch', '') or '') or '<span class="blank">Batch</span>'
+    ctx['letter_year'] = ld[:4] if ld else '<span class="blank">Year</span>'
+    ctx['univ_code'] = _h(_initials(r.prof.get('university_name') or getattr(r, 'univ', '')))
+    ctx['ugc_regulations'] = _h(ugc_regulation(r.d, getattr(r, 'batch', ''), r.prof))
+    cw = parse_date(r.d.get('cwe_date')) or parse_date(r.d.get('cw_certificate_date'))
+    ctx['cw_exam_month'] = _h(date.fromisoformat(cw).strftime('%B %Y')) if cw else '<span class="blank">Course Work Exam Date</span>'
+    out = f'<h2 class="lt">{lt_text(t.get("title"), r, ctx, False)}</h2>' if str(t.get('title') or '').strip() else ''
+    if ref_no and 'ref_no' not in ''.join(str(t.get(k) or '') for k in LT_TEXT_KEYS):
+        out += f'<div class="ltref">Ref No.: {_h(ref_no)}</div>'
+    date_in_text = 'letter_date' in ''.join(str(t.get(k) or '') for k in LT_TEXT_KEYS)
+    out += ('<div class="ltto"><div>' + lt_text(t.get('to_block'), r, ctx, False) + '</div>'
+            + ('' if date_in_text else f'<div class="ltdate"><b>{ctx["letter_date"]}</b></div>') + '</div>')
+    if str(t.get('subject') or '').strip():
+        out += f'<p class="ltsub"><b>Subject:</b> {lt_text(t.get("subject"), r, ctx, False)}</p>'
+    if str(t.get('salutation') or '').strip():
+        out += f'<p>{lt_text(t.get("salutation"), r, ctx, False)}</p>'
+    out += lt_text(t.get('body'), r, ctx, True)
+    if str(t.get('closing') or '').strip():
+        out += f'<div class="ltclose">{lt_text(t.get("closing"), r, ctx, False)}</div>'
+    cc = [x.strip() for x in str(t.get('cc') or '').split('\n') if x.strip()]
+    if cc:
+        out += '<div class="ltcc"><b>Cc:</b><ol>' + ''.join(f'<li>{lt_text(x, r, ctx, False)}</li>' for x in cc) + '</ol></div>'
+    return out
+
+
+def seed_letters(tid):
+    have = {x['code'] for x in q("SELECT code FROM phd_letter_templates WHERE tenant_id=%s AND code IS NOT NULL", (tid,))}
+    for i, t in enumerate(DEFAULT_LETTERS):
+        if t['code'] in have:
+            continue
+        q("""INSERT INTO phd_letter_templates (tenant_id, university, code, name, title, to_block, subject, salutation, body, closing, cc,
+                 date_field, date_style, ref_prefix, show_caption, active, sort_order) VALUES (%s,'',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,TRUE,%s)
+             ON CONFLICT DO NOTHING""",
+          (tid, t['code'], t['name'], t['title'], t['to_block'], t['subject'], t['salutation'], t['body'], t['closing'], t['cc'],
+           t['date_field'], t['date_style'], t['ref_prefix'], t['show_caption'], i), commit=True)
+
+
+def letter_templates(tid, active_only=False):
+    seed_letters(tid)
+    rows = q("SELECT * FROM phd_letter_templates WHERE tenant_id=%s" + (" AND active" if active_only else "") + " ORDER BY sort_order, id", (tid,))
+    sc = _univ_scope()
+    return [r for r in rows if not r['university'] or not sc or r['university'] in sc]
+
+
+def _clean_tpl(d):
+    out = {}
+    for k in ('name',) + LT_TEXT_KEYS:
+        out[k] = str(d.get(k) or '').replace('\r\n', '\n')[:12000 if k == 'body' else 3000]
+    out['name'] = out['name'].strip()[:150]
+    out['university'] = str(d.get('university') or '').strip()[:200]
+    out['date_field'] = d.get('date_field') if d.get('date_field') in DATE_KEYS else ''
+    out['date_style'] = 'format' if d.get('date_style') == 'format' else 'long'
+    out['ref_prefix'] = str(d.get('ref_prefix') or '').strip()[:60]
+    out['show_caption'] = bool(d.get('show_caption'))
+    out['active'] = d.get('active', True) is not False
+    return out
+
+
+@pn_bp.route('/api/phd-notices/letter-templates')
+@core.login_required
+def lt_list():
+    return jsonify({'templates': [lt_out(r) for r in letter_templates(_tid())],
+                    'placeholders': ([{'key': k, 'label': FIELD[k]['label'], 'kind': 'field', 'date': FIELD[k]['type'] == 'date'} for k in KEYS]
+                                     + [{'key': k, 'label': l, 'kind': 'letter'} for k, l in EXTRA_PH.items()]
+                                     + [{'key': k, 'label': l, 'kind': 'settings'} for k, l in PROFILE_PH.items()])})
+
+
+@pn_bp.route('/api/phd-notices/letter-templates', methods=['POST'])
+@pn_bp.route('/api/phd-notices/letter-templates/<int:tpl_id>', methods=['PUT', 'DELETE'])
+@core.login_required
+def lt_save(tpl_id=None):
+    if not _can_settings():
+        return _deny('Only an Admin can change letter formats.')
+    tid = _tid()
+    if tpl_id:
+        old = q("SELECT * FROM phd_letter_templates WHERE id=%s AND tenant_id=%s", (tpl_id, tid), one=True)
+        if not old:
+            return jsonify({'error': 'Letter format not found'}), 404
+        if request.method == 'DELETE':
+            q("DELETE FROM phd_letter_templates WHERE id=%s AND tenant_id=%s", (tpl_id, tid), commit=True)
+            core.log_action('Delete', 'Letter Format', tpl_id, old['name'])
+            return jsonify({'success': True})
+    t = _clean_tpl(request.json or {})
+    if not t['name']:
+        return jsonify({'error': 'Give the letter a name'}), 400
+    if not (t['body'].strip() or t['title'].strip()):
+        return jsonify({'error': 'Write the letter text'}), 400
+    if t['university'] and not _allowed_univ(t['university']):
+        return _deny('You do not have access to this university.')
+    cols = ['name', 'university'] + list(LT_TEXT_KEYS) + ['date_field', 'date_style', 'ref_prefix', 'show_caption', 'active']
+    if tpl_id:
+        q("UPDATE phd_letter_templates SET " + ','.join(f'{c}=%s' for c in cols) + ", updated_at=NOW() WHERE id=%s AND tenant_id=%s",
+          [t[c] for c in cols] + [tpl_id, tid], commit=True)
+        core.log_action('Edit', 'Letter Format', tpl_id, t['name'])
+        new_id = tpl_id
+    else:
+        row = q_ret("INSERT INTO phd_letter_templates (tenant_id, sort_order, " + ','.join(cols) + ") VALUES (%s,(SELECT COALESCE(MAX(sort_order),0)+1 FROM phd_letter_templates WHERE tenant_id=%s)," + ','.join(['%s'] * len(cols)) + ") RETURNING id",
+                    [tid, tid] + [t[c] for c in cols])
+        new_id = row['id']
+        core.log_action('Create', 'Letter Format', new_id, t['name'])
+    return jsonify({'success': True, 'id': new_id})
+
+
+@pn_bp.route('/api/phd-notices/letter-issues')
+@core.login_required
+def lt_issues():
+    """Register of letters issued (with ref no. and date), newest first."""
+    tid = _tid()
+    rows = q("""SELECT i.*, t.name AS letter, r.university, r.batch, r.data->>'student_name' AS student_name, r.data->>'enrollment_no' AS enrollment_no
+                FROM phd_letter_issues i JOIN phd_notice_records r ON r.id=i.record_id LEFT JOIN phd_letter_templates t ON t.id=i.template_id
+                WHERE i.tenant_id=%s ORDER BY i.issued_at DESC LIMIT 2000""", (tid,))
+    sc = _univ_scope()
+    return jsonify([serialize(r) for r in rows if not sc or r['university'] in sc])
+
+
+def _next_lt_ref(tid, t, used):
+    prefix, width, best = t['ref_prefix'], 3, 0
+    for x in q("SELECT ref_no FROM phd_letter_issues WHERE tenant_id=%s AND template_id=%s", (tid, t['id'])):
+        p = _ref_parts(x['ref_no'], prefix)
+        if p:
+            best = max(best, p[0]); width = max(width, p[1])
+    n = best + 1 + used.get(t['id'], 0)
+    used[t['id']] = used.get(t['id'], 0) + 1
+    return f'{prefix}{str(n).zfill(width)}'
+
+
 @pn_bp.route('/api/phd-notices/meta')
 @core.login_required
 def meta():
     return jsonify({
         'fields': [dict(FIELD[k]) for k in KEYS], 'groups': [{'key': a, 'label': b} for a, b in GROUPS],
         'notices': [{'key': n[0], 'title': n[1], 'stage': n[2], 'fields': n[4]} for n in NOTICES],
+        'letters': [lt_out(r) for r in letter_templates(_tid(), active_only=True)],
         'stages': [{'key': a, 'label': b} for a, b in STAGES], 'pattern': [{'step': a, 'gap': b, 'kind': c} for a, b, c in PATTERN],
         'can_edit': bool(_can_edit()), 'can_settings': bool(_can_settings()),
         'can_sync': bool(core.is_admin() or (core.has_any_perm('can_edit_student') and core.has_any_perm('can_manage_universities'))), 'can_delete': bool(core.is_admin() or core.has_any_perm('can_delete_student')),
@@ -1247,6 +1579,7 @@ body{margin:0;background:#e5e7eb;font-family:'Times New Roman',Times,serif;font-
 .ft{position:absolute;bottom:7mm;left:14mm;right:14mm}.ft img{width:100%;max-height:16mm;object-fit:contain}
 .body{position:absolute;top:50mm;left:25mm;right:25mm;bottom:26mm;overflow:hidden}
 .plain .body{top:50mm}
+.nocap .body{top:42mm}
 h2{text-align:center;font-size:13pt;text-decoration:underline;margin:4mm 0 5mm}
 p{margin:0 0 2.8mm}.j{text-align:justify}.ind{text-indent:12mm}
 .dl{display:flex;justify-content:space-between;margin-bottom:5mm}
@@ -1274,6 +1607,7 @@ ol.rec{margin:1mm 0 2mm;padding-left:6mm}ol.rec li{position:relative;padding-rig
 .tk{font-family:'Segoe UI Symbol','DejaVu Sans',Arial,sans-serif;font-weight:bold;color:#000}.box .tk{font-size:10pt}
 .att{margin-bottom:3mm}table.att2 td{padding:3mm 2mm;font-size:12.5pt}table.att2 td:first-child{width:38mm}
 .two div{flex:1}.members{white-space:pre-line;margin-top:4mm}
+h2.lt{margin:0 0 6mm;font-size:13.5pt}.ltref{margin-bottom:3mm}.ltto{display:flex;justify-content:space-between;align-items:flex-start;gap:8mm;margin-bottom:4mm}.ltto>div:first-child{flex:1}.ltdate{white-space:nowrap}.ltsub{margin:3mm 0 4mm}ol.lt,ul.lt{margin:0 0 3mm;padding-left:9mm}ol.lt li,ul.lt li{text-align:justify;margin-bottom:1.5mm}.ltclose{margin-top:6mm}.lr{display:flex;justify-content:space-between;gap:8mm}.lr span:first-child:empty{flex:0}.gap{display:block;height:5mm}.ltcc{margin-top:3mm}.ltcc ol{margin:1mm 0 0;padding-left:9mm}.tight .gap{height:3.5mm}
 .blank{background:#FEF08A;border-bottom:1px dashed #b45309;padding:0 2px;font-family:Arial,sans-serif;font-size:9pt;color:#92400e}
 .bar{position:sticky;top:0;z-index:5;background:#0f172a;color:#fff;padding:10px 16px;font:13px Arial,sans-serif;display:flex;gap:10px;align-items:center}
 .bar button{padding:7px 14px;border:0;border-radius:6px;cursor:pointer;font-weight:bold}.bar .p{background:#1A6CF6;color:#fff}
@@ -1294,7 +1628,7 @@ var need={};
 document.querySelectorAll('.page').forEach(function(s){var b=s.querySelector('.body'),k=base(s),fs=k;b.style.fontSize=fs+'pt';
   if(!fits(b))s.classList.add('tight');
   while(!fits(b)&&fs>10){fs-=0.25;b.style.fontSize=fs+'pt';}
-  var g=s.classList.contains('form')||s.classList.contains('logo')?'form':'letter';need[g]=Math.min(need[g]||99,fs);s.dataset.g=g;});
+  var g=s.classList.contains('form')||s.classList.contains('logo')?'form':(s.classList.contains('ltrp')?'tpl':'letter');need[g]=Math.min(need[g]||99,fs);s.dataset.g=g;});
 var over=0;
 document.querySelectorAll('.page').forEach(function(s){var b=s.querySelector('.body');b.style.fontSize=need[s.dataset.g]+'pt';
   if(!fits(b))s.classList.add('tight');if(!fits(b)){over++;s.style.outline='3px solid #dc2626';}});
@@ -1307,7 +1641,10 @@ w.textContent=over+' page(s) too long for one sheet (red border): shorten the ad
 def render():
     d = request.json or {}
     ids = [int(x) for x in (d.get('ids') or []) if str(x).isdigit()][:300]
-    keys = [k for k in (d.get('notices') or []) if k in NOTICE]
+    tid = _tid()
+    tpls = {f'tpl:{t["id"]}': t for t in letter_templates(tid)}
+    keys = [k for k in (d.get('notices') or []) if k in NOTICE or k in tpls]
+    letter_date = parse_date(d.get('letter_date')) if d.get('letter_date') else None  # for scholars whose letter date is still empty
     # never print the same evaluation letter twice: the 'both examiners' set holds the single sets and their letters
     if 'eval_pack_both' in keys:
         keys = [k for k in keys if k not in ('eval_pack_ex1', 'eval_pack_ex2', 'eval_ex1', 'eval_ex2')]
@@ -1326,18 +1663,38 @@ def render():
     recs.sort(key=lambda r: ids.index(r['id']))
     profs, pages, blanks = {}, [], 0
     pairs = [(r, k) for r in recs for k in keys] if order == 'student' else [(r, k) for k in keys for r in recs]
+    # a letter format meant for one university is not printed for another university's scholar
+    pairs = [(r, k) for r, k in pairs if k in NOTICE or not tpls[k]['university'] or tpls[k]['university'] == r['university']]
+    if not pairs:
+        return jsonify({'error': 'The chosen letter format is for another university'}), 400
+    issues, ref_used, issued = {}, {}, []
+    tpl_ids = [t['id'] for k, t in tpls.items() if k in keys]
+    if tpl_ids:
+        for x in q("SELECT * FROM phd_letter_issues WHERE tenant_id=%s AND template_id = ANY(%s) AND record_id = ANY(%s)", (tid, tpl_ids, [r['id'] for r in recs])):
+            issues[(x['record_id'], x['template_id'])] = x
     for r, k in pairs:
         u = r['university']
         if u not in profs:
             profs[u] = get_profile(r['tenant_id'], u)
         p = profs[u]
-        rr = _R(r['data'] or {}, p, fmt); rr.tid, rr.univ = r['tenant_id'], u
-        body = NOTICE[k][3](rr)
+        rr = _R(r['data'] or {}, p, fmt); rr.tid, rr.univ, rr.batch = r['tenant_id'], u, r.get('batch') or ''
+        tpl = tpls.get(k)
+        if tpl:
+            data = r['data'] or {}
+            iss = issues.get((r['id'], tpl['id']))
+            df = tpl.get('date_field')
+            ld = (iss and iss['letter_date'] and iss['letter_date'].isoformat()) or (parse_date(data.get(df)) if df else None) or letter_date
+            ref = (iss and iss['ref_no']) or (_next_lt_ref(tid, tpl, ref_used) if tpl.get('ref_prefix') else '')
+            body = lt_body(rr, tpl, ld, ref, fmt)
+            issued.append((r, tpl, ld, ref, bool(iss)))
+        else:
+            body = NOTICE[k][3](rr)
         blanks += body.count('class="blank"')
         hd = ''
+        show_cap = p.get('header_caption') and (not tpl or tpl.get('show_caption'))
         if letterhead:
             hd = ('<div class="hd">' + (f'<img src="{p["header_image"]}" alt="">' if p.get('header_image') else f'<div style="font-size:18pt;font-weight:bold">{_h(p.get("university_name"))}</div>')
-                  + (f'<div class="cap">{_h(p.get("header_caption"))}</div>' if p.get('header_caption') else '') + '</div>'
+                  + (f'<div class="cap">{_h(p.get("header_caption"))}</div>' if show_cap else '') + '</div>'
                   + (f'<div class="ft"><img src="{p["footer_image"]}" alt=""></div>' if p.get('footer_image') else ''))
         parts = re.split(r'<!--PAGE:(lh|plain|logo)-->', body)  # [first, mode, body, mode, body ...]
         segs = ([('lh', parts[0])] if parts[0].strip() else []) + [(parts[i], parts[i + 1]) for i in range(1, len(parts) - 1, 2)]
@@ -1348,9 +1705,17 @@ def render():
                 logo = (f'<div class="hdl"><img src="{p["header_image"]}" alt=""></div>' if p.get('header_image') else f'<div class="hdl"><b style="font-size:15pt">{_h(p.get("university_name"))}</b></div>') if letterhead else ''
                 pages.append(f'<section class="page logo">{logo}<div class="body">{b}</div></section>')
             else:
-                pages.append(f'<section class="page{"" if letterhead else " plain"}">{hd}<div class="body">{b}</div></section>')
+                cls = ('' if letterhead else ' plain') + (' ltrp' if tpl else '') + (' nocap' if tpl and not show_cap else '')  # no caption line: the letter can start higher
+                pages.append(f'<section class="page{cls}">{hd}<div class="body">{b}</div></section>')
     if not d.get('preview'):
-        tid = _tid()
+        for r, tpl, ld, ref, had in issued:  # register: ref no. and date stay the same when the letter is printed again
+            if not had:
+                q("""INSERT INTO phd_letter_issues (tenant_id, record_id, template_id, ref_no, letter_date, issued_by) VALUES (%s,%s,%s,%s,%s,%s)
+                     ON CONFLICT (record_id, template_id) DO NOTHING""", (tid, r['id'], tpl['id'], ref or None, ld, session['user_id']), commit=True)
+            df = tpl.get('date_field')
+            if df and ld and not str((r['data'] or {}).get(df) or '').strip():  # fill the scholar's letter-date column, like the master sheet
+                q("UPDATE phd_notice_records SET data = data || %s, updated_by=%s, updated_at=NOW() WHERE id=%s AND tenant_id=%s",
+                  (Json({df: ld}), session['user_id'], r['id'], tid), commit=True)
         for r, k in pairs:
             q("INSERT INTO phd_notice_log (tenant_id, record_id, notice, printed_by) VALUES (%s,%s,%s,%s)", (tid, r['id'], k, session['user_id']), commit=True)
         core.log_action('Print', 'PhD Notices', None, f'{len(pages)} notice page(s) for {len(recs)} student(s)')
